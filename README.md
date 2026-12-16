@@ -151,14 +151,10 @@
 
 ### 1. 下载安装（推荐）
 
-前往 [GitHub Releases](https://github.com/whrun2021/DingTick/releases) 下载对应平台的预编译版本（Release 产物**已内置 `dws` 命令行工具**，开箱即用，并提供 `SHA256SUMS.txt` 校验）：
+在 GitHub Releases 选择对应的平台和版本。文件名带 `with-dws` 的版本内置钉钉 CLI，带 `without-dws` 的版本使用系统中已安装的 CLI。可用 `SHA256SUMS.txt` 核对下载文件。[GitHub Releases](https://github.com/whrun2021/DingTick/releases)
 
-- **macOS**：下载对应芯片架构的 `DingTick-<version>-macos-arm64.dmg` 或 `DingTick-<version>-macos-x86_64.dmg`，打开镜像后将 **叮刻 (`DingTick.app`)** 拖入「应用程序」文件夹。
-  > **首次打开提示**：若因未进行公证而出现“无法验证开发者”或“已损坏”提示，可在「应用程序」中**右键 → 打开**，或在终端执行：
-  > ```bash
-  > xattr -dr com.apple.quarantine /Applications/DingTick.app
-  > ```
-- **Windows**：下载 NSIS 安装包（`.exe`）按向导安装，或下载 `DingTick-<version>-windows-x64-portable.zip` 解压后直接运行 `dingtick-windows.exe`（便携版请保留同目录 `resources` 文件夹）。
+- **macOS** 下载 Apple 芯片（`arm64`）或 Intel 芯片（`x86_64`）的 ZIP。解压后将已签名并公证的 **叮刻 (`DingTick.app`)** 拖入「应用程序」。
+- **Windows** 下载 x64 安装包（`.exe`）并按向导安装。
 
 ### 2. 快速上手
 
@@ -243,7 +239,7 @@ DingTick/
 │   └── fixtures/            # 双端共用的排班、打卡、统计与计时器规格测试夹具
 ├── docs/
 │   └── images/              # README 页面预览图片
-├── .github/workflows/       # macOS / Windows CI 与多架构 Release 自动构建流程
+├── .github/workflows/       # macOS / Windows CI 与 Windows 发布打包
 └── LICENSE                  # MIT 开源协议
 ```
 
