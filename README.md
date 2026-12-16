@@ -153,7 +153,7 @@
 
 在 GitHub Releases 选择对应的平台和版本。文件名带 `with-dws` 的版本内置钉钉 CLI，带 `without-dws` 的版本使用系统中已安装的 CLI。可用 `SHA256SUMS.txt` 核对下载文件。[GitHub Releases](https://github.com/whrun2021/DingTick/releases)
 
-- **macOS** 下载 Apple 芯片（`arm64`）或 Intel 芯片（`x86_64`）的 ZIP。解压后将已签名并公证的 **叮刻 (`DingTick.app`)** 拖入「应用程序」。
+- **macOS** 下载 Apple 芯片（`arm64`）或 Intel 芯片（`x86_64`）的 DMG。打开镜像后将已签名并公证的 **叮刻 (`DingTick.app`)** 拖入「应用程序」。
 - **Windows** 下载 x64 安装包（`.exe`）并按向导安装。
 
 ### 2. 快速上手
