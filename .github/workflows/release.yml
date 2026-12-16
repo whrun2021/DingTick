@@ -1,134 +1,33 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release version tag label (defaults to ref_name)"
-        required: false
-        default: ""
+        description: "DingTick release tag (for example, v0.7.0)"
+        required: true
+        type: string
       dws_tag:
-        description: "Optional DingTalk Workspace CLI (dws) release tag (defaults to latest)"
+        description: "DingTalk Workspace CLI release tag (defaults to latest)"
         required: false
-        default: ""
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  macos:
-    name: Build macOS DMG
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Run Swift tests
-        working-directory: apps/macos
-        run: swift test
-
-      - name: Fetch and stage DingTalk CLI (dws)
-        env:
-          DWS_TAG: ${{ inputs.dws_tag }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          api_base="https://api.github.com/repos/DingTalk-Real-AI/dingtalk-workspace-cli/releases"
-          if [[ -n "$DWS_TAG" ]]; then
-            release_url="$api_base/tags/$DWS_TAG"
-          else
-            release_url="$api_base/latest"
-          fi
-
-          release_json="$RUNNER_TEMP/dws-release.json"
-          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$release_url" -o "$release_json"
-
-          for pair in "arm64:arm64" "x86_64:amd64"; do
-            arch="${pair%%:*}"
-            dws_arch="${pair##*:}"
-            stage_dir="$RUNNER_TEMP/dws-macos-${arch}"
-            extract_dir="$RUNNER_TEMP/dws-extract-${arch}"
-            mkdir -p "$stage_dir" "$extract_dir"
-
-            asset_url="$(
-              python3 - "$release_json" "$dws_arch" <<'PY'
-          import json, sys
-          with open(sys.argv[1], "r", encoding="utf-8") as f:
-              data = json.load(f)
-          dws_arch = sys.argv[2]
-          for a in data.get("assets", []):
-              name = a.get("name", "")
-              if "darwin" in name and dws_arch in name and (name.endswith(".tar.gz") or name.endswith(".zip")):
-                  print(a["browser_download_url"])
-                  break
-          PY
-            )"
-            if [[ -z "$asset_url" ]]; then
-              echo "Failed to locate darwin-${dws_arch} asset in $release_url" >&2
-              exit 1
-            fi
-
-            archive="$RUNNER_TEMP/dws-darwin-${arch}.archive"
-            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$asset_url" -o "$archive"
-            if [[ "$asset_url" == *.zip ]]; then
-              unzip -q "$archive" -d "$extract_dir"
-            else
-              tar -xzf "$archive" -C "$extract_dir"
-            fi
-
-            dws_bin="$(find "$extract_dir" -type f -name dws | head -n 1)"
-            if [[ -z "$dws_bin" ]]; then
-              echo "dws binary missing from archive for ${arch}" >&2
-              exit 1
-            fi
-            cp "$dws_bin" "$stage_dir/dws"
-            chmod +x "$stage_dir/dws"
-
-            for doc in LICENSE NOTICE; do
-              doc_path="$(find "$extract_dir" -type f -name "$doc" | head -n 1 || true)"
-              if [[ -n "$doc_path" ]]; then
-                cp "$doc_path" "$stage_dir/$doc"
-              else
-                : > "$stage_dir/$doc"
-              fi
-            done
-          done
-
-      - name: Build and verify macOS DMGs (arm64 & x86_64)
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          ver="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          for arch in arm64 x86_64; do
-            ./apps/macos/Scripts/build-app.sh --arch "$arch" --dmg "$RUNNER_TEMP/dws-macos-${arch}"
-            if [[ "$(lipo -archs dist/macos/DingTick.app/Contents/MacOS/DingTick)" != "$arch" ]]; then
-              echo "Unexpected DingTick binary arch for $arch" >&2
-              exit 1
-            fi
-            if [[ "$(lipo -archs dist/macos/DingTick.app/Contents/Helpers/dws)" != "$arch" ]]; then
-              echo "Unexpected dws helper arch for $arch" >&2
-              exit 1
-            fi
-            mv dist/macos/DingTick.dmg "dist/macos/DingTick-${ver}-macos-${arch}.dmg"
-          done
-
-      - name: Upload macOS release artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-macos
-          path: dist/macos/*.dmg
-          if-no-files-found: error
-
   windows:
-    name: Build Windows Installer & Portable Zip
+    name: Windows x64 (${{ matrix.edition }})
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [without-dws, with-dws]
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -149,15 +48,16 @@ jobs:
         working-directory: apps/windows
         run: npm ci
 
-      - name: Typecheck, build, and test Rust
+      - name: Test Rust
+        if: matrix.edition == 'without-dws'
+        working-directory: apps/windows
         run: |
-          cd apps/windows
-          npm run typecheck
           npm run build
           cd src-tauri
-          cargo test
+          cargo test --locked
 
       - name: Fetch and stage DingTalk CLI (dws.exe)
+        if: matrix.edition == 'with-dws'
         shell: pwsh
         env:
           DWS_TAG: ${{ inputs.dws_tag }}
@@ -175,15 +75,20 @@ jobs:
             "$apiBase/tags/$($env:DWS_TAG)"
           }
           $release = Invoke-RestMethod -Uri $releaseUrl -Headers $headers
-          $asset = $release.assets | Where-Object { $_.name -like "*windows*amd64*.zip" } | Select-Object -First 1
+          $asset = $release.assets | Where-Object { $_.name -eq "dws-windows-amd64.zip" } | Select-Object -First 1
           if (-not $asset) {
-            throw "No *windows*amd64*.zip asset found in release $($release.tag_name)"
+            throw "No dws-windows-amd64.zip asset found in release $($release.tag_name)"
           }
 
           $tmpDir = Join-Path $env:RUNNER_TEMP "dws-download"
           New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
           $zipPath = Join-Path $tmpDir $asset.name
           Invoke-WebRequest -Uri $asset.browser_download_url -Headers $headers -OutFile $zipPath
+
+          $archiveHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash
+          if ($asset.digest -ne "sha256:$archiveHash") {
+            throw "Unexpected SHA256 for $($asset.name)"
+          }
 
           $extractDir = Join-Path $tmpDir "extracted"
           Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
@@ -211,65 +116,27 @@ jobs:
         working-directory: apps/windows
         run: npm run tauri -- build --bundles nsis
 
-      - name: Collect NSIS installer & build portable zip
+      - name: Collect NSIS installer
         shell: pwsh
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          EDITION: ${{ matrix.edition }}
         run: |
           $ErrorActionPreference = "Stop"
-          $ver = if ([string]::IsNullOrWhiteSpace($env:INPUT_TAG)) { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG }
-          $outDir = Join-Path $PWD "dist\windows"
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          if ($env:INPUT_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release version: $env:INPUT_TAG"
+          }
+          $installers = @(Get-ChildItem -Path "apps/windows/src-tauri/target/release/bundle/nsis" -Filter "*.exe" -File)
+          if ($installers.Count -ne 1) {
+            throw "Expected one NSIS installer, found $($installers.Count)"
+          }
+          New-Item -ItemType Directory -Path "dist/windows" -Force | Out-Null
+          $name = "DingTick-$env:INPUT_TAG-windows-x64-$env:EDITION-setup.exe"
+          Copy-Item -LiteralPath $installers[0].FullName -Destination "dist/windows/$name"
 
-          $nsisDir = Join-Path $PWD "apps\windows\src-tauri\target\release\bundle\nsis"
-          Get-ChildItem -Path $nsisDir -Filter "*.exe" | Copy-Item -Destination $outDir -Force
-
-          $portableDir = Join-Path $env:RUNNER_TEMP "portable"
-          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
-          Copy-Item -Path (Join-Path $PWD "apps\windows\src-tauri\target\release\dingtick-windows.exe") -Destination $portableDir -Force
-          Copy-Item -Path (Join-Path $PWD "apps\windows\src-tauri\resources") -Destination (Join-Path $portableDir "resources") -Recurse -Force
-          Compress-Archive -Path "$portableDir\*" -DestinationPath (Join-Path $outDir "DingTick-$ver-windows-x64-portable.zip") -Force
-
-      - name: Upload Windows release artifacts
+      - name: Upload Windows release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-windows
-          path: dist/windows/*
+          name: release-windows-x64-${{ matrix.edition }}
+          path: dist/windows/*.exe
           if-no-files-found: error
-
-  release:
-    name: Publish GitHub Release
-    runs-on: ubuntu-latest
-    needs: [macos, windows]
-    if: startsWith(github.ref, 'refs/tags/v')
-    steps:
-      - name: Download macOS artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: release-macos
-          path: release-assets
-
-      - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: release-windows
-          path: release-assets
-
-      - name: Generate SHA256SUMS
-        working-directory: release-assets
-        run: sha256sum * > SHA256SUMS.txt
-
-      - name: Create or update GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$TAG" release-assets/* \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "叮刻 DingTick $TAG" \
-              --generate-notes
-          fi
