@@ -1,0 +1,4 @@
+{"success":true,"result":{"shiftVO":{"id":42,"sections":[{"rests":[
+  {"checkType":"OffDuty","checkTime":17400000},
+  {"checkType":"OnDuty","checkTime":13800000}
+]}]}}}

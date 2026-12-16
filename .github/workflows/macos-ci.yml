@@ -1,0 +1,29 @@
+name: macOS CI
+
+on:
+  push:
+    paths:
+      - "apps/macos/**"
+      - "spec/**"
+      - ".github/workflows/macos-ci.yml"
+  pull_request:
+    paths:
+      - "apps/macos/**"
+      - "spec/**"
+      - ".github/workflows/macos-ci.yml"
+
+jobs:
+  test:
+    name: Swift Package Tests
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Swift tests
+        working-directory: apps/macos
+        run: swift test
+
+      - name: Verify Intel (x86_64) build
+        working-directory: apps/macos
+        run: swift build --arch x86_64

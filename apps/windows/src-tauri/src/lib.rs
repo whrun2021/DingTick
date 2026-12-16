@@ -1,0 +1,1004 @@
+pub mod core;
+pub mod dingtalk;
+pub mod platform;
+pub mod state;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_notification::NotificationExt;
+use tokio::sync::Mutex;
+
+use crate::core::clock;
+use crate::core::statistics::StatisticsDay;
+use crate::core::model::{DingTalkError, Schedule};
+use crate::core::skin::AppSkin;
+use crate::dingtalk::DingTalkClient;
+use crate::platform::{PlatformBridge, SystemEvent};
+use crate::state::window_layout::{
+    resolve_panel_position, resolve_pill_position, MonitorRect, WindowPosition,
+};
+use crate::state::{AppState, AppStateDto, ConfirmManualEndResult};
+
+struct RuntimeContext {
+    state: Mutex<AppState>,
+    resource_dir: Option<PathBuf>,
+    platform: PlatformBridge,
+    pending_pill_pos: std::sync::Mutex<Option<(WindowPosition, i64)>>,
+    last_panel_blur_ms: AtomicI64,
+}
+
+impl RuntimeContext {
+    fn cli(&self) -> DingTalkClient {
+        DingTalkClient::new(self.resource_dir.clone())
+    }
+
+    async fn flush_pending_pill_pos(&self, force: bool) {
+        let candidate = {
+            let Ok(mut guard) = self.pending_pill_pos.lock() else {
+                return;
+            };
+            let Some((pos, updated_at)) = *guard else {
+                return;
+            };
+            if !force && clock::now_ms() - updated_at < 500 {
+                return;
+            }
+            *guard = None;
+            pos
+        };
+        let mut st = self.state.lock().await;
+        st.set_pill_position(candidate);
+    }
+}
+
+fn emit_state(app: &AppHandle, dto: &AppStateDto) {
+    let _ = app.emit("attendance://state", dto);
+}
+
+fn collect_monitor_rects(win: &tauri::WebviewWindow) -> (Vec<MonitorRect>, usize) {
+    let Ok(monitors) = win.available_monitors() else {
+        return (Vec::new(), 0);
+    };
+    let primary_name = win
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .and_then(|m| m.name().cloned());
+
+    let mut primary_idx = 0;
+    let rects = monitors
+        .into_iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            if let (Some(ref p), Some(name)) = (&primary_name, m.name()) {
+                if p == name {
+                    primary_idx = idx;
+                }
+            }
+            let wa = m.work_area();
+            MonitorRect {
+                x: wa.position.x,
+                y: wa.position.y,
+                width: wa.size.width as i32,
+                height: wa.size.height as i32,
+            }
+        })
+        .collect();
+    (rects, primary_idx)
+}
+
+fn position_main_panel_near_pill(app: &AppHandle, main_win: &tauri::WebviewWindow) {
+    let (monitors, primary_idx) = collect_monitor_rects(main_win);
+    if monitors.is_empty() {
+        return;
+    }
+    let panel_size = main_win
+        .outer_size()
+        .map(|s| (s.width as i32, s.height as i32))
+        .unwrap_or((400, 568));
+
+    let pill_rect = app.get_webview_window("pill").and_then(|pill| {
+        if !pill.is_visible().unwrap_or(false) {
+            return None;
+        }
+        let pos = pill.outer_position().ok()?;
+        let size = pill.outer_size().ok()?;
+        Some((pos.x, pos.y, size.width as i32, size.height as i32))
+    });
+
+    if let Some(target) = resolve_panel_position(panel_size, pill_rect, &monitors, primary_idx) {
+        let _ = main_win.set_position(PhysicalPosition::new(target.x, target.y));
+    }
+}
+
+fn toggle_window_visibility(app: &AppHandle, label: &str) {
+    if let Some(win) = app.get_webview_window(label) {
+        if win.is_visible().unwrap_or(false) {
+            let _ = win.hide();
+        } else {
+            if label == "main" {
+                if let Some(ctx) = app.try_state::<Arc<RuntimeContext>>() {
+                    let last_blur = ctx.last_panel_blur_ms.load(Ordering::Acquire);
+                    if clock::now_ms() - last_blur < 220 {
+                        return;
+                    }
+                }
+                position_main_panel_near_pill(app, &win);
+            }
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+}
+
+fn show_window(app: &AppHandle, label: &str) {
+    if let Some(win) = app.get_webview_window(label) {
+        if label == "main" {
+            position_main_panel_near_pill(app, &win);
+        }
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+// Keep the one-second clock and system event receiver responsive during CLI I/O.
+fn queue_refresh(app: &AppHandle, ctx: &Arc<RuntimeContext>, punches_only: bool) {
+    let app = app.clone();
+    let ctx = Arc::clone(ctx);
+    tauri::async_runtime::spawn(async move {
+        perform_refresh(&app, &ctx, false, punches_only).await;
+    });
+}
+
+async fn perform_refresh(
+    app: &AppHandle,
+    ctx: &Arc<RuntimeContext>,
+    recheck_breaks: bool,
+    punches_only: bool,
+) -> AppStateDto {
+    let mut current_recheck_breaks = recheck_breaks;
+    let mut current_punches_only = punches_only;
+
+    loop {
+        let (account, day, generation, should_fetch) = {
+            let mut st = ctx.state.lock().await;
+            let _ = st.update_clock(clock::now_ms());
+            if st.connecting {
+                return st.to_dto();
+            }
+            if st.syncing {
+                st.sync_again = true;
+                st.recheck_queued |= current_recheck_breaks;
+                if !current_punches_only {
+                    st.sync_again_full = true;
+                }
+                return st.to_dto();
+            }
+            let Some(acc) = st.account().cloned() else {
+                return st.to_dto();
+            };
+            let day = st
+                .snapshot
+                .as_ref()
+                .map(|s| s.day.clone())
+                .unwrap_or_else(|| clock::day(st.now_ms));
+            st.syncing = true;
+            st.start_check.mark_sync_started();
+            if !current_punches_only {
+                st.last_attempt_ms = Some(st.now_ms);
+            }
+            st.last_punch_attempt_ms = Some(st.now_ms);
+            (acc, day, st.generation, true)
+        };
+
+        if should_fetch {
+            let dto = ctx.state.lock().await.to_dto();
+            emit_state(app, &dto);
+        }
+
+        let cli = ctx.cli();
+        let (schedule_res, punches_res) = tokio::join!(
+            async {
+                if current_punches_only { None } else { Some(cli.schedule(&account, &day).await) }
+            },
+            cli.punches(&account, &day)
+        );
+
+        let mut break_target: Option<(String, u64)> = None;
+        let (dto, requested_again, next_full) = {
+            let mut st = ctx.state.lock().await;
+            if st.generation != generation {
+                return st.to_dto();
+            }
+            let now_ms = clock::now_ms();
+            let _ = st.update_clock(now_ms);
+            st.syncing = false;
+            current_recheck_breaks |= std::mem::take(&mut st.recheck_queued);
+            let requested_again = std::mem::take(&mut st.sync_again);
+            let next_full = std::mem::take(&mut st.sync_again_full);
+
+            if st.snapshot.as_ref().is_some_and(|s| s.day != day) {
+                current_punches_only = false;
+                continue;
+            }
+            if let Some(mut current) = st.snapshot.take() {
+                let mut changed = false;
+                if current.day == day {
+                    changed = true;
+                    if let Some(sched) = schedule_res {
+                        match sched {
+                            Ok(value) => {
+                                st.issue = None;
+                                let prev_class = current.shift().and_then(|s| s.class_id.clone());
+                                current.schedule = value;
+                                if current.schedule == Schedule::Rest {
+                                    current.manual_end_ms = None;
+                                }
+                                let new_class = current.shift().and_then(|s| s.class_id.clone());
+                                if new_class != prev_class {
+                                    st.break_request += 1;
+                                    current.break_periods = None;
+                                    current.breaks_checked_at_ms = None;
+                                    st.last_break_attempt_ms = None;
+                                    st.break_issue = None;
+                                }
+                                current.schedule_checked_at_ms = Some(now_ms);
+                                if let Some(cid) = new_class {
+                                    let stale_breaks = current
+                                        .breaks_checked_at_ms
+                                        .map(|ts| now_ms - ts >= 3_600_000)
+                                        .unwrap_or(true);
+                                    let retry_ok = st
+                                        .last_break_attempt_ms
+                                        .map(|ts| now_ms - ts >= 300_000)
+                                        .unwrap_or(true);
+                                    if !requested_again && (current_recheck_breaks || (stale_breaks && retry_ok)) {
+                                        st.last_break_attempt_ms = Some(now_ms);
+                                        st.break_request += 1;
+                                        break_target = Some((cid, st.break_request));
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                st.issue = Some(err);
+                            }
+                        }
+                    }
+
+                    match punches_res {
+                        Ok(map) => {
+                            st.punch_issue = None;
+                            for (k, v) in map {
+                                current.punches.insert(k, v);
+                            }
+                            current.punches_checked_at_ms = Some(now_ms);
+                        }
+                        Err(err) => {
+                            st.punch_issue = Some(err);
+                        }
+                    }
+                }
+                st.snapshot = Some(current);
+                if changed {
+                    st.persist_current_snapshot();
+                }
+            }
+
+            if !current_punches_only {
+                st.last_attempt_ms = Some(now_ms);
+            }
+            st.record_sync(current_punches_only);
+            if !requested_again {
+                let st_mut = &mut *st;
+                let lead_minutes = st_mut.start_reminder_lead_minutes();
+                st_mut.start_check.handle_sync_result(
+                    st_mut.snapshot.as_ref(),
+                    now_ms,
+                    lead_minutes,
+                    st_mut.issue,
+                    st_mut.punch_issue,
+                    current_punches_only,
+                );
+            }
+
+            let overlay = st.current_overlay();
+            ctx.platform.update_overlay(overlay.as_ref());
+            (st.to_dto(), requested_again, next_full)
+        };
+
+        emit_state(app, &dto);
+
+        if let Some((class_id, request)) = break_target {
+            let breaks_res = cli.breaks(&account, &class_id, &day).await;
+            let updated = {
+                let mut st = ctx.state.lock().await;
+                if st.generation != generation || st.break_request != request || clock::day(clock::now_ms()) != day {
+                    return st.to_dto();
+                }
+                let now_ms = clock::now_ms();
+                match breaks_res {
+                    Ok(periods) => {
+                        st.break_issue = None;
+                        let mut should_persist = false;
+                        if let Some(ref mut current) = st.snapshot {
+                            if let Some(shift) = current.shift().cloned() {
+                                let filtered = periods
+                                    .into_iter()
+                                    .filter(|p| p.start_ms >= shift.start_ms && p.end_ms <= shift.end_ms)
+                                    .collect();
+                                current.break_periods = Some(filtered);
+                                current.breaks_checked_at_ms = Some(now_ms);
+                                should_persist = true;
+                            }
+                        }
+                        if should_persist {
+                            st.persist_current_snapshot();
+                        }
+                    }
+                    Err(err) => {
+                        st.break_issue = Some(err);
+                    }
+                }
+                st.to_dto()
+            };
+            emit_state(app, &updated);
+            if !requested_again {
+                return updated;
+            }
+        } else if !requested_again {
+            return dto;
+        }
+
+        current_punches_only = !next_full && !current_recheck_breaks;
+    }
+}
+
+fn send_due_notifications(app: &AppHandle, st: &mut AppState) {
+    if st.needs_reconnect() || st.syncing || st.connecting {
+        return;
+    }
+    let now_ms = st.now_ms;
+    let Some(ref mut current) = st.snapshot else {
+        return;
+    };
+    let due: Vec<_> = current
+        .due_reminders(now_ms)
+        .into_iter()
+        .filter(|r| r.reference)
+        .collect();
+    if due.is_empty() {
+        return;
+    }
+    for reminder in &due {
+        current.sent.insert(reminder.punch);
+    }
+    for reminder in &due {
+        let _ = app
+            .notification()
+            .builder()
+            .title(reminder.title())
+            .body(reminder.body())
+            .show();
+    }
+    st.persist_current_snapshot();
+}
+
+#[tauri::command]
+async fn get_state(ctx: State<'_, Arc<RuntimeContext>>) -> Result<AppStateDto, String> {
+    let mut st = ctx.state.lock().await;
+    let _ = st.update_clock(clock::now_ms());
+    Ok(st.to_dto())
+}
+
+#[tauri::command]
+async fn refresh_attendance(
+    app: AppHandle,
+    ctx: State<'_, Arc<RuntimeContext>>,
+    recheck_breaks: bool,
+) -> Result<AppStateDto, String> {
+    Ok(perform_refresh(&app, &ctx, recheck_breaks, false).await)
+}
+
+#[tauri::command]
+async fn discover_accounts(
+    app: AppHandle,
+    ctx: State<'_, Arc<RuntimeContext>>,
+    sign_in: bool,
+) -> Result<AppStateDto, String> {
+    {
+        let mut st = ctx.state.lock().await;
+        if st.connecting || st.syncing {
+            return Ok(st.to_dto());
+        }
+        st.connecting = true;
+        st.discovered_accounts = None;
+        st.connection_message = None;
+        emit_state(&app, &st.to_dto());
+    }
+
+    let cli = ctx.cli();
+    let res = async {
+        if sign_in {
+            cli.login().await?;
+        }
+        cli.accounts().await
+    }
+    .await;
+
+    let dto = {
+        let mut st = ctx.state.lock().await;
+        st.connecting = false;
+        match res {
+            Ok(accounts) => {
+                if accounts.is_empty() {
+                    st.connection_message =
+                        Some("请先在浏览器完成钉钉扫码和组织授权。".to_string());
+                }
+                st.discovered_accounts = Some(accounts);
+            }
+            Err(err) => {
+                st.connection_message = Some(err.to_string());
+            }
+        }
+        st.to_dto()
+    };
+    emit_state(&app, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn bind_account(
+    app: AppHandle,
+    ctx: State<'_, Arc<RuntimeContext>>,
+    account_id: String,
+) -> Result<AppStateDto, String> {
+    let found = {
+        let mut st = ctx.state.lock().await;
+        let account = st
+            .discovered_accounts
+            .as_ref()
+            .and_then(|list| list.iter().find(|a| a.id == account_id).cloned());
+        if let Some(acc) = account {
+            st.bind_account(acc);
+            let dto = st.to_dto();
+            emit_state(&app, &dto);
+            true
+        } else {
+            false
+        }
+    };
+    if found {
+        Ok(perform_refresh(&app, &ctx, true, false).await)
+    } else {
+        Ok(ctx.state.lock().await.to_dto())
+    }
+}
+
+#[tauri::command]
+async fn hide_accounts(
+    app: AppHandle,
+    ctx: State<'_, Arc<RuntimeContext>>,
+) -> Result<AppStateDto, String> {
+    let mut st = ctx.state.lock().await;
+    st.discovered_accounts = None;
+    st.connection_message = None;
+    let dto = st.to_dto();
+    emit_state(&app, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn attendance_statistics(
+    ctx: State<'_, Arc<RuntimeContext>>,
+    account_id: String,
+    start: Option<String>,
+) -> Result<Vec<StatisticsDay>, String> {
+    let (account, generation, cached, today) = {
+        let st = ctx.state.lock().await;
+        let account = st.account().filter(|a| a.id == account_id).cloned().ok_or("账号已更换")?;
+        (account, st.generation, st.statistics_cache(), clock::day(st.now_ms))
+    };
+    let Some(start) = start else {
+        return Ok(cached.iter().map(StatisticsDay::cached).collect());
+    };
+    let first = clock::date_on_day("00:00", &start).ok_or("日期无效")?;
+    if clock::day(first) != start || start > today { return Err("日期无效".into()); }
+    let end = clock::day(first + 6 * 86_400_000).min(today.clone());
+    let data = ctx.cli().punch_history(&account, &start, &end).await.map_err(|e| e.to_string())?;
+    if ctx.state.lock().await.generation != generation { return Err("账号已更换".into()); }
+    let mut rows = Vec::new();
+    for index in 0..7 {
+        let day = clock::day(first + index * 86_400_000);
+        if day > end { break; }
+        let mut snap = cached.iter().find(|s| s.day == day).cloned()
+            .unwrap_or_else(|| crate::core::model::Snapshot::new(&account_id, &day));
+        let result = crate::core::response::punch_result(&data, &account.user_id, &day, &today)
+            .map_err(|e| e.to_string())?;
+        snap.punches = result.punches;
+        rows.push(StatisticsDay::from_snapshot(&snap, &today, result.flags, result.planned_end));
+    }
+    Ok(rows)
+}
+
+#[tauri::command]
+async fn set_skin(
+    app: AppHandle,
+    ctx: State<'_, Arc<RuntimeContext>>,
+    skin: String,
+) -> Result<AppStateDto, String> {
+    let mut st = ctx.state.lock().await;
+    st.set_skin(AppSkin::resolve(Some(&skin)));
+    let dto = st.to_dto();
+    emit_state(&app, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn set_start_reminder_lead_minutes(
+    app: AppHandle,
+    ctx: State<'_, Arc<RuntimeContext>>,
+    minutes: i64,
+) -> Result<AppStateDto, String> {
+    let mut st = ctx.state.lock().await;
+    st.set_start_reminder_lead_minutes(minutes, clock::now_ms());
+    let overlay = st.current_overlay();
+    ctx.platform.update_overlay(overlay.as_ref());
+    let dto = st.to_dto();
+    emit_state(&app, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn confirm_manual_end(
+    app: AppHandle,
+    ctx: State<'_, Arc<RuntimeContext>>,
+    hhmm: String,
+) -> Result<ConfirmManualEndResult, String> {
+    let mut st = ctx.state.lock().await;
+    let accepted = st.confirm_manual_end(&hhmm, clock::now_ms());
+    if accepted {
+        send_due_notifications(&app, &mut st);
+    }
+    let dto = st.to_dto();
+    emit_state(&app, &dto);
+    Ok(ConfirmManualEndResult {
+        accepted,
+        state: dto,
+    })
+}
+
+#[tauri::command]
+async fn clear_manual_end(
+    app: AppHandle,
+    ctx: State<'_, Arc<RuntimeContext>>,
+) -> Result<AppStateDto, String> {
+    let mut st = ctx.state.lock().await;
+    st.clear_manual_end(clock::now_ms());
+    let dto = st.to_dto();
+    emit_state(&app, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn preview_overlay(ctx: State<'_, Arc<RuntimeContext>>, end: bool) -> Result<(), String> {
+    let st = ctx.state.lock().await;
+    if st.system_inactive || st.current_overlay().is_some() {
+        return Err("当前无法预览，请在提醒结束后重试。".into());
+    }
+    if !ctx.platform.preview_overlay(end) {
+        return Err("无法启动提醒预览。".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn dismiss_overlay(
+    app: AppHandle,
+    ctx: State<'_, Arc<RuntimeContext>>,
+) -> Result<AppStateDto, String> {
+    let mut st = ctx.state.lock().await;
+    st.dismiss_overlay(clock::now_ms());
+    let overlay = st.current_overlay();
+    ctx.platform.update_overlay(overlay.as_ref());
+    let dto = st.to_dto();
+    emit_state(&app, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn set_autostart(
+    app: AppHandle,
+    ctx: State<'_, Arc<RuntimeContext>>,
+    enabled: bool,
+) -> Result<AppStateDto, String> {
+    let manager = app.autolaunch();
+    let res = if enabled {
+        manager.enable()
+    } else {
+        manager.disable()
+    };
+    if let Err(err) = res {
+        return Err(err.to_string());
+    }
+    let mut st = ctx.state.lock().await;
+    st.autostart_enabled = manager.is_enabled().unwrap_or(enabled);
+    let dto = st.to_dto();
+    emit_state(&app, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn open_statistics(app: AppHandle) -> Result<(), String> {
+    // WebView2 creation must happen outside the synchronous tray event callback.
+    static OPEN: Mutex<()> = Mutex::const_new(());
+    let _guard = OPEN.lock().await;
+    let window = match app.get_webview_window("statistics") {
+        Some(window) => window,
+        None => tauri::WebviewWindowBuilder::new(
+            &app, "statistics", tauri::WebviewUrl::App("statistics.html".into()),
+        )
+        .title("叮刻 · 考勤统计")
+        .inner_size(1120.0, 780.0)
+        .min_inner_size(960.0, 680.0)
+        .center()
+        .build()
+        .map_err(|e| e.to_string())?,
+    };
+    if window.is_minimized().map_err(|e| e.to_string())? {
+        window.unminimize().map_err(|e| e.to_string())?;
+    }
+    window.show().map_err(|e| e.to_string())?;
+    window.set_focus().map_err(|e| e.to_string())?;
+    if let Some(panel) = app.get_webview_window("main") {
+        let _ = panel.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn toggle_panel(app: AppHandle) -> Result<(), String> {
+    toggle_window_visibility(&app, "main");
+    Ok(())
+}
+
+#[tauri::command]
+async fn toggle_pill(
+    app: AppHandle,
+    ctx: State<'_, Arc<RuntimeContext>>,
+) -> Result<AppStateDto, String> {
+    let mut st = ctx.state.lock().await;
+    let next = !st.pill_visible();
+    st.set_pill_visible(next);
+    if let Some(win) = app.get_webview_window("pill") {
+        if next {
+            let _ = win.show();
+        } else {
+            let _ = win.hide();
+        }
+    }
+    let dto = st.to_dto();
+    emit_state(&app, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn quit_app(app: AppHandle, ctx: State<'_, Arc<RuntimeContext>>) -> Result<(), String> {
+    ctx.flush_pending_pill_pos(true).await;
+    ctx.platform.shutdown();
+    app.exit(0);
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let mut builder = tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ));
+
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_window(app, "main");
+        }));
+    }
+
+    builder
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let resource_dir = app.path().resource_dir().ok().map(|p| p.join("resources"));
+            let store_path = app
+                .path()
+                .app_local_data_dir()
+                .ok()
+                .map(|p| p.join("state.json"));
+            let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
+
+            let mut initial_state = AppState::load(store_path, autostart_enabled);
+            if initial_state.account().is_none()
+                && !DingTalkClient::new(resource_dir.clone()).has_executable()
+            {
+                initial_state.issue = Some(DingTalkError::MissingCLI);
+            }
+            let pill_visible = initial_state.pill_visible();
+            let saved_pill_pos = initial_state.pill_position();
+            if let Some(pill_win) = app.get_webview_window("pill") {
+                let (monitors, primary_idx) = collect_monitor_rects(&pill_win);
+                let pill_size = pill_win
+                    .outer_size()
+                    .map(|s| (s.width as i32, s.height as i32))
+                    .unwrap_or((156, 38));
+                if let Some(pos) =
+                    resolve_pill_position(saved_pill_pos, pill_size, &monitors, primary_idx)
+                {
+                    let _ = pill_win.set_position(PhysicalPosition::new(pos.x, pos.y));
+                }
+                if pill_visible {
+                    let _ = pill_win.show();
+                } else {
+                    let _ = pill_win.hide();
+                }
+            }
+
+            let (sys_tx, mut sys_rx) = tokio::sync::mpsc::unbounded_channel::<SystemEvent>();
+            let platform = PlatformBridge::new(move |event| {
+                let _ = sys_tx.send(event);
+            });
+
+            let ctx = Arc::new(RuntimeContext {
+                state: Mutex::new(initial_state),
+                resource_dir,
+                platform,
+                pending_pill_pos: std::sync::Mutex::new(None),
+                last_panel_blur_ms: AtomicI64::new(0),
+            });
+            app.manage(ctx.clone());
+
+            if let Some(pill_win) = app.get_webview_window("pill") {
+                let ctx_pill = ctx.clone();
+                pill_win.on_window_event(move |event| {
+                    if let WindowEvent::Moved(pos) = event {
+                        if let Ok(mut guard) = ctx_pill.pending_pill_pos.lock() {
+                            *guard = Some((
+                                WindowPosition { x: pos.x, y: pos.y },
+                                clock::now_ms(),
+                            ));
+                        }
+                    }
+                });
+            }
+
+            if let Some(main_win) = app.get_webview_window("main") {
+                let main_handle = main_win.clone();
+                let ctx_main = ctx.clone();
+                main_win.on_window_event(move |event| match event {
+                    WindowEvent::Focused(false) => {
+                        if main_handle.is_visible().unwrap_or(false) {
+                            ctx_main
+                                .last_panel_blur_ms
+                                .store(clock::now_ms(), Ordering::Release);
+                            let _ = main_handle.hide();
+                        }
+                    }
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = main_handle.hide();
+                    }
+                    _ => {}
+                });
+            }
+
+            // Build system tray icon and menu
+            let item_panel = MenuItemBuilder::with_id("toggle_panel", "显示/隐藏考勤面板").build(app)?;
+            let item_statistics = MenuItemBuilder::with_id("statistics", "考勤统计").build(app)?;
+            let item_pill = MenuItemBuilder::with_id("toggle_pill", "显示/隐藏悬浮胶囊").build(app)?;
+            let item_refresh = MenuItemBuilder::with_id("refresh", "立即刷新考勤").build(app)?;
+            let item_quit = MenuItemBuilder::with_id("quit", "退出叮刻").build(app)?;
+            let tray_menu = MenuBuilder::new(app)
+                .items(&[&item_panel, &item_statistics, &item_pill, &item_refresh, &item_quit])
+                .build()?;
+
+            let ctx_menu = ctx.clone();
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&tray_menu)
+                .tooltip("叮刻 · 考勤计时")
+                .on_menu_event(move |app, event| {
+                    let id = event.id().as_ref();
+                    match id {
+                        "toggle_panel" => toggle_window_visibility(app, "main"),
+                        "statistics" => {
+                            let handle = app.clone();
+                            let context = ctx_menu.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let bound = context.state.lock().await.account().is_some();
+                                if !bound || open_statistics(handle.clone()).await.is_err() {
+                                    show_window(&handle, "main");
+                                }
+                            });
+                        }
+                        "toggle_pill" => {
+                            let app_clone = app.clone();
+                            let ctx_clone = ctx_menu.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let mut st = ctx_clone.state.lock().await;
+                                let next = !st.pill_visible();
+                                st.set_pill_visible(next);
+                                if let Some(win) = app_clone.get_webview_window("pill") {
+                                    if next {
+                                        let _ = win.show();
+                                    } else {
+                                        let _ = win.hide();
+                                    }
+                                }
+                                emit_state(&app_clone, &st.to_dto());
+                            });
+                        }
+                        "refresh" => {
+                            let app_clone = app.clone();
+                            let ctx_clone = ctx_menu.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = perform_refresh(&app_clone, &ctx_clone, true, false).await;
+                            });
+                        }
+                        "quit" => {
+                            let app_clone = app.clone();
+                            let ctx_clone = ctx_menu.clone();
+                            tauri::async_runtime::spawn(async move {
+                                ctx_clone.flush_pending_pill_pos(true).await;
+                                ctx_clone.platform.shutdown();
+                                app_clone.exit(0);
+                            });
+                        }
+                        _ => {}
+                    }
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        toggle_window_visibility(tray.app_handle(), "main");
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _ = tray_builder.build(app)?;
+
+            // Wake / unlock / lock / sleep event listener
+            let app_wake = handle.clone();
+            let ctx_wake = ctx.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some(event) = sys_rx.recv().await {
+                    match event {
+                        SystemEvent::LockOrSleep => {
+                            let dto = {
+                                let mut st = ctx_wake.state.lock().await;
+                                st.clear_start_alert();
+                                let overlay = st.current_overlay();
+                                ctx_wake.platform.update_overlay(overlay.as_ref());
+                                st.to_dto()
+                            };
+                            emit_state(&app_wake, &dto);
+                        }
+                        SystemEvent::WakeOrUnlock => {
+                            {
+                                let mut st = ctx_wake.state.lock().await;
+                                let _ = st.update_clock(clock::now_ms());
+                                st.request_start_check();
+                                let overlay = st.current_overlay();
+                                ctx_wake.platform.update_overlay(overlay.as_ref());
+                                emit_state(&app_wake, &st.to_dto());
+                            }
+                            queue_refresh(&app_wake, &ctx_wake, false);
+                        }
+                    }
+                }
+            });
+
+            // Initial refresh & 1-second timer loop
+            let app_loop = handle.clone();
+            let ctx_loop = ctx.clone();
+            tauri::async_runtime::spawn(async move {
+                {
+                    let mut st = ctx_loop.state.lock().await;
+                    let _ = st.update_clock(clock::now_ms());
+                    st.request_start_check();
+                }
+                queue_refresh(&app_loop, &ctx_loop, false);
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await; // initial refresh already queued
+                loop {
+                    ticker.tick().await;
+                    ctx_loop.flush_pending_pill_pos(false).await;
+                    let (crossed, need_full_refresh, need_punches_refresh, overlay_opt, dto) = {
+                        let mut st = ctx_loop.state.lock().await;
+                        let now_ms = clock::now_ms();
+                        let crossed = st.update_clock(now_ms);
+                        send_due_notifications(&app_loop, &mut st);
+
+                        let can_poll = st.account().is_some()
+                            && !st.syncing
+                            && !st.connecting
+                            && !st.needs_reconnect()
+                            && st.issue != Some(DingTalkError::MissingCLI)
+                            && st.punch_issue != Some(DingTalkError::MissingCLI);
+
+                        let lead_minutes = st.start_reminder_lead_minutes();
+                        let need_window_entry = can_poll
+                            && !st.system_inactive
+                            && st.start_check.should_request_window_entry_check(
+                                st.snapshot.as_ref(),
+                                now_ms,
+                                lead_minutes,
+                            );
+                        if need_window_entry {
+                            st.start_check.request_window_entry_check(lead_minutes);
+                        }
+                        let need_quick_retry =
+                            can_poll && st.start_check.needs_quick_retry(now_ms);
+                        let need_interval_refresh = can_poll
+                            && st
+                                .retry_interval_secs()
+                                .map(|secs| {
+                                    now_ms - st.last_attempt_ms.unwrap_or(0) >= secs * 1000
+                                })
+                                .unwrap_or(false);
+                        let need_full =
+                            need_window_entry || need_quick_retry || need_interval_refresh;
+
+                        let overlay_opt = st.current_overlay();
+                        let need_punches = can_poll
+                            && !need_full
+                            && overlay_opt.is_some()
+                            && (now_ms - st.last_punch_attempt_ms.unwrap_or(0) >= 15_000);
+
+                        (crossed, need_full, need_punches, overlay_opt, st.to_dto())
+                    };
+
+                    ctx_loop.platform.update_overlay(overlay_opt.as_ref());
+                    emit_state(&app_loop, &dto);
+
+                    if crossed || need_full_refresh {
+                        queue_refresh(&app_loop, &ctx_loop, false);
+                    } else if need_punches_refresh {
+                        queue_refresh(&app_loop, &ctx_loop, true);
+                    }
+                }
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            refresh_attendance,
+            discover_accounts,
+            bind_account,
+            hide_accounts,
+            attendance_statistics,
+            set_skin,
+            set_start_reminder_lead_minutes,
+            confirm_manual_end,
+            clear_manual_end,
+            preview_overlay,
+            dismiss_overlay,
+            set_autostart,
+            open_statistics,
+            toggle_panel,
+            toggle_pill,
+            quit_app,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running DingTick Windows application");
+}

@@ -1,0 +1,9 @@
+{"ok":true,"data":{"records":[
+  {"userId":"me","workDate":1796659200000,"checkType":"OnDuty","userCheckTime":1796692562000,
+   "timeResult":"Normal","recordId":123,"record":{"checkType":"OnDuty","userCheckTime":1796692562000}},
+  {"userId":"me","workDate":"2026-12-08","checkType":"OffDuty","planCheckTime":"2026-12-08 18:16:02"},
+  {"userId":"me","workDate":"2026-12-08","checkType":"OffDuty","userCheckTime":"18:01","timeResult":"NotSigned",
+   "record":{"userId":"me","workDate":"2026-12-08","checkType":"OffDuty","userCheckTime":"18:01"}},
+  {"userId":"me","workDate":"2026-12-08","checkType":"OffDuty","userCheckTime":"18:12","timeResult":"Absenteeism","recordId":0},
+  {"userId":"else","workDate":"2026-12-08","checkType":"OffDuty","userCheckTime":"2026-12-08 18:20:00"}
+]}}

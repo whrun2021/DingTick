@@ -1,0 +1,234 @@
+{
+  "day": "2026-12-08",
+  "defaultShift": {
+    "start": "09:00:00",
+    "end": "18:00:00",
+    "classId": "42"
+  },
+  "cases": [
+    {
+      "name": "disconnected when snapshot is null",
+      "snapshot": null,
+      "now": "2026-12-08T18:30:00+08:00",
+      "expected": { "kind": "disconnected" }
+    },
+    {
+      "name": "pending when schedule is pending",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "pending"
+      },
+      "now": "2026-12-08T18:30:00+08:00",
+      "expected": { "kind": "pending" }
+    },
+    {
+      "name": "pending when snapshot day does not match now day",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work",
+        "adjustedEnd": "18:12:00",
+        "endPunch": "18:24:00"
+      },
+      "now": "2026-12-09T18:30:00+08:00",
+      "expected": { "kind": "pending" }
+    },
+    {
+      "name": "rest day",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "rest"
+      },
+      "now": "2026-12-08T18:30:00+08:00",
+      "expected": { "kind": "rest" }
+    },
+    {
+      "name": "morning before start 15m",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work"
+      },
+      "now": "2026-12-08T08:45:00+08:00",
+      "expected": { "kind": "beforeStart", "seconds": 900 }
+    },
+    {
+      "name": "morning before start 1s",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work"
+      },
+      "now": "2026-12-08T08:59:59+08:00",
+      "expected": { "kind": "beforeStart", "seconds": 1 }
+    },
+    {
+      "name": "morning exact start due",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work"
+      },
+      "now": "2026-12-08T09:00:00+08:00",
+      "expected": { "kind": "startDue" }
+    },
+    {
+      "name": "morning flexible start 1s",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work"
+      },
+      "now": "2026-12-08T09:00:01+08:00",
+      "expected": { "kind": "flexibleStart", "seconds": 1 }
+    },
+    {
+      "name": "morning flexible start exact boundary 30m",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work"
+      },
+      "now": "2026-12-08T09:30:00+08:00",
+      "expected": { "kind": "flexibleStart", "seconds": 1800 }
+    },
+    {
+      "name": "morning past flexible start 30m01s",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work"
+      },
+      "now": "2026-12-08T09:30:01+08:00",
+      "expected": { "kind": "pastFlexibleStart", "seconds": 1801 }
+    },
+    {
+      "name": "after start punch countdown to reference end",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work",
+        "startPunch": "09:12:00"
+      },
+      "now": "2026-12-08T10:00:00+08:00",
+      "expected": { "kind": "beforeEnd", "seconds": 28800, "source": "reference" }
+    },
+    {
+      "name": "1s before reference end",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work",
+        "startPunch": "09:12:00"
+      },
+      "now": "2026-12-08T17:59:59+08:00",
+      "expected": { "kind": "beforeEnd", "seconds": 1, "source": "reference" }
+    },
+    {
+      "name": "reference end reached pauses for confirmation",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work",
+        "startPunch": "09:12:00"
+      },
+      "now": "2026-12-08T18:00:00+08:00",
+      "expected": { "kind": "needsEndConfirmation" }
+    },
+    {
+      "name": "past reference end still waits confirmation",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work",
+        "startPunch": "09:12:00"
+      },
+      "now": "2026-12-08T18:20:00+08:00",
+      "expected": { "kind": "needsEndConfirmation" }
+    },
+    {
+      "name": "late manual confirmation back-calculates overtime",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work",
+        "startPunch": "09:12:00",
+        "manualEnd": "18:12:00"
+      },
+      "now": "2026-12-08T18:20:00+08:00",
+      "expected": { "kind": "overtime", "seconds": 480 }
+    },
+    {
+      "name": "dingtalk adjusted end overrides manual end",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work",
+        "adjustedEnd": "18:21:00",
+        "manualEnd": "18:12:00",
+        "startPunch": "09:12:00"
+      },
+      "now": "2026-12-08T18:20:00+08:00",
+      "expected": { "kind": "beforeEnd", "seconds": 60, "source": "dingtalk" }
+    },
+    {
+      "name": "confirmed end due even without start punch",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work",
+        "adjustedEnd": "18:12:00"
+      },
+      "now": "2026-12-08T18:12:00+08:00",
+      "expected": { "kind": "endDue" }
+    },
+    {
+      "name": "confirmed end enters overtime 1s later even without start punch",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work",
+        "adjustedEnd": "18:12:00"
+      },
+      "now": "2026-12-08T18:12:01+08:00",
+      "expected": { "kind": "overtime", "seconds": 1 }
+    },
+    {
+      "name": "completed end punch with confirmed end calculates overtime",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work",
+        "adjustedEnd": "18:12:00",
+        "endPunch": "18:24:00"
+      },
+      "now": "2026-12-08T18:30:00+08:00",
+      "expected": { "kind": "completed", "punch": "18:24:00", "overtime": 720 }
+    },
+    {
+      "name": "completed early punch clamps overtime to zero",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work",
+        "manualEnd": "18:12:00",
+        "endPunch": "18:11:00"
+      },
+      "now": "2026-12-08T18:30:00+08:00",
+      "expected": { "kind": "completed", "punch": "18:11:00", "overtime": 0 }
+    },
+    {
+      "name": "completed end punch with reference only leaves overtime null",
+      "snapshot": {
+        "accountId": "corp:me",
+        "day": "2026-12-08",
+        "schedule": "work",
+        "endPunch": "18:24:00"
+      },
+      "now": "2026-12-08T18:30:00+08:00",
+      "expected": { "kind": "completed", "punch": "18:24:00", "overtime": null }
+    }
+  ]
+}

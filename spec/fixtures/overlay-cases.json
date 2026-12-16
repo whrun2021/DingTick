@@ -1,0 +1,19 @@
+[
+  {"now":"07:59:59","armed":true,"expected":"none"},
+  {"now":"08:00","expected":"none"},
+  {"now":"08:00","armed":true,"expected":"start"},
+  {"now":"08:44:59","armed":true,"lead":15,"expected":"none"},
+  {"now":"08:45","armed":true,"lead":15,"expected":"start"},
+  {"now":"09:00","armed":true,"rest":true,"expected":"none"},
+  {"now":"09:00","armed":true,"nextDay":true,"expected":"none"},
+  {"now":"09:00","armed":true,"punched":"start","expected":"none"},
+  {"now":"18:00","expected":"none"},
+  {"now":"18:15:51","end":"18:16:02","expected":"none"},
+  {"now":"18:15:52","end":"18:16:02","armed":true,"expected":"10"},
+  {"now":"18:15:53","end":"18:20","expected":"none"},
+  {"now":"18:16:01","end":"18:16:02","expected":"1"},
+  {"now":"18:16:01","end":"18:16:02","punched":"end","expected":"none"},
+  {"now":"18:16:02","end":"18:16:02","expected":"end"},
+  {"now":"18:19","end":"18:16:02","dismissed":true,"expected":"none"},
+  {"now":"18:19","end":"18:16:02","punched":"end","expected":"none"}
+]

@@ -1,0 +1,162 @@
+name: Windows CI
+
+on:
+  push:
+    paths:
+      - "apps/windows/**"
+      - "spec/**"
+      - ".github/workflows/windows-ci.yml"
+  pull_request:
+    paths:
+      - "apps/windows/**"
+      - "spec/**"
+      - ".github/workflows/windows-ci.yml"
+  workflow_dispatch:
+    inputs:
+      dws_tag:
+        description: "Optional DingTalk Workspace CLI (dws) release tag (defaults to latest)"
+        required: false
+        default: ""
+
+jobs:
+  check:
+    name: Typecheck, Build & Rust Tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/windows/package-lock.json
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/windows/src-tauri -> target"
+
+      - name: Install frontend dependencies
+        working-directory: apps/windows
+        run: npm ci
+
+      - name: Typecheck and build frontend
+        working-directory: apps/windows
+        run: |
+          npm run typecheck
+          npm run build
+
+      - name: Run Rust unit & spec fixture tests
+        working-directory: apps/windows/src-tauri
+        run: cargo test
+
+  package:
+    name: Package Windows Installer & Portable Zip
+    runs-on: windows-latest
+    needs: check
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/windows/package-lock.json
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/windows/src-tauri -> target"
+
+      - name: Install frontend dependencies
+        working-directory: apps/windows
+        run: npm ci
+
+      - name: Fetch and stage DingTalk CLI (dws.exe)
+        shell: pwsh
+        env:
+          DWS_TAG: ${{ inputs.dws_tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $headers = @{ "User-Agent" = "DingTick-Windows-CI" }
+          if ($env:GH_TOKEN) {
+            $headers["Authorization"] = "Bearer $($env:GH_TOKEN)"
+          }
+          $apiBase = "https://api.github.com/repos/DingTalk-Real-AI/dingtalk-workspace-cli/releases"
+          $releaseUrl = if ([string]::IsNullOrWhiteSpace($env:DWS_TAG)) {
+            "$apiBase/latest"
+          } else {
+            "$apiBase/tags/$($env:DWS_TAG)"
+          }
+          $release = Invoke-RestMethod -Uri $releaseUrl -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -like "*windows*amd64*.zip" } | Select-Object -First 1
+          if (-not $asset) {
+            throw "No *windows*amd64*.zip asset found in release $($release.tag_name)"
+          }
+
+          $tmpDir = Join-Path $env:RUNNER_TEMP "dws-download"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          $zipPath = Join-Path $tmpDir $asset.name
+          Invoke-WebRequest -Uri $asset.browser_download_url -Headers $headers -OutFile $zipPath
+
+          $extractDir = Join-Path $tmpDir "extracted"
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          $dwsExe = Get-ChildItem -Path $extractDir -Recurse -Filter "dws.exe" | Select-Object -First 1
+          if (-not $dwsExe) {
+            throw "dws.exe not found inside $($asset.name)"
+          }
+
+          $resDir = Join-Path $PWD "apps\windows\src-tauri\resources"
+          New-Item -ItemType Directory -Force -Path $resDir | Out-Null
+          Copy-Item -Path $dwsExe.FullName -Destination (Join-Path $resDir "dws.exe") -Force
+
+          foreach ($docName in @("LICENSE", "NOTICE")) {
+            $docFile = Get-ChildItem -Path $extractDir -Recurse -Filter $docName | Select-Object -First 1
+            if ($docFile) {
+              Copy-Item -Path $docFile.FullName -Destination (Join-Path $resDir $docName) -Force
+            }
+          }
+
+          $hash = (Get-FileHash -Path (Join-Path $resDir "dws.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path (Join-Path $resDir "RuntimeID.txt") -Value $hash -NoNewline -Encoding UTF8
+          Write-Host "Staged dws.exe ($($release.tag_name)) SHA256=$hash"
+
+      - name: Build Tauri NSIS installer
+        working-directory: apps/windows
+        run: npm run tauri -- build --bundles nsis
+
+      - name: Collect NSIS installer & build portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = Join-Path $PWD "dist\windows"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $nsisDir = Join-Path $PWD "apps\windows\src-tauri\target\release\bundle\nsis"
+          Get-ChildItem -Path $nsisDir -Filter "*.exe" | Copy-Item -Destination $outDir -Force
+
+          $portableDir = Join-Path $env:RUNNER_TEMP "portable"
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item -Path (Join-Path $PWD "apps\windows\src-tauri\target\release\dingtick-windows.exe") -Destination $portableDir -Force
+          Copy-Item -Path (Join-Path $PWD "apps\windows\src-tauri\resources") -Destination (Join-Path $portableDir "resources") -Recurse -Force
+          Compress-Archive -Path "$portableDir\*" -DestinationPath (Join-Path $outDir "DingTick-windows-x64-portable.zip") -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dingtick-windows-x64
+          path: dist/windows/*
+          if-no-files-found: error

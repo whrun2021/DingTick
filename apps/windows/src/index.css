@@ -1,0 +1,42 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.dingtick-scroll::-webkit-scrollbar {
+  width: 4px;
+}
+
+.dingtick-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.dingtick-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 999px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .preview-glow {
+    animation: preview-pulse 1.35s ease-in-out infinite alternate;
+  }
+}
+
+@keyframes preview-pulse {
+  from { opacity: 0.95; }
+  to { opacity: 0.38; }
+}
