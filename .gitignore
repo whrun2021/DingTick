@@ -16,3 +16,9 @@ apps/windows/src-tauri/resources/dws.exe
 apps/windows/src-tauri/resources/LICENSE
 apps/windows/src-tauri/resources/NOTICE
 apps/windows/src-tauri/resources/RuntimeID.txt
+
+# Xcode
+xcuserdata/
+DerivedData/
+*.xcscmblueprint
+*.xccheckout

@@ -1,0 +1,163 @@
+name: DingTick
+options:
+  bundleIdPrefix: com.dingtick
+  deploymentTarget:
+    macOS: "14.0"
+  developmentLanguage: zh-Hans
+  knownRegions:
+    - zh-Hans
+    - en
+  createIntermediateGroups: true
+
+settings:
+  base:
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    SWIFT_VERSION: "6.0"
+    SWIFT_PACKAGE_NAME: DingTick
+    DEVELOPMENT_TEAM: "28KD37WDEK"
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.7.0"
+    CURRENT_PROJECT_VERSION: "12"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+  configs:
+    Debug:
+      SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+      ENABLE_TESTABILITY: YES
+    Release:
+      SWIFT_OPTIMIZATION_LEVEL: "-Osize"
+      DEAD_CODE_STRIPPING: YES
+      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+
+targets:
+  DingTickCore:
+    type: library.static
+    platform: macOS
+    sources:
+      - path: Sources/DingTickCore
+    settings:
+      base:
+        PRODUCT_NAME: DingTickCore
+        PRODUCT_MODULE_NAME: DingTickCore
+        DEFINES_MODULE: YES
+        SKIP_INSTALL: YES
+        CODE_SIGN_IDENTITY: ""
+        SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
+
+  DingTick:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/DingTick
+      - path: Scripts
+        includes:
+          - AppIcon.icns
+          - "*.lproj"
+          - "*.lproj/InfoPlist.strings"
+        buildPhase: resources
+      - path: Scripts/Info.plist
+        buildPhase: none
+      - path: DingTick.entitlements
+        buildPhase: none
+    dependencies:
+      - target: DingTickCore
+        embed: false
+    settings:
+      base:
+        PRODUCT_NAME: DingTick
+        PRODUCT_BUNDLE_IDENTIFIER: com.dingtick.macos
+        INFOPLIST_FILE: Scripts/Info.plist
+        CODE_SIGN_ENTITLEMENTS: DingTick.entitlements
+        CODE_SIGN_IDENTITY: "Apple Development"
+        ENABLE_HARDENED_RUNTIME: YES
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        SWIFT_UPCOMING_FEATURE_NONISOLATED_NONSENDING_BY_DEFAULT: YES
+        COMBINE_HIDPI_IMAGES: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+        ARCHS: "$(ARCHS_STANDARD)"
+    postBuildScripts:
+      - name: Embed Bundled dws Helper (Optional)
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          dws_release="${DINGTICK_DWS_RELEASE_DIR:-}"
+          if [[ -z "$dws_release" ]]; then
+            exit 0
+          fi
+          if [[ ! -x "$dws_release/dws" ]]; then
+            printf 'error: Missing executable dws at: %s/dws\n' "$dws_release" >&2
+            exit 1
+          fi
+
+          dws_archs="$(lipo -archs "$dws_release/dws" 2>/dev/null || true)"
+          for arch in ${ARCHS}; do
+            if [[ " $dws_archs " != *" $arch "* ]]; then
+              printf 'error: dws architecture mismatch: expected %s, got "%s"\n' "$arch" "$dws_archs" >&2
+              exit 1
+            fi
+          done
+
+          app_contents="${TARGET_BUILD_DIR}/${CONTENTS_FOLDER_PATH}"
+          helpers_dir="${app_contents}/Helpers"
+          dingtalk_res_dir="${app_contents}/Resources/DingTalk"
+          dws_dest="${helpers_dir}/dws"
+
+          mkdir -p "$helpers_dir" "$dingtalk_res_dir"
+          install -m 755 "$dws_release/dws" "$dws_dest"
+          for doc in LICENSE NOTICE; do
+            if [[ -f "$dws_release/$doc" ]]; then
+              install -m 644 "$dws_release/$doc" "$dingtalk_res_dir/$doc"
+            fi
+          done
+          shasum -a 256 "$dws_dest" | cut -d ' ' -f 1 > "$dingtalk_res_dir/RuntimeID.txt"
+
+          codesign_args=(--force --identifier com.dingtick.dws)
+          if [[ "${ENABLE_HARDENED_RUNTIME:-NO}" == "YES" ]]; then
+            codesign_args+=(--options runtime)
+          fi
+          if [[ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" && "${EXPANDED_CODE_SIGN_IDENTITY}" != "-" ]]; then
+            if [[ "${CONFIGURATION:-}" == "Release" ]]; then
+              codesign_args+=(--timestamp)
+            fi
+            codesign_args+=(--sign "${EXPANDED_CODE_SIGN_IDENTITY}")
+          else
+            codesign_args+=(--sign -)
+          fi
+          codesign "${codesign_args[@]}" "$dws_dest"
+
+  DingTickCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/DingTickCoreTests
+    dependencies:
+      - target: DingTickCore
+        embed: false
+    settings:
+      base:
+        PRODUCT_NAME: DingTickCoreTests
+        PRODUCT_BUNDLE_IDENTIFIER: com.dingtick.macos.tests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_IDENTITY: "Apple Development"
+        SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
+
+schemes:
+  DingTick:
+    build:
+      targets:
+        DingTick: all
+        DingTickCoreTests:
+          - test
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - DingTickCoreTests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

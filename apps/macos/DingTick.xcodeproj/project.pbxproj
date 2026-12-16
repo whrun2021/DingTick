@@ -1,0 +1,741 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		046338A3AFB5E52A84C5E891 /* AttendanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 719D25A2A16121208161EB9E /* AttendanceTests.swift */; };
+		12C34C20337EF1024169BD9B /* AppSkinTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42D17E9B9648E648B8A384F1 /* AppSkinTests.swift */; };
+		13774C36AFD9270D212EA0F9 /* Attendance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CA7B9FB5B526075A47EA52E /* Attendance.swift */; };
+		17F7C825A47007F198F966BC /* AttendanceTimer+Display.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97A030B09F111240361895E4 /* AttendanceTimer+Display.swift */; };
+		1D7DB1BFFC0F49BD0C8B95E5 /* WorkdayTimelineBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4CD0A70F0CAC97A6CAD3923 /* WorkdayTimelineBar.swift */; };
+		24E52CE21C187C5B70796B4A /* DingTickApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1D6EEC564B993F4A2CD406E /* DingTickApp.swift */; };
+		4FFA382035A10D3BE7D2F580 /* AttendanceTimer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23CA5BB93CDE27E07D5D9CA6 /* AttendanceTimer.swift */; };
+		514A256ED9EED4EBF7393CBE /* Response.swift in Sources */ = {isa = PBXBuildFile; fileRef = 987EAB8CF71D3CE202A8B146 /* Response.swift */; };
+		680EF403D7AE125995BB01FB /* libDingTickCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 88E52D1A14AB8A1D96E472CE /* libDingTickCore.a */; };
+		699651332D007BBA128B42B1 /* AttendanceTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CEF751EFE5C0E0ECBD0826B /* AttendanceTheme.swift */; };
+		766E28776CAA837E9EBB9883 /* StatisticsWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0314F725DBF0E352D6451800 /* StatisticsWindowController.swift */; };
+		80B1A6A721A6A45166086FB7 /* AttendanceStatistics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 050A85B79E5E3CC23BBFE240 /* AttendanceStatistics.swift */; };
+		81CB600BEEB7150457BD38FA /* DingTalk.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A818C4FE8A265EC8C5BA153 /* DingTalk.swift */; };
+		84BFC5BEF35F64540E842DF5 /* AppSkin.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBC6998F49F8D3E85BC5E3C9 /* AppSkin.swift */; };
+		886F9523B082CD96D9D31A44 /* MenuBarGlyph.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB5E8FE856B145EFC4DEDD10 /* MenuBarGlyph.swift */; };
+		A57C83F4582A0955499B3ED2 /* AttendanceDialState.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDC80AE786676E95152EE355 /* AttendanceDialState.swift */; };
+		AA55B27D0453C15645AA435B /* AttendancePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75A4EEB98A3B192F4E77F6E6 /* AttendancePanel.swift */; };
+		B10DB09F24FB9DA7FB901218 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C71B3682E16A6FAB2FCD90FC /* AppModel.swift */; };
+		C7B4553E9457B813A31BB9F6 /* SyncHealth.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F94CECE45D8EEF70BC2D97E /* SyncHealth.swift */; };
+		CDB0040E1AD64737B41DAFB7 /* SpecFixtureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68D403BB56747F09499FDD1D /* SpecFixtureTests.swift */; };
+		E1A392DB338029D960E0CB94 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = 7FDB577A9CD00A654321CCCA /* InfoPlist.strings */; };
+		EA31ABC79B1906C7B792B334 /* StatisticsPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59678EA850E2BE42DAF590CE /* StatisticsPanel.swift */; };
+		F0779A72C7561D209F5DF443 /* libDingTickCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 88E52D1A14AB8A1D96E472CE /* libDingTickCore.a */; };
+		FCB281F1043FFF81EF835AB4 /* SkinDecorations.swift in Sources */ = {isa = PBXBuildFile; fileRef = 006F54D442D6935CAEA378BF /* SkinDecorations.swift */; };
+		FDCCCB4AA89A409B52CEEA73 /* AttendanceOverlayController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F31041B98D562E78B5A0B087 /* AttendanceOverlayController.swift */; };
+		FE21DD583247DE2246D00932 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = 7A1D4E30E16AD9E518EE8B54 /* AppIcon.icns */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		2B615D1BF2E195C1882435A6 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A919281C06A786E844E4452E /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 407B6915756C98253504DFC4;
+			remoteInfo = DingTickCore;
+		};
+		EBC95FEC67731F95CCADFAD6 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A919281C06A786E844E4452E /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 407B6915756C98253504DFC4;
+			remoteInfo = DingTickCore;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		006F54D442D6935CAEA378BF /* SkinDecorations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkinDecorations.swift; sourceTree = "<group>"; };
+		0314F725DBF0E352D6451800 /* StatisticsWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatisticsWindowController.swift; sourceTree = "<group>"; };
+		050A85B79E5E3CC23BBFE240 /* AttendanceStatistics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttendanceStatistics.swift; sourceTree = "<group>"; };
+		1CA7B9FB5B526075A47EA52E /* Attendance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Attendance.swift; sourceTree = "<group>"; };
+		23CA5BB93CDE27E07D5D9CA6 /* AttendanceTimer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttendanceTimer.swift; sourceTree = "<group>"; };
+		2F0B749408EC888FBCA392AE /* DingTick.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = DingTick.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		42D17E9B9648E648B8A384F1 /* AppSkinTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSkinTests.swift; sourceTree = "<group>"; };
+		4F94CECE45D8EEF70BC2D97E /* SyncHealth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncHealth.swift; sourceTree = "<group>"; };
+		59678EA850E2BE42DAF590CE /* StatisticsPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatisticsPanel.swift; sourceTree = "<group>"; };
+		68D403BB56747F09499FDD1D /* SpecFixtureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpecFixtureTests.swift; sourceTree = "<group>"; };
+		719D25A2A16121208161EB9E /* AttendanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttendanceTests.swift; sourceTree = "<group>"; };
+		75A4EEB98A3B192F4E77F6E6 /* AttendancePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttendancePanel.swift; sourceTree = "<group>"; };
+		7A1D4E30E16AD9E518EE8B54 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
+		87E053E4D3513C5C475221F4 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		88E52D1A14AB8A1D96E472CE /* libDingTickCore.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libDingTickCore.a; sourceTree = BUILT_PRODUCTS_DIR; };
+		8A818C4FE8A265EC8C5BA153 /* DingTalk.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DingTalk.swift; sourceTree = "<group>"; };
+		97A030B09F111240361895E4 /* AttendanceTimer+Display.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AttendanceTimer+Display.swift"; sourceTree = "<group>"; };
+		987EAB8CF71D3CE202A8B146 /* Response.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Response.swift; sourceTree = "<group>"; };
+		9CEF751EFE5C0E0ECBD0826B /* AttendanceTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttendanceTheme.swift; sourceTree = "<group>"; };
+		9F890354A419FEDE80FC3018 /* DingTickCoreTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = DingTickCoreTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB5E8FE856B145EFC4DEDD10 /* MenuBarGlyph.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarGlyph.swift; sourceTree = "<group>"; };
+		BBC6998F49F8D3E85BC5E3C9 /* AppSkin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSkin.swift; sourceTree = "<group>"; };
+		C17A3AA3D3AE2FCECAD186C1 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+		C71B3682E16A6FAB2FCD90FC /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		D4CD0A70F0CAC97A6CAD3923 /* WorkdayTimelineBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkdayTimelineBar.swift; sourceTree = "<group>"; };
+		DDA1511D958A463D67387087 /* DingTick.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DingTick.entitlements; sourceTree = "<group>"; };
+		DEE33F0B333AE0D8962F5589 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		F1D6EEC564B993F4A2CD406E /* DingTickApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DingTickApp.swift; sourceTree = "<group>"; };
+		F31041B98D562E78B5A0B087 /* AttendanceOverlayController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttendanceOverlayController.swift; sourceTree = "<group>"; };
+		FDC80AE786676E95152EE355 /* AttendanceDialState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttendanceDialState.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		0A7F84DE40808849DE9ECB64 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				680EF403D7AE125995BB01FB /* libDingTickCore.a in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B01ECC57FBE3842F4DB3E55A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F0779A72C7561D209F5DF443 /* libDingTickCore.a in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		09B8B017D140F21F72703213 /* Scripts */ = {
+			isa = PBXGroup;
+			children = (
+				7A1D4E30E16AD9E518EE8B54 /* AppIcon.icns */,
+				87E053E4D3513C5C475221F4 /* Info.plist */,
+				7FDB577A9CD00A654321CCCA /* InfoPlist.strings */,
+			);
+			path = Scripts;
+			sourceTree = "<group>";
+		};
+		0CAAF1541AB0E52630F060DD /* DingTick */ = {
+			isa = PBXGroup;
+			children = (
+				C71B3682E16A6FAB2FCD90FC /* AppModel.swift */,
+				F31041B98D562E78B5A0B087 /* AttendanceOverlayController.swift */,
+				75A4EEB98A3B192F4E77F6E6 /* AttendancePanel.swift */,
+				9CEF751EFE5C0E0ECBD0826B /* AttendanceTheme.swift */,
+				97A030B09F111240361895E4 /* AttendanceTimer+Display.swift */,
+				F1D6EEC564B993F4A2CD406E /* DingTickApp.swift */,
+				BB5E8FE856B145EFC4DEDD10 /* MenuBarGlyph.swift */,
+				006F54D442D6935CAEA378BF /* SkinDecorations.swift */,
+				59678EA850E2BE42DAF590CE /* StatisticsPanel.swift */,
+				0314F725DBF0E352D6451800 /* StatisticsWindowController.swift */,
+				D4CD0A70F0CAC97A6CAD3923 /* WorkdayTimelineBar.swift */,
+			);
+			path = DingTick;
+			sourceTree = "<group>";
+		};
+		4E2A265AFA52053FDD0B2618 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				0CAAF1541AB0E52630F060DD /* DingTick */,
+				99C2FBE0F77BB94E9B871226 /* DingTickCore */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		910631FAB79D4FBB8C870FF4 /* DingTickCoreTests */ = {
+			isa = PBXGroup;
+			children = (
+				42D17E9B9648E648B8A384F1 /* AppSkinTests.swift */,
+				719D25A2A16121208161EB9E /* AttendanceTests.swift */,
+				68D403BB56747F09499FDD1D /* SpecFixtureTests.swift */,
+			);
+			path = DingTickCoreTests;
+			sourceTree = "<group>";
+		};
+		99C2FBE0F77BB94E9B871226 /* DingTickCore */ = {
+			isa = PBXGroup;
+			children = (
+				BBC6998F49F8D3E85BC5E3C9 /* AppSkin.swift */,
+				1CA7B9FB5B526075A47EA52E /* Attendance.swift */,
+				FDC80AE786676E95152EE355 /* AttendanceDialState.swift */,
+				050A85B79E5E3CC23BBFE240 /* AttendanceStatistics.swift */,
+				23CA5BB93CDE27E07D5D9CA6 /* AttendanceTimer.swift */,
+				8A818C4FE8A265EC8C5BA153 /* DingTalk.swift */,
+				987EAB8CF71D3CE202A8B146 /* Response.swift */,
+				4F94CECE45D8EEF70BC2D97E /* SyncHealth.swift */,
+			);
+			path = DingTickCore;
+			sourceTree = "<group>";
+		};
+		A4372BB2E2762654B1041E62 /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				910631FAB79D4FBB8C870FF4 /* DingTickCoreTests */,
+			);
+			path = Tests;
+			sourceTree = "<group>";
+		};
+		EC05E401AA56A33F0F9BEF9D /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				2F0B749408EC888FBCA392AE /* DingTick.app */,
+				9F890354A419FEDE80FC3018 /* DingTickCoreTests.xctest */,
+				88E52D1A14AB8A1D96E472CE /* libDingTickCore.a */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		F960C1B5C404F4BF2AD4F42E = {
+			isa = PBXGroup;
+			children = (
+				DDA1511D958A463D67387087 /* DingTick.entitlements */,
+				09B8B017D140F21F72703213 /* Scripts */,
+				4E2A265AFA52053FDD0B2618 /* Sources */,
+				A4372BB2E2762654B1041E62 /* Tests */,
+				EC05E401AA56A33F0F9BEF9D /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		407B6915756C98253504DFC4 /* DingTickCore */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B3CF9798F20588FFE66C3EFD /* Build configuration list for PBXNativeTarget "DingTickCore" */;
+			buildPhases = (
+				2369EB11A2E89C91A32ECC2A /* Sources */,
+				0BA9C5F547EBABC13BC00B39 /* Copy Swift Objective-C Interface Header */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = DingTickCore;
+			packageProductDependencies = (
+			);
+			productName = DingTickCore;
+			productReference = 88E52D1A14AB8A1D96E472CE /* libDingTickCore.a */;
+			productType = "com.apple.product-type.library.static";
+		};
+		951837C788FF4E018B01A399 /* DingTick */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 59A02B00E9A2B08B183EC1B0 /* Build configuration list for PBXNativeTarget "DingTick" */;
+			buildPhases = (
+				45EFA64679401D9948A0CBD6 /* Sources */,
+				F86CE0884EFB41223FDF6491 /* Resources */,
+				B01ECC57FBE3842F4DB3E55A /* Frameworks */,
+				E12A1CFC0DDC9F58D6B9FAA0 /* Embed Bundled dws Helper (Optional) */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				69639581A532A75C0413C87E /* PBXTargetDependency */,
+			);
+			name = DingTick;
+			packageProductDependencies = (
+			);
+			productName = DingTick;
+			productReference = 2F0B749408EC888FBCA392AE /* DingTick.app */;
+			productType = "com.apple.product-type.application";
+		};
+		C515FD1E908C38D536E0F4D8 /* DingTickCoreTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 2BE45E750CDE15E469B7AC09 /* Build configuration list for PBXNativeTarget "DingTickCoreTests" */;
+			buildPhases = (
+				68DD4BBAFDEF9D7F7A3A11C7 /* Sources */,
+				0A7F84DE40808849DE9ECB64 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				CCED52CDA8A83FF69AE0C0BE /* PBXTargetDependency */,
+			);
+			name = DingTickCoreTests;
+			packageProductDependencies = (
+			);
+			productName = DingTickCoreTests;
+			productReference = 9F890354A419FEDE80FC3018 /* DingTickCoreTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A919281C06A786E844E4452E /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					407B6915756C98253504DFC4 = {
+						DevelopmentTeam = 28KD37WDEK;
+						ProvisioningStyle = Automatic;
+					};
+					C515FD1E908C38D536E0F4D8 = {
+						DevelopmentTeam = 28KD37WDEK;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 8DC3A559AD8EB60917D34376 /* Build configuration list for PBXProject "DingTick" */;
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+				"zh-Hans",
+			);
+			mainGroup = F960C1B5C404F4BF2AD4F42E;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = EC05E401AA56A33F0F9BEF9D /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				407B6915756C98253504DFC4 /* DingTickCore */,
+				951837C788FF4E018B01A399 /* DingTick */,
+				C515FD1E908C38D536E0F4D8 /* DingTickCoreTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		F86CE0884EFB41223FDF6491 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FE21DD583247DE2246D00932 /* AppIcon.icns in Resources */,
+				E1A392DB338029D960E0CB94 /* InfoPlist.strings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		0BA9C5F547EBABC13BC00B39 /* Copy Swift Objective-C Interface Header */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(DERIVED_SOURCES_DIR)/$(SWIFT_OBJC_INTERFACE_HEADER_NAME)",
+			);
+			name = "Copy Swift Objective-C Interface Header";
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/include/$(PRODUCT_MODULE_NAME)/$(SWIFT_OBJC_INTERFACE_HEADER_NAME)",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "ditto \"${SCRIPT_INPUT_FILE_0}\" \"${SCRIPT_OUTPUT_FILE_0}\"\n";
+		};
+		E12A1CFC0DDC9F58D6B9FAA0 /* Embed Bundled dws Helper (Optional) */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Embed Bundled dws Helper (Optional)";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -euo pipefail\ndws_release=\"${DINGTICK_DWS_RELEASE_DIR:-}\"\nif [[ -z \"$dws_release\" ]]; then\n  exit 0\nfi\nif [[ ! -x \"$dws_release/dws\" ]]; then\n  printf 'error: Missing executable dws at: %s/dws\\n' \"$dws_release\" >&2\n  exit 1\nfi\n\ndws_archs=\"$(lipo -archs \"$dws_release/dws\" 2>/dev/null || true)\"\nfor arch in ${ARCHS}; do\n  if [[ \" $dws_archs \" != *\" $arch \"* ]]; then\n    printf 'error: dws architecture mismatch: expected %s, got \"%s\"\\n' \"$arch\" \"$dws_archs\" >&2\n    exit 1\n  fi\ndone\n\napp_contents=\"${TARGET_BUILD_DIR}/${CONTENTS_FOLDER_PATH}\"\nhelpers_dir=\"${app_contents}/Helpers\"\ndingtalk_res_dir=\"${app_contents}/Resources/DingTalk\"\ndws_dest=\"${helpers_dir}/dws\"\n\nmkdir -p \"$helpers_dir\" \"$dingtalk_res_dir\"\ninstall -m 755 \"$dws_release/dws\" \"$dws_dest\"\nfor doc in LICENSE NOTICE; do\n  if [[ -f \"$dws_release/$doc\" ]]; then\n    install -m 644 \"$dws_release/$doc\" \"$dingtalk_res_dir/$doc\"\n  fi\ndone\nshasum -a 256 \"$dws_dest\" | cut -d ' ' -f 1 > \"$dingtalk_res_dir/RuntimeID.txt\"\n\ncodesign_args=(--force --identifier com.dingtick.dws)\nif [[ \"${ENABLE_HARDENED_RUNTIME:-NO}\" == \"YES\" ]]; then\n  codesign_args+=(--options runtime)\nfi\nif [[ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" && \"${EXPANDED_CODE_SIGN_IDENTITY}\" != \"-\" ]]; then\n  if [[ \"${CONFIGURATION:-}\" == \"Release\" ]]; then\n    codesign_args+=(--timestamp)\n  fi\n  codesign_args+=(--sign \"${EXPANDED_CODE_SIGN_IDENTITY}\")\nelse\n  codesign_args+=(--sign -)\nfi\ncodesign \"${codesign_args[@]}\" \"$dws_dest\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		2369EB11A2E89C91A32ECC2A /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				84BFC5BEF35F64540E842DF5 /* AppSkin.swift in Sources */,
+				13774C36AFD9270D212EA0F9 /* Attendance.swift in Sources */,
+				A57C83F4582A0955499B3ED2 /* AttendanceDialState.swift in Sources */,
+				80B1A6A721A6A45166086FB7 /* AttendanceStatistics.swift in Sources */,
+				4FFA382035A10D3BE7D2F580 /* AttendanceTimer.swift in Sources */,
+				81CB600BEEB7150457BD38FA /* DingTalk.swift in Sources */,
+				514A256ED9EED4EBF7393CBE /* Response.swift in Sources */,
+				C7B4553E9457B813A31BB9F6 /* SyncHealth.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		45EFA64679401D9948A0CBD6 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B10DB09F24FB9DA7FB901218 /* AppModel.swift in Sources */,
+				FDCCCB4AA89A409B52CEEA73 /* AttendanceOverlayController.swift in Sources */,
+				AA55B27D0453C15645AA435B /* AttendancePanel.swift in Sources */,
+				699651332D007BBA128B42B1 /* AttendanceTheme.swift in Sources */,
+				17F7C825A47007F198F966BC /* AttendanceTimer+Display.swift in Sources */,
+				24E52CE21C187C5B70796B4A /* DingTickApp.swift in Sources */,
+				886F9523B082CD96D9D31A44 /* MenuBarGlyph.swift in Sources */,
+				FCB281F1043FFF81EF835AB4 /* SkinDecorations.swift in Sources */,
+				EA31ABC79B1906C7B792B334 /* StatisticsPanel.swift in Sources */,
+				766E28776CAA837E9EBB9883 /* StatisticsWindowController.swift in Sources */,
+				1D7DB1BFFC0F49BD0C8B95E5 /* WorkdayTimelineBar.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		68DD4BBAFDEF9D7F7A3A11C7 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				12C34C20337EF1024169BD9B /* AppSkinTests.swift in Sources */,
+				046338A3AFB5E52A84C5E891 /* AttendanceTests.swift in Sources */,
+				CDB0040E1AD64737B41DAFB7 /* SpecFixtureTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		69639581A532A75C0413C87E /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 407B6915756C98253504DFC4 /* DingTickCore */;
+			targetProxy = 2B615D1BF2E195C1882435A6 /* PBXContainerItemProxy */;
+		};
+		CCED52CDA8A83FF69AE0C0BE /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 407B6915756C98253504DFC4 /* DingTickCore */;
+			targetProxy = EBC95FEC67731F95CCADFAD6 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin PBXVariantGroup section */
+		7FDB577A9CD00A654321CCCA /* InfoPlist.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				DEE33F0B333AE0D8962F5589 /* en */,
+				C17A3AA3D3AE2FCECAD186C1 /* zh-Hans */,
+			);
+			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
+
+/* Begin XCBuildConfiguration section */
+		0690B39BAA58A5C5BBBF1EA9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "";
+				COMBINE_HIDPI_IMAGES = YES;
+				DEFINES_MODULE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dingtick.DingTickCore;
+				PRODUCT_MODULE_NAME = DingTickCore;
+				PRODUCT_NAME = DingTickCore;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated;
+			};
+			name = Release;
+		};
+		2E02E5C9359F91C17E7D50FE /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = "$(ARCHS_STANDARD)";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = DingTick.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				DEVELOPMENT_TEAM = 28KD37WDEK;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = Scripts/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ObjC",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dingtick.macos;
+				PRODUCT_NAME = DingTick;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SDKROOT = macosx;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_UPCOMING_FEATURE_NONISOLATED_NONSENDING_BY_DEFAULT = YES;
+			};
+			name = Release;
+		};
+		4AD63902066C7435AC2D289E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "";
+				COMBINE_HIDPI_IMAGES = YES;
+				DEFINES_MODULE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dingtick.DingTickCore;
+				PRODUCT_MODULE_NAME = DingTickCore;
+				PRODUCT_NAME = DingTickCore;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated;
+			};
+			name = Debug;
+		};
+		B58CA1C107ACA464FDF7EA7E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 12;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = 28KD37WDEK;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.7.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-Osize";
+				SWIFT_PACKAGE_NAME = DingTick;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		B8FF1F0B17132A824FC3C5E2 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = "$(ARCHS_STANDARD)";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = DingTick.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				DEVELOPMENT_TEAM = 28KD37WDEK;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = Scripts/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ObjC",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dingtick.macos;
+				PRODUCT_NAME = DingTick;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SDKROOT = macosx;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_UPCOMING_FEATURE_NONISOLATED_NONSENDING_BY_DEFAULT = YES;
+			};
+			name = Debug;
+		};
+		BC8556C5C15994D49DB940B9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "Apple Development";
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ObjC",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dingtick.macos.tests;
+				PRODUCT_NAME = DingTickCoreTests;
+				SDKROOT = macosx;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated;
+			};
+			name = Release;
+		};
+		DA3DE5F4E4B525E3CE01340E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 12;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = 28KD37WDEK;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.7.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_PACKAGE_NAME = DingTick;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		E5FD0442F3B5569ABBFDB1CD /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "Apple Development";
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ObjC",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dingtick.macos.tests;
+				PRODUCT_NAME = DingTickCoreTests;
+				SDKROOT = macosx;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		2BE45E750CDE15E469B7AC09 /* Build configuration list for PBXNativeTarget "DingTickCoreTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E5FD0442F3B5569ABBFDB1CD /* Debug */,
+				BC8556C5C15994D49DB940B9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		59A02B00E9A2B08B183EC1B0 /* Build configuration list for PBXNativeTarget "DingTick" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B8FF1F0B17132A824FC3C5E2 /* Debug */,
+				2E02E5C9359F91C17E7D50FE /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		8DC3A559AD8EB60917D34376 /* Build configuration list for PBXProject "DingTick" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				DA3DE5F4E4B525E3CE01340E /* Debug */,
+				B58CA1C107ACA464FDF7EA7E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		B3CF9798F20588FFE66C3EFD /* Build configuration list for PBXNativeTarget "DingTickCore" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				4AD63902066C7435AC2D289E /* Debug */,
+				0690B39BAA58A5C5BBBF1EA9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = A919281C06A786E844E4452E /* Project object */;
+}
