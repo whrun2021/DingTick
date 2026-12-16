@@ -285,6 +285,20 @@ cd ..
 npm run tauri -- build --bundles nsis
 ```
 
+### 发布新版本
+
+在 macOS 上运行 Python 3、最新版 GitHub CLI 和 Xcode。先用 `gh auth login` 登录有仓库发布权限的账号，并在 Xcode 中登录工程签名团队的 Apple Developer 账号。将 macOS 的 Info.plist 与 Xcode 工程版本、Windows 的 Tauri 和包版本更新一致，再提交并推送到 GitHub。
+
+```bash
+./scripts/release.py v0.7.1
+```
+
+脚本在本机运行 Swift 测试，用 Xcode 自动签名并公证四个 macOS 应用，再将应用封装成 DMG。同时，GitHub Actions 测试并构建两个 Windows x64 安装包。校验六个安装包后，脚本上传 `SHA256SUMS.txt` 并发布 GitHub Release。运行产物和日志在 `dist/release/<版本>/automation/`。
+
+- 加 `--check` 可预检查版本、GitHub 提交和 Xcode 团队。加 `--draft` 可先上传并验证草稿，去掉该选项重跑即可发布。
+- 默认从 GitHub 的默认分支构建，并将首次运行取得的 DWS 正式版本固定给两个平台。也可指定 `--ref` 或 `--dws-tag`。
+- 中断后，用相同的版本和参数重跑。脚本复用已完成的产物和 CI 运行。若 CI 构建失败，先在 GitHub Actions 重跑失败的任务。
+
 ### 跨平台规格一致性
 
 [spec/fixtures/](spec/fixtures/) 中存放了排班、休息时段、混合打卡记录、统计结果、全屏浮层及计时器阶段测试夹具，由 macOS 侧 `SpecFixtureTests.swift` 与 Windows 侧 `spec_fixtures.rs` 共同验证，确保双端在时区处理、弹性计算、状态流转与异常识别上保持一致行为。
