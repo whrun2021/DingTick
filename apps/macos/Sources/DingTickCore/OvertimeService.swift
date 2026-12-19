@@ -20,8 +20,12 @@ private actor SubmissionLedger {
         return entry
     }
 
-    func finish(_ key: String, _ entry: Entry, id: String?) {
+    func release(_ key: String, _ entry: Entry) {
         entries[key]?.removeAll { $0.record == entry.record }
+    }
+
+    func finish(_ key: String, _ entry: Entry, id: String?) {
+        release(key, entry)
         let record = AppliedOvertimeRecord(
             start: entry.record.start, end: entry.record.end,
             instanceID: id ?? entry.record.instanceID, status: id == nil ? "PENDING" : "SUBMITTED")
@@ -255,12 +259,25 @@ public struct OvertimeService: Sendable {
         guard rebuilt == confirmation.formValuesJSON else { throw OvertimeValidationError.serializationFailed }
         let key = account.id + "|" + processCode
         let entry = try await ledger.reserve(key, confirmation, since: now())
-        let data = try? await runProfile(
-            [
-                "oa", "approval", "create-instance", "--process-code", processCode,
-                "--dept-id", deptID, "--form-values", rebuilt, "--yes",
-            ], account: account, timeout: 30)
-        let id = data.flatMap(OvertimeResponse.createdInstanceID)
+        let id: String?
+        do {
+            let data = try await runProfile(
+                [
+                    "oa", "approval", "create-instance", "--process-code", processCode,
+                    "--dept-id", deptID, "--form-values", rebuilt, "--yes",
+                ], account: account, timeout: 30)
+            id = try OvertimeResponse.creationReceipt(data)
+        } catch let error as DingTalkError where [.missingCLI, .denied, .authentication, .commandFailed].contains(error) {
+            await ledger.release(key, entry)
+            switch error {
+            case .denied: throw OvertimeValidationError.blocked("无权提交此审批，请核实权限或在钉钉中打开")
+            case .commandFailed: throw OvertimeValidationError.blocked("无法提交申请，请核对表单和权限")
+            default: throw OvertimeValidationError.blocked(error.message)
+            }
+        } catch {
+            // Timeout, I/O failure or an interrupted process may follow a successful write.
+            id = nil
+        }
         await ledger.finish(key, entry, id: id)
         return id
     }

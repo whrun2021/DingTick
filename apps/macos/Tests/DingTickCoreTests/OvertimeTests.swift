@@ -782,3 +782,37 @@ private func exampleConfirmation() throws -> OvertimeSubmissionConfirmation {
             for: account, processCode: snap.processCode, deptID: snap.deptID, confirmation: snap)
     }
 }
+
+@Test func structuredReceiptControlsReservationAndRetry() async throws {
+    let cases = try #require(
+        try JSONSerialization.jsonObject(with: loadOvertimeFixture("receipt-cases.json")) as? [String: [Any]])
+    let account = try makeDemoAccount(), snap = try exampleConfirmation()
+    for (expected, group) in cases {
+        for receipt in group {
+            let data = try (receipt as? String).map { Data($0.utf8) } ?? JSONSerialization.data(withJSONObject: receipt)
+            for success in [true, false] {
+                let runner = MockCommandRunner { args, _ in
+                    try DingTalk.commandOutput(
+                        args, success: success, stdout: data, stderr: Data("PermissionDenied".utf8))
+                }
+                let service = OvertimeService(runner: runner)
+                func submit() async throws -> String? {
+                    try await service.submitConfirmed(
+                        for: account, processCode: snap.processCode, deptID: snap.deptID, confirmation: snap)
+                }
+                switch expected {
+                case "pending": #expect(try await submit() == nil)
+                case "rejected": await #expect(throws: OvertimeValidationError.self) { _ = try await submit() }
+                case "submitted": #expect(try await submit() == "synthetic")
+                default: Issue.record("Unexpected fixture group")
+                }
+                await #expect(throws: OvertimeValidationError.self) { _ = try await submit() }
+                let attempts = await runner.commands().filter { $0.contains("create-instance") }.count
+                #expect(attempts == (expected == "rejected" ? 2 : 1))
+            }
+        }
+    }
+    let args = ["oa", "approval", "create-instance"]
+    let invalid = Data(#"{"code":"InvalidParameter"}"#.utf8)
+    #expect(try DingTalk.commandOutput(args, success: false, stdout: Data(), stderr: invalid) == invalid)
+}

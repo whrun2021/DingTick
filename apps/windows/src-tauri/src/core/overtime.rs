@@ -2068,22 +2068,136 @@ pub fn parse_forecast(data: &[u8]) -> Result<OvertimeForecast, DingTalkError> {
 }
 
 pub fn parse_created_instance_id(data: &[u8]) -> Option<String> {
-    let root = parse_json(data)?;
-    let root_obj = root.as_object()?;
+    creation_receipt(data).ok().flatten()
+}
+
+/// Only a structured rejection may release a reservation. Missing or ambiguous
+/// receipts (including a successful envelope without an ID) keep it pending.
+pub(crate) fn creation_receipt(data: &[u8]) -> Result<Option<String>, DingTalkError> {
+    let Ok(Value::Object(root)) = serde_json::from_slice(data) else {
+        return Ok(None);
+    };
     let containers = [
-        root_obj.get("result").and_then(Value::as_object),
-        root_obj.get("data").and_then(Value::as_object),
-        Some(root_obj),
+        root.get("result").and_then(Value::as_object),
+        root.get("data").and_then(Value::as_object),
+        Some(&root),
     ];
+    let mut errors = Vec::new();
+    let mut has_rejection = false;
+    let mut id = None;
     for obj in containers.into_iter().flatten() {
-        if let Some(id) = obj
-            .get("instanceId")
-            .or_else(|| obj.get("processInstanceId"))
+        if id.is_none() {
+            id = ["instanceId", "processInstanceId"]
+                .iter()
+                .filter_map(|key| obj.get(*key)?.as_str())
+                .map(str::trim)
+                .find(|s| !s.is_empty());
+        }
+        let mut rejected =
+            val_bool(obj.get("ok")) == Some(false) || val_bool(obj.get("success")) == Some(false);
+        let nested = obj.get("error").and_then(Value::as_object);
+        for source in [Some(obj), nested].into_iter().flatten() {
+            for key in [
+                "errcode",
+                "errCode",
+                "dingOpenErrcode",
+                "code",
+                "errorCode",
+                "subCode",
+            ] {
+                if let Some(code) = val_str(source.get(key)).filter(|s| !matches!(s.trim(), "" | "0")) {
+                    // A rejected parameter may itself be named "timeout".
+                    match code.trim().to_lowercase().as_str() {
+                        "invalidparameter" => return Err(DingTalkError::CommandFailed),
+                        "permissiondenied" | "accessdenied" | "forbidden" => {
+                            return Err(DingTalkError::Denied)
+                        }
+                        "unauthenticated" | "loginrequired" => return Err(DingTalkError::Authentication),
+                        _ => (),
+                    }
+                    rejected = true;
+                    errors.push(code);
+                }
+            }
+        }
+        if let Some(error) = obj
+            .get("error")
             .and_then(Value::as_str)
-            .filter(|v| !v.trim().is_empty())
+            .filter(|s| !s.trim().is_empty())
         {
-            return Some(id.to_string());
+            rejected = true;
+            errors.push(error.to_string());
+        }
+        if let Some(message) = nested
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            rejected = true;
+            errors.push(message.to_string());
+        }
+        if rejected {
+            for key in [
+                "errmsg",
+                "errMsg",
+                "dingOpenErrmsg",
+                "message",
+                "errorMessage",
+                "subMsg",
+            ] {
+                if let Some(message) = obj.get(key).and_then(Value::as_str) {
+                    errors.push(message.to_string());
+                }
+            }
+            has_rejection = true;
         }
     }
-    None
+    if !has_rejection {
+        return Ok(id.map(str::to_owned));
+    }
+    let detail = errors.join("\n").to_lowercase().replace([' ', '-', '_'], "");
+    let contains = |tokens: &[&str]| tokens.iter().any(|token| detail.contains(token));
+    if contains(&[
+        "timeout",
+        "timedout",
+        "deadlineexceeded",
+        "network",
+        "offline",
+        "transport",
+        "connectionreset",
+        "connectionrefused",
+        "connectionclosed",
+        "econn",
+        "ioerror",
+        "i/o",
+        "eof",
+        "connectionaborted",
+        "interrupted",
+        "disconnected",
+        "socket",
+        "epipe",
+        "nosuchhost",
+        "dialtcp",
+        "brokenpipe",
+        "超时",
+        "网络",
+        "连接中断",
+    ]) {
+        return Ok(None);
+    }
+    if contains(&["permissiondenied", "forbidden", "accessdenied", "无权限"]) {
+        return Err(DingTalkError::Denied);
+    }
+    if contains(&[
+        "unauthenticated",
+        "loginrequired",
+        "notloggedin",
+        "invalidgrant",
+        "tokenexpired",
+        "未登录",
+        "登录已过期",
+    ]) {
+        return Err(DingTalkError::Authentication);
+    }
+    Err(DingTalkError::CommandFailed)
 }

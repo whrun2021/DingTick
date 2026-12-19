@@ -38,21 +38,9 @@ pub enum SubmitOutcome {
 }
 
 fn submission_outcome(data: Result<Vec<u8>, DingTalkError>) -> Result<SubmitOutcome, String> {
-    let error = match data {
-        Ok(raw) => {
-            let rejected = response::has_business_error(&raw);
-            if !rejected {
-                if let Some(instance_id) = overtime::parse_created_instance_id(&raw) {
-                    return Ok(SubmitOutcome::Submitted { instance_id });
-                }
-            }
-            // Some CLI errors only contain a code, without an explicit success flag.
-            let error = super::classify_error(&String::from_utf8_lossy(&raw).to_lowercase());
-            if !rejected && error == DingTalkError::CommandFailed {
-                return Ok(SubmitOutcome::PendingVerification);
-            }
-            error
-        }
+    let error = match data.and_then(|raw| overtime::creation_receipt(&raw)) {
+        Ok(Some(instance_id)) => return Ok(SubmitOutcome::Submitted { instance_id }),
+        Ok(None) => return Ok(SubmitOutcome::PendingVerification),
         Err(error) => error,
     };
     match error {

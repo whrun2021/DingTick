@@ -199,55 +199,71 @@ impl DingTalkClient {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
+        let command = match args {
+            ["--profile", _, rest @ ..] => rest,
+            _ => args,
+        };
+        let creating = command.starts_with(&["oa", "approval", "create-instance"]);
         let wait_result = tokio::time::timeout(timeout, async {
             use tokio::io::AsyncReadExt;
             let mut out_buf = Vec::new();
             let mut err_buf = Vec::new();
             let out_fut = async {
                 if let Some(mut s) = stdout_pipe {
-                    let _ = s.read_to_end(&mut out_buf).await;
+                    if s.read_to_end(&mut out_buf).await.is_err() && creating {
+                        return None;
+                    }
                 }
-                out_buf
+                Some(out_buf)
             };
             let err_fut = async {
                 if let Some(mut s) = stderr_pipe {
-                    let _ = s.read_to_end(&mut err_buf).await;
+                    if s.read_to_end(&mut err_buf).await.is_err() && creating {
+                        return None;
+                    }
                 }
-                err_buf
+                Some(err_buf)
             };
             let (out, err, status) = tokio::join!(out_fut, err_fut, child.wait());
             (out, err, status)
         })
         .await;
 
-        let creating = args.windows(3).any(|a| a == ["oa", "approval", "create-instance"]);
         let (stdout, stderr, status) = match wait_result {
-            Ok((_, _, Err(_))) if creating => return Err(DingTalkError::UnexpectedResponse),
-            Ok((out, err, Ok(status))) => (out, err, status),
-            Ok((_, _, Err(_))) => return Err(DingTalkError::CommandFailed),
+            Ok((Some(out), Some(err), Ok(status))) => (out, err, status),
+            Ok(_) if !creating => return Err(DingTalkError::CommandFailed),
+            Ok(_) => return Err(DingTalkError::UnexpectedResponse),
             Err(_) => {
                 let _ = child.kill().await;
                 return Err(DingTalkError::Timeout);
             }
         };
 
-        if !status.success() || response::has_business_error(&stdout) {
+        Self::command_output(creating, status.success(), stdout, stderr)
+    }
+
+    fn command_output(
+        creating: bool,
+        success: bool,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    ) -> Result<Vec<u8>, DingTalkError> {
+        // Creation has its own structured receipt parser, even after a nonzero exit.
+        if creating {
+            return Ok(if !success && stdout.iter().all(u8::is_ascii_whitespace) {
+                stderr
+            } else {
+                stdout
+            });
+        }
+        if !success || response::has_business_error(&stdout) {
             let combined = format!(
                 "{} {}",
                 String::from_utf8_lossy(&stdout),
                 String::from_utf8_lossy(&stderr)
             )
             .to_lowercase();
-            let error = classify_error(&combined);
-            // An interrupted process without a server rejection may have sent the request.
-            if creating
-                && matches!(error, DingTalkError::CommandFailed)
-                && !response::has_business_error(&stdout)
-                && !response::has_business_error(&stderr)
-            {
-                return Err(DingTalkError::UnexpectedResponse);
-            }
-            return Err(error);
+            return Err(classify_error(&combined));
         }
 
         Ok(stdout)
@@ -368,4 +384,26 @@ pub fn classify_error(error: &str) -> DingTalkError {
         return DingTalkError::Denied;
     }
     DingTalkError::CommandFailed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creation_output_preserves_json_even_on_unsuccessful_exit() {
+        let no_id = r#"{"success":true,"result":{"instanceId":"","title":"修复 Forbidden 报错"}}"#.as_bytes();
+        let invalid = br#"{"code":"InvalidParameter"}"#;
+        for success in [true, false] {
+            for raw in [no_id, invalid.as_slice()] {
+                let output = DingTalkClient::command_output(
+                    true, success, raw.to_vec(), b"PermissionDenied".to_vec(),
+                )
+                .unwrap();
+                assert_eq!(output, raw);
+            }
+        }
+        let diagnostic = DingTalkClient::command_output(true, false, Vec::new(), invalid.to_vec()).unwrap();
+        assert_eq!(diagnostic, invalid);
+    }
 }

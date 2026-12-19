@@ -1533,16 +1533,69 @@ public enum OvertimeResponse {
     }
 
     public static func createdInstanceID(_ data: Data) -> String? {
-        guard let root = parseJSON(data) as? Object else { return nil }
+        try? creationReceipt(data)
+    }
+
+    /// Only a structured rejection may release a reservation. A success without
+    /// an instance ID is still pending, regardless of any text in the form.
+    static func creationReceipt(_ data: Data) throws -> String? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? Object else { return nil }
         let containers = [root["result"] as? Object, root["data"] as? Object, root].compactMap { $0 }
+        var errors = [String]()
+        var hasRejection = false
+        var instanceID: String?
         for obj in containers {
-            if let id = (obj["instanceId"] ?? obj["processInstanceId"]) as? String,
-                !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            {
-                return id
+            for key in ["instanceId", "processInstanceId"] where instanceID == nil {
+                if let id = (obj[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+                    instanceID = id
+                }
+            }
+            var rejected = boolValue(obj["ok"]) == false || boolValue(obj["success"]) == false
+            let nested = obj["error"] as? Object
+            for source in [obj, nested].compactMap({ $0 }) {
+                for key in ["errcode", "errCode", "dingOpenErrcode", "code", "errorCode", "subCode"] {
+                    if let code = stringValue(source[key])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                        !code.isEmpty, code != "0" {
+                        // A rejected parameter may itself be named "timeout".
+                        switch code.lowercased() {
+                        case "invalidparameter": throw DingTalkError.commandFailed
+                        case "permissiondenied", "accessdenied", "forbidden": throw DingTalkError.denied
+                        case "unauthenticated", "loginrequired": throw DingTalkError.authentication
+                        default: break
+                        }
+                        rejected = true
+                        errors.append(code)
+                    }
+                }
+            }
+            for text in [obj["error"] as? String, nested?["message"] as? String].compactMap({ $0 })
+            where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                rejected = true
+                errors.append(text)
+            }
+            if rejected {
+                hasRejection = true
+                for key in ["errmsg", "errMsg", "dingOpenErrmsg", "message", "errorMessage", "subMsg"] {
+                    if let text = obj[key] as? String { errors.append(text) }
+                }
             }
         }
-        return nil
+        guard hasRejection else { return instanceID }
+        let detail = errors.joined(separator: "\n").lowercased().filter { !" -_".contains($0) }
+        if ["timeout", "timedout", "deadlineexceeded", "network", "offline", "transport",
+            "connectionreset", "connectionrefused", "connectionclosed", "econn", "ioerror", "i/o", "eof",
+            "connectionaborted", "interrupted", "disconnected", "socket", "epipe",
+            "nosuchhost", "dialtcp", "brokenpipe", "超时", "网络", "连接中断"].contains(where: detail.contains) {
+            return nil
+        }
+        if ["permissiondenied", "forbidden", "accessdenied", "无权限"].contains(where: detail.contains) {
+            throw DingTalkError.denied
+        }
+        if ["unauthenticated", "loginrequired", "notloggedin", "invalidgrant", "tokenexpired", "未登录", "登录已过期"]
+            .contains(where: detail.contains) {
+            throw DingTalkError.authentication
+        }
+        throw DingTalkError.commandFailed
     }
 
     // MARK: - Private JSON Helpers

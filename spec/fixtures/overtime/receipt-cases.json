@@ -1,0 +1,37 @@
+{
+  "pending": [
+    {"success":true,"result":{"instanceId":"","title":"修复 Forbidden 报错"}},
+    {"ok":true,"data":{"title":"PermissionDenied","message":"not logged in"}},
+    {"errcode":0,"message":"Forbidden","result":{"instanceId":null}},
+    {"dingOpenErrcode":"0","result":{"processInstanceId":" ","title":"AccessDenied"}},
+    {"title":"Forbidden","id":"request-only"},
+    {"success":false,"error":{"code":"NetworkError"}},
+    {"errorCode":"RequestTimeout"},
+    {"errcode":-1,"errmsg":"connection reset"},
+    {"ok":false,"error":"deadline exceeded"},
+    {"code":"IOError"},
+    {"success":false,"error":{"message":"I/O interrupted"}},
+    "PermissionDenied",
+    "{\"code\":\"InvalidParameter\"",
+    ""
+  ],
+  "rejected": [
+    {"code":"InvalidParameter"},
+    {"code":"InvalidParameter","message":"timeout must be numeric"},
+    {"errcode":400,"result":{"title":"timeout"}},
+    {"errCode":"400"},
+    {"errorCode":"InvalidParameter"},
+    {"subCode":"InvalidParameter"},
+    {"error":{"code":"InvalidParameter"}},
+    {"dingOpenErrcode":400,"result":{"instanceId":"ignore"}},
+    {"result":{"code":"PermissionDenied"}},
+    {"data":{"error":{"code":"LoginRequired"}}},
+    {"success":false},
+    {"ok":false,"result":{"instanceId":"ignore"}}
+  ],
+  "submitted": [
+    {"success":true,"result":{"instanceId":"synthetic","title":"Forbidden"}},
+    {"ok":true,"data":{"processInstanceId":"synthetic"}},
+    {"errcode":0,"dingOpenErrcode":0,"instanceId":"synthetic"}
+  ]
+}

@@ -172,12 +172,25 @@ public struct DingTalk: DingTalkCommandRunner, Sendable {
         }
 
         let data = try Data(contentsOf: output)
-        if process.terminationStatus != 0 || Response.hasBusinessError(data) {
-            let errors = (String(decoding: data, as: UTF8.self) + " "
-                + String(decoding: try Data(contentsOf: diagnostics), as: UTF8.self)).lowercased()
+        return try commandOutput(arguments, success: process.terminationStatus == 0, stdout: data,
+                                 stderr: Data(contentsOf: diagnostics))
+    }
+
+    static func commandOutput(
+        _ arguments: [String], success: Bool, stdout: Data, stderr: @autoclosure () throws -> Data
+    ) throws -> Data {
+        // Creation has its own structured receipt parser, even after a nonzero exit.
+        let command = arguments.dropFirst(arguments.first == "--profile" ? 2 : 0)
+        if command.starts(with: ["oa", "approval", "create-instance"]) {
+            if !success && stdout.allSatisfy({ [9, 10, 13, 32].contains($0) }) { return try stderr() }
+            return stdout
+        }
+        if !success || Response.hasBusinessError(stdout) {
+            let errors = (String(decoding: stdout, as: UTF8.self) + " "
+                + String(decoding: try stderr(), as: UTF8.self)).lowercased()
             throw classify(errors)
         }
-        return data
+        return stdout
     }
 
     private static var bundledExecutable: URL {

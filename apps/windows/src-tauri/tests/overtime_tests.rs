@@ -1119,3 +1119,51 @@ async fn matching_pending_verification_keeps_accepted_interval_locked() {
     assert_eq!(h.records[0].status, "SUBMITTED");
     assert!(submit().await.is_err());
 }
+
+#[tokio::test]
+async fn structured_receipt_controls_reservation_and_retry() {
+    let cases: BTreeMap<String, Vec<serde_json::Value>> =
+        serde_json::from_slice(&load_fixture("receipt-cases.json")).unwrap();
+    let snap = confirmation();
+    let account = demo_account();
+    for (expected, group) in cases {
+        for receipt in group {
+            let data = match &receipt {
+                serde_json::Value::String(raw) => raw.as_bytes().to_vec(),
+                json => serde_json::to_vec(json).unwrap(),
+            };
+            let (runner, commands) = MockRunner::new(move |_| Ok(data.clone()));
+            let service = OvertimeService::new(runner);
+            let submit = || {
+                service.submit_confirmed(
+                    &account,
+                    &snap.schema.process_code,
+                    &snap.context.dept_id,
+                    &snap,
+                    false,
+                )
+            };
+            let first = submit().await;
+            match expected.as_str() {
+                "pending" => assert_eq!(first, Ok(SubmitOutcome::PendingVerification), "{receipt}"),
+                "rejected" => assert!(first.is_err(), "{receipt}"),
+                "submitted" => assert_eq!(
+                    first,
+                    Ok(SubmitOutcome::Submitted {
+                        instance_id: "synthetic".into()
+                    }),
+                    "{receipt}"
+                ),
+                _ => panic!("unexpected case {expected}"),
+            }
+            assert!(submit().await.is_err(), "{receipt}");
+            let attempts = commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|args| args.iter().any(|a| a == "create-instance"))
+                .count();
+            assert_eq!(attempts, if expected == "rejected" { 2 } else { 1 }, "{receipt}");
+        }
+    }
+}
