@@ -1,0 +1,17 @@
+{
+  "ok": true,
+  "result": [
+    {
+      "orgEmployeeModel": {
+        "orgUserId": "user_demo",
+        "orgUserName": "张示例",
+        "depts": [
+          {
+            "deptId": 900101,
+            "deptName": "研发示例组"
+          }
+        ]
+      }
+    }
+  ]
+}

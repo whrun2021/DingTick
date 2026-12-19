@@ -917,3 +917,28 @@ fn run_platform_loop(
         }
     }
 }
+
+pub fn open_external_url(raw: &str) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let validated = crate::core::overtime::validate_external_url(raw)?;
+    let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let target: Vec<u16> = OsStr::new(&validated).encode_wide().chain(Some(0)).collect();
+    let code = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        ) as isize
+    };
+    if code <= 32 {
+        return Err(format!("无法打开外部链接（ShellExecuteW 返回 {code}）"));
+    }
+    Ok(())
+}

@@ -23,7 +23,11 @@ public enum DingTalkError: Error, Equatable, Sendable {
     }
 }
 
-public struct DingTalk: Sendable {
+public protocol DingTalkCommandRunner: Sendable {
+    func runCommand(_ arguments: [String], timeout: Int) async throws -> Data
+}
+
+public struct DingTalk: DingTalkCommandRunner, Sendable {
     public let executable: URL?
 
     public init(executable: URL? = Self.findExecutable()) {
@@ -86,10 +90,14 @@ public struct DingTalk: Sendable {
         return try Response.breaks(data, classID: classID, day: day)
     }
 
-    private func read(_ arguments: [String], account: Account) async throws -> Data {
+    public func runCommand(_ arguments: [String], timeout: Int = 20) async throws -> Data {
+        try await run(arguments, timeout: timeout)
+    }
+
+    public func runProfile(_ arguments: [String], account: Account, timeout: Int = 20) async throws -> Data {
         let profile = ["--profile", account.id]
         do {
-            return try await run(profile + ["attendance"] + arguments + ["--format", "json"])
+            return try await run(profile + arguments + ["--format", "json"], timeout: timeout)
         } catch let error as DingTalkError where [.authentication, .commandFailed, .denied].contains(error) {
             if let status = try? await run(profile + ["auth", "status", "--format", "json"]),
                Response.confirmedLogout(status) {
@@ -97,6 +105,10 @@ public struct DingTalk: Sendable {
             }
             throw error
         }
+    }
+
+    private func read(_ arguments: [String], account: Account) async throws -> Data {
+        try await runProfile(["attendance"] + arguments, account: account)
     }
 
     private func run(_ arguments: [String], timeout: Int = 20) async throws -> Data {

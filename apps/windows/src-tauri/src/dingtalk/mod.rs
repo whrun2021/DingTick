@@ -1,3 +1,5 @@
+pub mod overtime;
+
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -283,6 +285,18 @@ impl DingTalkClient {
             return Err(DingTalkError::CommandFailed);
         }
         Ok(installed)
+    }
+}
+
+impl overtime::CommandRunner for DingTalkClient {
+    fn run_command<'a>(
+        &'a self,
+        args: &'a [&'a str],
+        timeout: Duration,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<u8>, DingTalkError>> + Send + 'a>,
+    > {
+        Box::pin(async move { self.run(args, timeout).await })
     }
 }
 

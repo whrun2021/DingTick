@@ -6,6 +6,7 @@ struct AttendancePanel: View {
     var model: AppModel
     let preview: (Punch) -> Void
     let openStatistics: () -> Void
+    let openOvertime: (String?) -> Void
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -133,6 +134,14 @@ struct AttendancePanel: View {
 
             HStack(spacing: 6) {
                 if model.account != nil {
+                    Button {
+                        openOvertime(nil)
+                    } label: {
+                        Label("加班", systemImage: "moon.stars.fill")
+                    }
+                    .buttonStyle(TactileActionButtonStyle(variant: .secondary, compact: true))
+                    .help("加班申请（自动填充 · 确认后提交）")
+
                     Button(action: openStatistics) {
                         Label("统计", systemImage: "chart.bar.fill")
                     }
@@ -200,6 +209,24 @@ struct AttendancePanel: View {
             if let dial, dial.shift != nil {
                 WorkdayTimelineBar(state: dial, accent: phase.accent, secondaryAccent: phase.secondaryAccent)
                     .padding(.top, 2)
+            }
+
+            if showsOvertimeQuickAction(timer) {
+                HStack(spacing: 8) {
+                    Image(systemName: "moon.stars.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.overtime)
+                    Text("已进入加班时段，可自动填充加班申请单")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("填加班单") {
+                        openOvertime(snapshot.day)
+                    }
+                    .buttonStyle(TactileActionButtonStyle(variant: .tinted(palette.overtime), compact: true))
+                }
+                .padding(.top, 2)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -321,6 +348,17 @@ struct AttendancePanel: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+        }
+    }
+
+    private func showsOvertimeQuickAction(_ timer: AttendanceTimer) -> Bool {
+        switch timer {
+        case .overtime:
+            return true
+        case let .completed(_, overtime):
+            return (overtime ?? 0) >= 1800
+        default:
+            return false
         }
     }
 

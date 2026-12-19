@@ -1,0 +1,8 @@
+{
+  "ok": true,
+  "result": {
+    "name": "加班申请单",
+    "processCode": "PROC-DEMO-OT-CLASSIC",
+    "content": "{\"items\":[{\"componentName\":\"TableField\",\"props\":{\"id\":\"TableField_1\",\"label\":\"明细\",\"required\":true},\"children\":[{\"componentName\":\"DDDateRangeField\",\"props\":{\"id\":\"DDDateRangeField_1\",\"label\":[\"开始时间\",\"结束时间\"],\"format\":\"yyyy-MM-dd HH:mm\",\"required\":true,\"push\":{\"pushTag\":\"加班\"}}}]},{\"componentName\":\"DDSelectField\",\"props\":{\"id\":\"DDSelectField_1\",\"label\":\"是否法定假日\",\"required\":true,\"options\":[{\"key\":\"no\",\"value\":\"否\"},{\"key\":\"yes\",\"value\":\"是\"}]}},{\"componentName\":\"DDSelectField\",\"props\":{\"id\":\"DDSelectField_2\",\"label\":\"加班核算方式\",\"required\":true,\"options\":[{\"key\":\"vacation\",\"value\":\"申请调休\"},{\"key\":\"money\",\"value\":\"申请加班费\"}]}},{\"componentName\":\"TextareaField\",\"props\":{\"id\":\"TextareaField_1\",\"label\":\"加班原因\",\"placeholder\":\"请填写加班事由\",\"required\":true}},{\"componentName\":\"TextField\",\"props\":{\"id\":\"TextField_1\",\"label\":\"多人加班\",\"placeholder\":\"选填\",\"required\":false}}]}"
+  }
+}

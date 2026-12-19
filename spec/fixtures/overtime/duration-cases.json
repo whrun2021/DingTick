@@ -1,0 +1,75 @@
+{
+  "rule": {
+    "enableAfterOffDuty": true,
+    "startTime": 30,
+    "skipTimeByFrames": [
+      { "startTime": "12:00", "endTime": "13:00" },
+      { "startTime": "20:00", "endTime": "20:30" }
+    ],
+    "roundType": "floor",
+    "stepValue": 0.5,
+    "overtimeRedressBy": "vacation"
+  },
+  "cases": [
+    {
+      "name": "noise below threshold 2m filtered out",
+      "start": "2026-06-10 18:00",
+      "end": "2026-06-10 18:02",
+      "meetsThreshold": false,
+      "rawMinutes": 2,
+      "skippedMinutes": 0,
+      "effectiveMinutes": 2,
+      "roundedHours": 0.0
+    },
+    {
+      "name": "exact threshold 30m passes",
+      "start": "2026-06-10 18:00",
+      "end": "2026-06-10 18:30",
+      "meetsThreshold": true,
+      "rawMinutes": 30,
+      "skippedMinutes": 0,
+      "effectiveMinutes": 30,
+      "roundedHours": 0.5
+    },
+    {
+      "name": "evening without dinner overlap",
+      "start": "2026-06-10 18:05",
+      "end": "2026-06-10 19:45",
+      "meetsThreshold": true,
+      "rawMinutes": 100,
+      "skippedMinutes": 0,
+      "effectiveMinutes": 100,
+      "roundedHours": 1.5
+    },
+    {
+      "name": "evening crossing dinner 20:00-20:30 deducted",
+      "start": "2026-06-12 18:20",
+      "end": "2026-06-12 21:10",
+      "meetsThreshold": true,
+      "rawMinutes": 170,
+      "skippedMinutes": 30,
+      "effectiveMinutes": 140,
+      "roundedHours": 2.0
+    },
+    {
+      "name": "partial overlap with dinner frame",
+      "start": "2026-06-12 18:10",
+      "end": "2026-06-12 20:15",
+      "meetsThreshold": true,
+      "rawMinutes": 125,
+      "skippedMinutes": 15,
+      "effectiveMinutes": 110,
+      "roundedHours": 1.5
+    },
+    {
+      "name": "overnight crossing midnight with dinner deducted",
+      "start": "2026-06-18 18:30",
+      "end": "2026-06-19 00:10",
+      "meetsThreshold": true,
+      "rawMinutes": 340,
+      "skippedMinutes": 30,
+      "effectiveMinutes": 310,
+      "roundedHours": 5.0
+    }
+  ]
+}

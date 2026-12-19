@@ -10,10 +10,19 @@ struct DingTickApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            AttendancePanel(model: delegate.model, preview: delegate.preview) {
-                delegate.statistics.show(model: delegate.model)
-            }
-            .background(MenuWindowAnchor(controller: delegate.statistics))
+            AttendancePanel(
+                model: delegate.model,
+                preview: delegate.preview,
+                openStatistics: {
+                    delegate.statistics.show(model: delegate.model) { day, preloaded in
+                        delegate.overtime.show(model: delegate.model, initialDay: day, preloadedDays: preloaded)
+                    }
+                },
+                openOvertime: { day in
+                    delegate.overtime.show(model: delegate.model, initialDay: day)
+                }
+            )
+            .background(MenuWindowAnchor(controller: delegate.statistics, overtimeController: delegate.overtime))
         } label: {
             let timer = delegate.model.timer
             HStack(spacing: 5) {
@@ -32,6 +41,7 @@ struct DingTickApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     let model = AppModel()
     let statistics = StatisticsWindowController()
+    let overtime = OvertimeWindowController()
     private let overlay = AttendanceOverlayController()
     private var timer: Timer?
     private var sleeping = false
@@ -66,7 +76,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard model.account != nil else { return true }
-        statistics.show(model: model)
+        statistics.show(model: model) { day, preloaded in
+            self.overtime.show(model: self.model, initialDay: day, preloadedDays: preloaded)
+        }
         return false
     }
 

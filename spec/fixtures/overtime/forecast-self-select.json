@@ -1,0 +1,16 @@
+{
+  "ok": true,
+  "result": {
+    "forecastSuccess": true,
+    "workflowActivityRuleVOs": [
+      {
+        "activityId": "act_self_1",
+        "activityName": "自选审批人",
+        "activityType": "APPROVAL",
+        "targetSelect": true,
+        "required": true,
+        "actors": []
+      }
+    ]
+  }
+}

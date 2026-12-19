@@ -12,7 +12,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { isTauriRuntime } from "../bridge/client";
+import { isTauriRuntime, openOvertime } from "../bridge/client";
 
 interface Day {
   day: string;
@@ -525,6 +525,14 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
             </span>
           )}
           <button
+            className="shrink-0 whitespace-nowrap cursor-pointer font-medium bg-orange-500/15 text-orange-600 dark:text-orange-400 hover:bg-orange-500/25 transition-all flex items-center"
+            style={{ ...buttonStyle, gap: sc(5) }}
+            onClick={() => void openOvertime()}
+          >
+            <MoonStar style={{ width: sc(13.5), height: sc(13.5) }} />
+            加班申请
+          </button>
+          <button
             className={buttonClass}
             style={buttonStyle}
             disabled={selected === today}
@@ -811,6 +819,17 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
                     </>
                   )}
                 </div>
+              )}
+              {current?.overtime != null && current.overtime > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void openOvertime(selected)}
+                  className="w-full cursor-pointer font-medium bg-orange-500/14 text-orange-600 dark:text-orange-400 hover:bg-orange-500/22 transition-all flex items-center justify-center"
+                  style={{ marginTop: sc(10), padding: `${sc(7)} ${sc(10)}`, borderRadius: sc(8), gap: sc(6), fontSize: sc(12.5) }}
+                >
+                  <MoonStar style={{ width: sc(13), height: sc(13) }} />
+                  申请当日加班
+                </button>
               )}
             </section>
 

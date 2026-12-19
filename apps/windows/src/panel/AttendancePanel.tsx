@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Clock,
   Coffee,
+  MoonStar,
   Palette,
   Power,
   RefreshCw,
@@ -16,7 +17,7 @@ import {
   User,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { openStatistics } from "../bridge/client";
+import { openOvertime, openStatistics } from "../bridge/client";
 import { normalizeManualTime } from "../bridge/mockBridge";
 import { ReminderPreview } from "./ReminderPreview";
 import { PhaseGlyph } from "../pill/FloatingPill";
@@ -481,23 +482,42 @@ export function AttendancePanel({
 
           <div className="flex items-center gap-1.5">
             {state.account && (
-              <button
-                type="button"
-                title="考勤统计"
-                onClick={() => {
-                  setStatisticsError("");
-                  openStatistics().catch(() => setStatisticsError("统计窗口打开失败，请重试"));
-                }}
-                className="h-6 flex items-center gap-1 px-2 rounded-lg text-[11px] font-semibold cursor-pointer hover:brightness-110 active:opacity-80 transition"
-                style={{
-                  background: palette.pillFill,
-                  border: `1px solid ${palette.pillBorder}`,
-                  color: palette.textPrimary,
-                }}
-              >
-                <CalendarClock size={12} />
-                统计
-              </button>
+              <>
+                <button
+                  type="button"
+                  title="加班申请（自动填充 · 确认后提交）"
+                  onClick={() => {
+                    setStatisticsError("");
+                    openOvertime().catch(() => setStatisticsError("加班申请窗口打开失败，请重试"));
+                  }}
+                  className="h-6 flex items-center gap-1 px-2 rounded-lg text-[11px] font-semibold cursor-pointer hover:brightness-110 active:opacity-80 transition"
+                  style={{
+                    background: palette.pillFill,
+                    border: `1px solid ${palette.pillBorder}`,
+                    color: palette.textPrimary,
+                  }}
+                >
+                  <MoonStar size={12} />
+                  加班
+                </button>
+                <button
+                  type="button"
+                  title="考勤统计"
+                  onClick={() => {
+                    setStatisticsError("");
+                    openStatistics().catch(() => setStatisticsError("统计窗口打开失败，请重试"));
+                  }}
+                  className="h-6 flex items-center gap-1 px-2 rounded-lg text-[11px] font-semibold cursor-pointer hover:brightness-110 active:opacity-80 transition"
+                  style={{
+                    background: palette.pillFill,
+                    border: `1px solid ${palette.pillBorder}`,
+                    color: palette.textPrimary,
+                  }}
+                >
+                  <CalendarClock size={12} />
+                  统计
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -898,6 +918,37 @@ export function AttendancePanel({
                     secondaryAccent={phase.secondaryAccent}
                     palette={palette}
                   />
+                </div>
+              )}
+
+              {(state.timer.phase === "overtime" ||
+                (state.timer.phase === "completed" &&
+                  (state.timer.overtimeSeconds ?? 0) >= 1800)) && (
+                <div className="relative z-10 flex items-center justify-between gap-2 pt-0.5">
+                  <span
+                    className="flex items-center gap-1.5 text-[11.5px] font-medium truncate"
+                    style={{ color: palette.textSecondary }}
+                  >
+                    <MoonStar size={11} style={{ color: palette.overtime }} />
+                    已进入加班时段，可自动填充加班申请单
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStatisticsError("");
+                      openOvertime(state.today).catch(() =>
+                        setStatisticsError("加班申请窗口打开失败，请重试")
+                      );
+                    }}
+                    className="shrink-0 px-2 py-0.5 rounded-md text-[11px] font-semibold cursor-pointer hover:brightness-110 active:opacity-80 transition"
+                    style={{
+                      background: `${palette.overtime}24`,
+                      border: `1px solid ${palette.overtime}48`,
+                      color: palette.overtime,
+                    }}
+                  >
+                    填加班单
+                  </button>
                 </div>
               )}
             </div>

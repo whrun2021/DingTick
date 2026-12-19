@@ -1,6 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { AppStateDto, SkinId } from "../types/attendance";
+import type {
+  OvertimeContextDto,
+  OvertimeDraft,
+  OvertimeForecast,
+  OvertimeFormSchema,
+  OvertimeSubmissionConfirmation,
+  OvertimeTemplate,
+  OvertimeTemplateDetailDto,
+} from "../types/overtime";
 import { buildMockState, normalizeManualTime, type MockScenario } from "./mockBridge";
 
 export const isTauriRuntime =
@@ -215,4 +224,233 @@ export async function openStatistics() {
   if (!popup) throw new Error("窗口被拦截");
   statisticsPopup = popup;
   popup.focus();
+}
+
+let overtimePopup: Window | null = null;
+
+export async function openOvertime(day?: string) {
+  if (isTauriRuntime) return invoke<void>("open_overtime", { day: day ?? null });
+  const target = day ? `overtime.html?day=${encodeURIComponent(day)}` : "overtime.html";
+  if (overtimePopup && !overtimePopup.closed) {
+    overtimePopup.location.href = target;
+    overtimePopup.focus();
+    return;
+  }
+  const popup = window.open(target, "dingtick-overtime", "width=880,height=680,resizable=yes");
+  if (!popup) throw new Error("窗口被拦截");
+  overtimePopup = popup;
+  popup.focus();
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (isTauriRuntime) {
+    return invoke<void>("open_external_url", { url });
+  }
+  if (!url.toLowerCase().startsWith("https://") && !url.toLowerCase().startsWith("dingtalk://")) {
+    throw new Error("仅允许打开 https:// 或 dingtalk:// 链接");
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+export async function loadOvertimeContext(
+  accountId: string,
+  month: string
+): Promise<OvertimeContextDto> {
+  if (isTauriRuntime) {
+    return invoke<OvertimeContextDto>("overtime_load_context", { accountId, month });
+  }
+  // Browser preview synthetic mock (never uses real accounts)
+  const day1 = `${month}-10`;
+  const day2 = `${month}-12`;
+  return {
+    rule: {
+      source: "enterprise",
+      workDay: {
+        enableAfterOffDuty: true,
+        startTime: 30,
+        skipTimeByFrames: [
+          { startTime: "12:00", endTime: "13:00" },
+          { startTime: "20:00", endTime: "20:30" },
+        ],
+        roundType: "floor",
+        stepValue: 0.5,
+        overtimeRedressBy: "vacation",
+      },
+      restDay: {
+        enableAfterOffDuty: true,
+        startTime: 30,
+        skipTimeByFrames: [],
+        roundType: "floor",
+        stepValue: 0.5,
+        overtimeRedressBy: "vacation",
+      },
+      holiday: {
+        enableAfterOffDuty: true,
+        startTime: 30,
+        skipTimeByFrames: [],
+        roundType: "floor",
+        stepValue: 0.5,
+        overtimeRedressBy: "money",
+      },
+    },
+    deptId: "900101",
+    templates: [
+      {
+        processCode: "PROC-DEMO-OT-CLASSIC",
+        name: "加班申请单",
+        source: "oaSearch",
+        submitUrl: null,
+      },
+    ],
+    selectedProcessCode: "PROC-DEMO-OT-CLASSIC",
+    schema: {
+      processCode: "PROC-DEMO-OT-CLASSIC",
+      name: "加班申请单",
+      isFullSupport: true,
+      degradedReasons: [],
+      dateRange: {
+        tableLabel: "明细",
+        startLabel: "开始时间",
+        endLabel: "结束时间",
+        format: "yyyy-MM-dd HH:mm",
+      },
+      selectFields: [
+        { id: "s1", label: "是否法定假日", required: true, options: ["否", "是"] },
+        { id: "s2", label: "加班核算方式", required: true, options: ["申请调休", "申请加班费"] },
+      ],
+      reasonField: {
+        id: "r1",
+        label: "加班原因",
+        placeholder: "请填写加班事由",
+        required: true,
+        isMultiline: true,
+      },
+      extraTextFields: [
+        { id: "t1", label: "多人加班", placeholder: "选填", required: false, isMultiline: false },
+      ],
+    },
+    candidates: [
+      {
+        day: day2,
+        startMs: 0,
+        endMs: 0,
+        startText: `${day2} 18:20`,
+        endText: `${day2} 21:10`,
+        isOvernight: false,
+        isLiveOngoing: false,
+        breakdown: {
+          rawMinutes: 170,
+          skippedMinutes: 30,
+          effectiveMinutes: 140,
+          roundedHours: 2.0,
+          meetsThreshold: true,
+          deductedFrames: [{ startTime: "20:00", endTime: "20:30" }],
+        },
+        appliedRecord: null,
+      },
+      {
+        day: day1,
+        startMs: 0,
+        endMs: 0,
+        startText: `${day1} 18:05`,
+        endText: `${day1} 19:45`,
+        isOvernight: false,
+        isLiveOngoing: false,
+        breakdown: {
+          rawMinutes: 100,
+          skippedMinutes: 0,
+          effectiveMinutes: 100,
+          roundedHours: 1.5,
+          meetsThreshold: true,
+          deductedFrames: [],
+        },
+        appliedRecord: {
+          day: day1,
+          instanceId: "INST-DEMO-001",
+          status: "RUNNING",
+          title: "示例加班单",
+        },
+      },
+    ],
+    appliedByDay: {
+      [day1]: {
+        day: day1,
+        instanceId: "INST-DEMO-001",
+        status: "RUNNING",
+        title: "示例加班单",
+      },
+    },
+    dedupWarning: null,
+    loadError: null,
+  };
+}
+
+export async function overtimeSelectTemplate(
+  accountId: string,
+  template: OvertimeTemplate,
+  month: string
+): Promise<OvertimeTemplateDetailDto> {
+  if (isTauriRuntime) {
+    return invoke<OvertimeTemplateDetailDto>("overtime_select_template", {
+      accountId,
+      template,
+      month,
+    });
+  }
+  const ctx = await loadOvertimeContext(accountId, month);
+  return {
+    schema: ctx.schema,
+    appliedByDay: ctx.appliedByDay,
+    dedupWarning: ctx.dedupWarning,
+    loadError: ctx.loadError,
+  };
+}
+
+export async function overtimeForecast(
+  accountId: string,
+  processCode: string,
+  deptId: string,
+  draft: OvertimeDraft,
+  schema: OvertimeFormSchema
+): Promise<OvertimeForecast> {
+  if (isTauriRuntime) {
+    return invoke<OvertimeForecast>("overtime_forecast", {
+      accountId,
+      processCode,
+      deptId,
+      draft,
+      schema,
+    });
+  }
+  return {
+    success: true,
+    hasRequiredSelfSelect: false,
+    nodes: [
+      {
+        activityId: "mock_1",
+        name: "直接主管",
+        kind: "approval",
+        targetSelect: false,
+        required: true,
+        actors: ["李主管"],
+      },
+    ],
+  };
+}
+
+export async function overtimeSubmitConfirmed(
+  accountId: string,
+  processCode: string,
+  deptId: string,
+  confirmation: OvertimeSubmissionConfirmation
+): Promise<string | null> {
+  if (isTauriRuntime) {
+    return invoke<string | null>("overtime_submit_confirmed", {
+      accountId,
+      processCode,
+      deptId,
+      confirmation,
+    });
+  }
+  return "INST-PREVIEW-MOCK";
 }

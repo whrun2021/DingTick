@@ -29,6 +29,22 @@ pub fn time(ms: i64, with_seconds: bool) -> String {
     }
 }
 
+pub fn format_date_time(ms: i64) -> String {
+    let dt = to_beijing(ms);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute()
+    )
+}
+
+pub fn truncate_to_minute_ms(ms: i64) -> i64 {
+    ms.div_euclid(60_000) * 60_000
+}
+
 pub fn clock_time(ms: i64) -> String {
     let dt = to_beijing(ms);
     time(ms, dt.second() != 0)

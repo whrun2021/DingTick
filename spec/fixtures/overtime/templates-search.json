@@ -1,0 +1,15 @@
+{
+  "ok": true,
+  "result": [
+    {
+      "processCode": "PROC-DEMO-OT-CLASSIC",
+      "name": "加班申请单",
+      "submitUrl": ""
+    },
+    {
+      "processCode": "PROC-DEMO-OT-WEEKEND",
+      "name": "节假日加班申请",
+      "submitUrl": "https://applink.dingtalk.com/approval/create?corpId=corp_demo&processCode=PROC-DEMO-OT-WEEKEND"
+    }
+  ]
+}

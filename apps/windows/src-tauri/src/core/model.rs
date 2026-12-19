@@ -80,6 +80,10 @@ impl Account {
         })
     }
 
+    pub fn corp_id(&self) -> &str {
+        self.id.split(':').next().unwrap_or("")
+    }
+
     pub fn label(&self) -> String {
         [self.organization.as_str(), self.name.as_str()]
             .into_iter()

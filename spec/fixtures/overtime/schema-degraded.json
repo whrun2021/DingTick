@@ -1,0 +1,8 @@
+{
+  "ok": true,
+  "result": {
+    "name": "复杂套件加班单",
+    "processCode": "PROC-DEMO-OT-SUITE",
+    "content": "{\"items\":[{\"componentName\":\"DDBizSuite\",\"props\":{\"id\":\"DDBizSuite_1\",\"label\":\"加班套件\",\"required\":true}},{\"componentName\":\"DDAttachment\",\"props\":{\"id\":\"DDAttachment_1\",\"label\":\"审批附件\",\"required\":true}}]}"
+  }
+}

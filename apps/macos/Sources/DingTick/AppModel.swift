@@ -10,6 +10,7 @@ final class AppModel {
     private static let daysKey = "attendanceDays"
     private static let skinKey = "selectedSkin"
     private static let startReminderLeadMinutesKey = "startReminderLeadMinutes"
+    private static let overtimeTemplatesKey = "selectedOvertimeProcessCodes"
     private static let legacySuiteName = "com.workterminal.macos"
     private static let legacyMigrationKey = "migratedFromWorkTerminal"
     private let defaults = UserDefaults.standard
@@ -385,6 +386,21 @@ final class AppModel {
         guard skin != newSkin else { return }
         skin = newSkin
         defaults.set(newSkin.rawValue, forKey: Self.skinKey)
+    }
+
+    func selectedOvertimeProcessCode(for accountID: String) -> String? {
+        let map = defaults.dictionary(forKey: Self.overtimeTemplatesKey) as? [String: String]
+        return map?[accountID]
+    }
+
+    func setSelectedOvertimeProcessCode(_ processCode: String?, for accountID: String) {
+        var map = (defaults.dictionary(forKey: Self.overtimeTemplatesKey) as? [String: String]) ?? [:]
+        if let processCode, !processCode.isEmpty {
+            map[accountID] = processCode
+        } else {
+            map.removeValue(forKey: accountID)
+        }
+        defaults.set(map, forKey: Self.overtimeTemplatesKey)
     }
 
     func setStartReminderLeadMinutes(_ minutes: Int) {

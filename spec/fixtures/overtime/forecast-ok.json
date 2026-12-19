@@ -1,0 +1,28 @@
+{
+  "ok": true,
+  "result": {
+    "forecastSuccess": true,
+    "workflowActivityRuleVOs": [
+      {
+        "activityId": "act_approve_1",
+        "activityName": "直接主管",
+        "activityType": "APPROVAL",
+        "targetSelect": false,
+        "required": true,
+        "actors": [
+          { "name": "李主管" }
+        ]
+      },
+      {
+        "activityId": "act_cc_1",
+        "activityName": "考勤抄送",
+        "activityType": "CC",
+        "targetSelect": false,
+        "required": false,
+        "actors": [
+          { "name": "王人事" }
+        ]
+      }
+    ]
+  }
+}

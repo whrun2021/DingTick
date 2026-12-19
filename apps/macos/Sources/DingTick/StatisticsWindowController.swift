@@ -10,7 +10,7 @@ final class StatisticsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     weak var menuAnchor: NSView?
 
-    func show(model: AppModel) {
+    func show(model: AppModel, openOvertime: @escaping (String?, [StatisticsDay]) -> Void = { _, _ in }) {
         guard model.account != nil else { return }
         menuAnchor?.window?.orderOut(nil)
         if window == nil {
@@ -26,7 +26,7 @@ final class StatisticsWindowController: NSObject, NSWindowDelegate {
             // Wrap NSHostingView in a plain container NSView so sizingOptions = []
             // does not cause AppKit/SwiftUI to reset NSWindow.contentMinSize to zero.
             let container = NSView(frame: NSRect(origin: .zero, size: Self.defaultContentSize))
-            let hostingView = NSHostingView(rootView: StatisticsRoot(model: model))
+            let hostingView = NSHostingView(rootView: StatisticsRoot(model: model, openOvertime: openOvertime))
             hostingView.sizingOptions = []
             hostingView.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(hostingView)
@@ -71,17 +71,20 @@ final class StatisticsWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         window = nil
-        NSApp.setActivationPolicy(.accessory)
+        if NSApp.windows.filter({ $0.isVisible && $0.title.hasPrefix("叮刻 · ") }).isEmpty {
+            NSApp.setActivationPolicy(.accessory)
+        }
     }
 }
 
 private struct StatisticsRoot: View {
     let model: AppModel
+    let openOvertime: (String?, [StatisticsDay]) -> Void
 
     var body: some View {
         if let account = model.account, let day = model.snapshot?.day,
            let today = WorkClock.date("00:00", on: day) {
-            StatisticsPanel(model: model, account: account, today: today)
+            StatisticsPanel(model: model, account: account, today: today, openOvertime: openOvertime)
                 .id(account.id + day)
         } else {
             ContentUnavailableView("请先在菜单栏连接钉钉", systemImage: "person.crop.circle")
@@ -92,10 +95,12 @@ private struct StatisticsRoot: View {
 // MenuBarExtra can be visible without owning keyboard focus.
 struct MenuWindowAnchor: NSViewRepresentable {
     let controller: StatisticsWindowController
+    let overtimeController: OvertimeWindowController
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         controller.menuAnchor = view
+        overtimeController.menuAnchor = view
         return view
     }
 

@@ -20,3 +20,22 @@ impl PlatformBridge {
 
     pub fn shutdown(&self) {}
 }
+
+pub fn open_external_url(raw: &str) -> Result<(), String> {
+    let validated = crate::core::overtime::validate_external_url(raw)?;
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .arg(&validated)
+            .status()
+            .map_err(|e| format!("无法打开外部链接：{e}"))?;
+        if !status.success() {
+            return Err("无法打开外部链接".into());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = validated;
+    }
+    Ok(())
+}

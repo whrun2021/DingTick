@@ -14,9 +14,14 @@ use tauri_plugin_notification::NotificationExt;
 use tokio::sync::Mutex;
 
 use crate::core::clock;
+use crate::core::overtime::{
+    self, AppliedOvertimeRecord, OvertimeCandidate, OvertimeDraft, OvertimeForecast,
+    OvertimeFormSchema, OvertimeRule, OvertimeSubmissionConfirmation, OvertimeTemplate,
+};
 use crate::core::statistics::StatisticsDay;
 use crate::core::model::{DingTalkError, Schedule};
 use crate::core::skin::AppSkin;
+use crate::dingtalk::overtime::OvertimeService;
 use crate::dingtalk::DingTalkClient;
 use crate::platform::{PlatformBridge, SystemEvent};
 use crate::state::window_layout::{
@@ -632,6 +637,303 @@ async fn set_autostart(
     Ok(dto)
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OvertimeContextDto {
+    rule: OvertimeRule,
+    dept_id: String,
+    templates: Vec<OvertimeTemplate>,
+    selected_process_code: Option<String>,
+    schema: Option<OvertimeFormSchema>,
+    candidates: Vec<OvertimeCandidate>,
+    applied_by_day: std::collections::BTreeMap<String, AppliedOvertimeRecord>,
+    dedup_warning: Option<String>,
+    load_error: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OvertimeTemplateDetailDto {
+    schema: Option<OvertimeFormSchema>,
+    applied_by_day: std::collections::BTreeMap<String, AppliedOvertimeRecord>,
+    dedup_warning: Option<String>,
+    load_error: Option<String>,
+}
+
+fn month_bounds(month: &str) -> Result<(String, String, i64, i64), String> {
+    let parts: Vec<&str> = month.split('-').collect();
+    if parts.len() != 2 {
+        return Err("月份格式无效".into());
+    }
+    let year: i32 = parts[0].parse().map_err(|_| "月份格式无效")?;
+    let m: u32 = parts[1].parse().map_err(|_| "月份格式无效")?;
+    if !(1..=12).contains(&m) {
+        return Err("月份格式无效".into());
+    }
+    let first_str = format!("{year:04}-{m:02}-01");
+    let first_ms = clock::date_on_day("00:00", &first_str).ok_or("月份格式无效")?;
+    let (next_y, next_m) = if m == 12 { (year + 1, 1) } else { (year, m + 1) };
+    let next_first_str = format!("{next_y:04}-{next_m:02}-01");
+    let next_first_ms = clock::date_on_day("00:00", &next_first_str).ok_or("月份格式无效")?;
+    let last_ms = next_first_ms - 86_400_000;
+    let last_str = clock::day(last_ms);
+    Ok((first_str, last_str, first_ms, last_ms))
+}
+
+#[tauri::command]
+async fn overtime_load_context(
+    ctx: State<'_, Arc<RuntimeContext>>,
+    account_id: String,
+    month: String,
+) -> Result<OvertimeContextDto, String> {
+    let (account, cached, live_snapshot, now_ms, persisted_code) = {
+        let st = ctx.state.lock().await;
+        let account = st
+            .account()
+            .filter(|a| a.id == account_id)
+            .cloned()
+            .ok_or("账号已更换")?;
+        (
+            account,
+            st.statistics_cache(),
+            st.snapshot.clone(),
+            st.now_ms,
+            st.selected_overtime_process_code(&account_id),
+        )
+    };
+    let today = clock::day(now_ms);
+    let (first_day, last_day, first_ms, last_ms) = month_bounds(&month)?;
+    let end_ms = clock::date_on_day("00:00", &today)
+        .map(|t| t.min(last_ms))
+        .unwrap_or(last_ms);
+
+    let cli = ctx.cli();
+    let service = OvertimeService::new(cli.clone());
+    let (rule, dept_id, templates_res) = tokio::join!(
+        service.fetch_rule(&account),
+        service.fetch_dept_id(&account),
+        service.discover_templates(&account)
+    );
+
+    let mut stats_by_day: std::collections::BTreeMap<String, StatisticsDay> =
+        std::collections::BTreeMap::new();
+    let mut cursor = first_ms;
+    while cursor <= end_ms {
+        let chunk_start = clock::day(cursor);
+        let chunk_end_ms = (cursor + 6 * 86_400_000).min(end_ms);
+        let chunk_end = clock::day(chunk_end_ms);
+        if let Ok(data) = cli.punch_history(&account, &chunk_start, &chunk_end).await {
+            let mut day_ms = cursor;
+            while day_ms <= chunk_end_ms {
+                let d = clock::day(day_ms);
+                if let Ok(result) = crate::core::response::punch_result(&data, &account.user_id, &d, &today) {
+                    let mut snap = cached
+                        .iter()
+                        .find(|s| s.day == d)
+                        .cloned()
+                        .unwrap_or_else(|| crate::core::model::Snapshot::new(&account_id, &d));
+                    snap.punches = result.punches;
+                    stats_by_day.insert(
+                        d,
+                        StatisticsDay::from_snapshot(&snap, &today, result.flags, result.planned_end),
+                    );
+                }
+                day_ms += 86_400_000;
+            }
+        }
+        cursor += 7 * 86_400_000;
+    }
+
+    let mut load_error = None;
+    let templates = match templates_res {
+        Ok(list) => {
+            if list.is_empty() {
+                load_error = Some("未发现可用的加班审批模板，请确认钉钉 OA 权限或模板名称。".into());
+            }
+            list
+        }
+        Err(err) => {
+            load_error = Some(err.to_string());
+            Vec::new()
+        }
+    };
+
+    let selected_template = persisted_code
+        .as_deref()
+        .and_then(|code| templates.iter().find(|t| t.process_code == code))
+        .or_else(|| templates.first())
+        .cloned();
+    let selected_process_code = selected_template.as_ref().map(|t| t.process_code.clone());
+
+    let (schema, applied_by_day, dedup_warning) = if let Some(ref tpl) = selected_template {
+        let month_start_iso = format!("{first_day}T00:00:00+08:00");
+        let month_end_iso = format!("{last_day}T23:59:59+08:00");
+        let (schema_res, (applied, warn)) = tokio::join!(
+            service.fetch_form_schema(&account, tpl),
+            service.fetch_applied_records(&account, &tpl.process_code, &month_start_iso, &month_end_iso)
+        );
+        let schema = match schema_res {
+            Ok(s) => Some(s),
+            Err(err) => {
+                if load_error.is_none() {
+                    load_error = Some(err.to_string());
+                }
+                None
+            }
+        };
+        (schema, applied, warn)
+    } else {
+        (None, std::collections::BTreeMap::new(), None)
+    };
+
+    let days_vec: Vec<StatisticsDay> = stats_by_day.into_values().collect();
+    let today_snap = if today.starts_with(&month) {
+        live_snapshot.as_ref()
+    } else {
+        None
+    };
+    let candidates = overtime::collect_candidates(&days_vec, today_snap, now_ms, &rule, &applied_by_day);
+
+    Ok(OvertimeContextDto {
+        rule,
+        dept_id,
+        templates,
+        selected_process_code,
+        schema,
+        candidates,
+        applied_by_day,
+        dedup_warning,
+        load_error,
+    })
+}
+
+#[tauri::command]
+async fn overtime_select_template(
+    ctx: State<'_, Arc<RuntimeContext>>,
+    account_id: String,
+    template: OvertimeTemplate,
+    month: String,
+) -> Result<OvertimeTemplateDetailDto, String> {
+    let account = {
+        let mut st = ctx.state.lock().await;
+        let account = st
+            .account()
+            .filter(|a| a.id == account_id)
+            .cloned()
+            .ok_or("账号已更换")?;
+        st.set_selected_overtime_process_code(&account_id, Some(template.process_code.clone()));
+        account
+    };
+    let (first_day, last_day, _, _) = month_bounds(&month)?;
+    let month_start_iso = format!("{first_day}T00:00:00+08:00");
+    let month_end_iso = format!("{last_day}T23:59:59+08:00");
+    let service = OvertimeService::new(ctx.cli());
+    let (schema_res, (applied_by_day, dedup_warning)) = tokio::join!(
+        service.fetch_form_schema(&account, &template),
+        service.fetch_applied_records(
+            &account,
+            &template.process_code,
+            &month_start_iso,
+            &month_end_iso
+        )
+    );
+    let (schema, load_error) = match schema_res {
+        Ok(s) => (Some(s), None),
+        Err(err) => (None, Some(err.to_string())),
+    };
+    Ok(OvertimeTemplateDetailDto {
+        schema,
+        applied_by_day,
+        dedup_warning,
+        load_error,
+    })
+}
+
+#[tauri::command]
+async fn overtime_forecast(
+    ctx: State<'_, Arc<RuntimeContext>>,
+    account_id: String,
+    process_code: String,
+    dept_id: String,
+    draft: OvertimeDraft,
+    schema: OvertimeFormSchema,
+) -> Result<OvertimeForecast, String> {
+    let account = {
+        let st = ctx.state.lock().await;
+        st.account()
+            .filter(|a| a.id == account_id)
+            .cloned()
+            .ok_or("账号已更换")?
+    };
+    let service = OvertimeService::new(ctx.cli());
+    service
+        .forecast_process(&account, &process_code, &dept_id, &draft, &schema)
+        .await
+}
+
+#[tauri::command]
+async fn overtime_submit_confirmed(
+    ctx: State<'_, Arc<RuntimeContext>>,
+    account_id: String,
+    process_code: String,
+    dept_id: String,
+    confirmation: OvertimeSubmissionConfirmation,
+) -> Result<Option<String>, String> {
+    let account = {
+        let st = ctx.state.lock().await;
+        st.account()
+            .filter(|a| a.id == account_id)
+            .cloned()
+            .ok_or("账号已更换")?
+    };
+    let service = OvertimeService::new(ctx.cli());
+    service
+        .submit_confirmed(&account, &process_code, &dept_id, &confirmation)
+        .await
+}
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    crate::platform::open_external_url(&url)
+}
+
+#[tauri::command]
+async fn open_overtime(app: AppHandle, day: Option<String>) -> Result<(), String> {
+    static OPEN: Mutex<()> = Mutex::const_new(());
+    let _guard = OPEN.lock().await;
+    let url = match day.as_deref().filter(|s| !s.is_empty()) {
+        Some(d) => format!("overtime.html?day={d}"),
+        None => "overtime.html".to_string(),
+    };
+    let (window, existed) = match app.get_webview_window("overtime") {
+        Some(window) => (window, true),
+        None => (
+            tauri::WebviewWindowBuilder::new(&app, "overtime", tauri::WebviewUrl::App(url.into()))
+                .title("叮刻 · 加班申请")
+                .inner_size(880.0, 680.0)
+                .min_inner_size(780.0, 600.0)
+                .center()
+                .build()
+                .map_err(|e| e.to_string())?,
+            false,
+        ),
+    };
+    if window.is_minimized().map_err(|e| e.to_string())? {
+        window.unminimize().map_err(|e| e.to_string())?;
+    }
+    window.show().map_err(|e| e.to_string())?;
+    window.set_focus().map_err(|e| e.to_string())?;
+    if existed {
+        if let Some(d) = day.filter(|s| !s.is_empty()) {
+            let _ = app.emit("overtime://select-day", d);
+        }
+    }
+    if let Some(panel) = app.get_webview_window("main") {
+        let _ = panel.hide();
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn open_statistics(app: AppHandle) -> Result<(), String> {
     // WebView2 creation must happen outside the synchronous tray event callback.
@@ -798,11 +1100,12 @@ pub fn run() {
             // Build system tray icon and menu
             let item_panel = MenuItemBuilder::with_id("toggle_panel", "显示/隐藏考勤面板").build(app)?;
             let item_statistics = MenuItemBuilder::with_id("statistics", "考勤统计").build(app)?;
+            let item_overtime = MenuItemBuilder::with_id("overtime", "加班申请").build(app)?;
             let item_pill = MenuItemBuilder::with_id("toggle_pill", "显示/隐藏悬浮胶囊").build(app)?;
             let item_refresh = MenuItemBuilder::with_id("refresh", "立即刷新考勤").build(app)?;
             let item_quit = MenuItemBuilder::with_id("quit", "退出叮刻").build(app)?;
             let tray_menu = MenuBuilder::new(app)
-                .items(&[&item_panel, &item_statistics, &item_pill, &item_refresh, &item_quit])
+                .items(&[&item_panel, &item_statistics, &item_overtime, &item_pill, &item_refresh, &item_quit])
                 .build()?;
 
             let ctx_menu = ctx.clone();
@@ -819,6 +1122,16 @@ pub fn run() {
                             tauri::async_runtime::spawn(async move {
                                 let bound = context.state.lock().await.account().is_some();
                                 if !bound || open_statistics(handle.clone()).await.is_err() {
+                                    show_window(&handle, "main");
+                                }
+                            });
+                        }
+                        "overtime" => {
+                            let handle = app.clone();
+                            let context = ctx_menu.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let bound = context.state.lock().await.account().is_some();
+                                if !bound || open_overtime(handle.clone(), None).await.is_err() {
                                     show_window(&handle, "main");
                                 }
                             });
@@ -995,6 +1308,12 @@ pub fn run() {
             dismiss_overlay,
             set_autostart,
             open_statistics,
+            open_overtime,
+            overtime_load_context,
+            overtime_select_template,
+            overtime_forecast,
+            overtime_submit_confirmed,
+            open_external_url,
             toggle_panel,
             toggle_pill,
             quit_app,

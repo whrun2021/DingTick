@@ -1,0 +1,31 @@
+{
+  "ok": true,
+  "result": {
+    "list": [
+      {
+        "processInstanceId": "INST-DEMO-001",
+        "status": "RUNNING",
+        "result": "",
+        "title": "张示例提交的加班申请单"
+      },
+      {
+        "processInstanceId": "INST-DEMO-002",
+        "status": "TERMINATED",
+        "result": "",
+        "title": "已撤销加班单"
+      },
+      {
+        "processInstanceId": "INST-DEMO-003",
+        "status": "COMPLETED",
+        "result": "refuse",
+        "title": "已拒绝加班单"
+      },
+      {
+        "processInstanceId": "INST-DEMO-004",
+        "status": "COMPLETED",
+        "result": "agree",
+        "title": "已通过加班单"
+      }
+    ]
+  }
+}

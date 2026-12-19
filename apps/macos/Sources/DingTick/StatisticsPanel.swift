@@ -5,6 +5,7 @@ struct StatisticsPanel: View {
     let model: AppModel
     let account: Account
     let today: Date
+    let openOvertime: (String?, [StatisticsDay]) -> Void
     private let accent = Color.indigo
     @Environment(\.colorScheme) private var scheme
     @State private var selected: Date
@@ -20,10 +21,16 @@ struct StatisticsPanel: View {
     @State private var hoveredDay: String?
     @State private var hoveredAnomaly: String?
 
-    init(model: AppModel, account: Account, today: Date) {
+    init(
+        model: AppModel,
+        account: Account,
+        today: Date,
+        openOvertime: @escaping (String?, [StatisticsDay]) -> Void = { _, _ in }
+    ) {
         self.model = model
         self.account = account
         self.today = today
+        self.openOvertime = openOvertime
         _selected = State(initialValue: today)
     }
 
@@ -325,6 +332,13 @@ struct StatisticsPanel: View {
                 }
                 .fixedSize()
             }
+            Button {
+                openOvertime(nil, days)
+            } label: {
+                Label("加班申请", systemImage: "moon.stars.fill")
+            }
+            .buttonStyle(ScaledStatisticsButtonStyle(scale: layout.scale, tint: .orange))
+            .fixedSize()
             Button("今天") { selected = today }
                 .buttonStyle(ScaledStatisticsButtonStyle(scale: layout.scale))
                 .disabled(selectedDay == todayDay)
@@ -595,6 +609,15 @@ struct StatisticsPanel: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if let overtime = row?.overtime, overtime > 0 {
+                Button {
+                    openOvertime(day, days)
+                } label: {
+                    Label("申请当日加班", systemImage: "moon.stars.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(ScaledStatisticsButtonStyle(scale: layout.scale, tint: .orange))
             }
         }.statisticsCard(padding: layout.px(14), radius: layout.px(14))
     }

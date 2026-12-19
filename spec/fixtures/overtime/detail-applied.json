@@ -1,0 +1,20 @@
+{
+  "ok": true,
+  "result": {
+    "processInstanceId": "INST-DEMO-001",
+    "status": "RUNNING",
+    "title": "张示例提交的加班申请单",
+    "formComponentValues": [
+      {
+        "name": "明细",
+        "componentType": "TableField",
+        "value": "[[{\"name\":\"[\\\"开始时间\\\",\\\"结束时间\\\"]\",\"value\":\"[\\\"2026-06-10 18:05\\\",\\\"2026-06-10 19:45\\\"]\"}]]"
+      },
+      {
+        "name": "加班原因",
+        "componentType": "TextareaField",
+        "value": "版本联调"
+      }
+    ]
+  }
+}

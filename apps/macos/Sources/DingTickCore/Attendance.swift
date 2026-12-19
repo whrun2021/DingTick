@@ -135,6 +135,10 @@ public struct Account: Codable, Equatable, Sendable, Identifiable {
     public let organization: String
     public let name: String
 
+    public var corpID: String {
+        String(id.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+    }
+
     public var label: String { [organization, name].filter { !$0.isEmpty }.joined(separator: " · ") }
 
     init?(id: String, organization: String?, name: String?) {

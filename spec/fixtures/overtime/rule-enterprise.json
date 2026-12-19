@@ -1,0 +1,43 @@
+{
+  "ok": true,
+  "data": {
+    "value": {
+      "overtimeSettingVO": {
+        "durationSettings": {
+          "workDay": {
+            "enableAfterOffDuty": true,
+            "startTime": 30,
+            "skipTimeByFrames": [
+              { "startTime": "12:00", "endTime": "13:00" },
+              { "startTime": "20:00", "endTime": "20:30" }
+            ],
+            "roundType": "floor",
+            "stepValue": 0.5,
+            "overtimeRedressBy": "vacation"
+          },
+          "restDay": {
+            "enableAfterOffDuty": true,
+            "startTime": 30,
+            "skipTimeByFrames": [
+              { "startTime": "12:00", "endTime": "13:00" },
+              { "startTime": "20:00", "endTime": "20:30" }
+            ],
+            "roundType": "floor",
+            "stepValue": 0.5,
+            "overtimeRedressBy": "vacation"
+          },
+          "holiday": {
+            "enableAfterOffDuty": true,
+            "startTime": 30,
+            "skipTimeByFrames": [
+              { "startTime": "12:00", "endTime": "13:00" }
+            ],
+            "roundType": "floor",
+            "stepValue": 0.5,
+            "overtimeRedressBy": "money"
+          }
+        }
+      }
+    }
+  }
+}

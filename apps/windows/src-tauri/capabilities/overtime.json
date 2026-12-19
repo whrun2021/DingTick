@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overtime",
+  "description": "Subscribe to account, date, and candidate selection events in the overtime window",
+  "windows": ["overtime"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-close"]
+}

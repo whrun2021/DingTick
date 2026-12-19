@@ -15,6 +15,7 @@ export default defineConfig({
       input: {
         main: resolve(__dirname, "index.html"),
         statistics: resolve(__dirname, "statistics.html"),
+        overtime: resolve(__dirname, "overtime.html"),
         pill: resolve(__dirname, "pill.html"),
       },
     },

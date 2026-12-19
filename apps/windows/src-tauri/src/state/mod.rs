@@ -1,6 +1,7 @@
 pub mod window_layout;
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::core::clock;
@@ -27,6 +28,8 @@ struct PersistedStore {
     pill_position: Option<WindowPosition>,
     #[serde(default = "default_start_reminder_lead_minutes")]
     start_reminder_lead_minutes: i64,
+    #[serde(default)]
+    overtime_templates: BTreeMap<String, String>,
 }
 
 impl Default for PersistedStore {
@@ -38,6 +41,7 @@ impl Default for PersistedStore {
             pill_visible: true,
             pill_position: None,
             start_reminder_lead_minutes: DEFAULT_START_REMINDER_LEAD_MINUTES,
+            overtime_templates: BTreeMap::new(),
         }
     }
 }
@@ -280,6 +284,26 @@ impl AppState {
         if self.store.skin != skin {
             self.store.skin = skin;
             self.save_store();
+        }
+    }
+
+    pub fn selected_overtime_process_code(&self, account_id: &str) -> Option<String> {
+        self.store.overtime_templates.get(account_id).cloned()
+    }
+
+    pub fn set_selected_overtime_process_code(&mut self, account_id: &str, process_code: Option<String>) {
+        match process_code.filter(|s| !s.trim().is_empty()) {
+            Some(code) => {
+                if self.store.overtime_templates.get(account_id) != Some(&code) {
+                    self.store.overtime_templates.insert(account_id.to_string(), code);
+                    self.save_store();
+                }
+            }
+            None => {
+                if self.store.overtime_templates.remove(account_id).is_some() {
+                    self.save_store();
+                }
+            }
         }
     }
 

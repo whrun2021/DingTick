@@ -2,13 +2,15 @@ use super::clock;
 use super::model::{Punch, Schedule, Snapshot, TargetSource};
 use serde::Serialize;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatisticsDay {
     pub day: String,
     pub start: Option<String>,
     pub end: Option<String>,
     pub end_next_day: bool,
+    pub overtime_start_ms: Option<i64>,
+    pub end_ms: Option<i64>,
     pub work: Option<i64>,
     pub overtime: Option<i64>,
     pub break_deducted: Option<i64>,
@@ -35,6 +37,11 @@ impl StatisticsDay {
         let start = snapshot.punches.get(&Punch::Start).copied();
         let end = snapshot.punches.get(&Punch::End).copied();
         let end_next_day = end.map(|ms| clock::day(ms) > snapshot.day).unwrap_or(false);
+        let baseline_end = snapshot
+            .target()
+            .filter(|t| t.source != TargetSource::Reference)
+            .map(|t| t.time_ms)
+            .or(planned_end);
         let mut work = None;
         let mut overtime = None;
         let mut break_deducted = None;
@@ -55,12 +62,7 @@ impl StatisticsDay {
                     break_deducted = Some(deducted / 1000);
                 }
                 work = Some(elapsed / 1000);
-                let target = snapshot
-                    .target()
-                    .filter(|t| t.source != TargetSource::Reference)
-                    .map(|t| t.time_ms)
-                    .or(planned_end);
-                overtime = target.map(|t| (b - t.max(a)).max(0) / 1000);
+                overtime = baseline_end.map(|t| (b - t.max(a)).max(0) / 1000);
             }
             (Some(_), Some(_)) => issues.push("时间异常".into()),
             _ if snapshot.day.as_str() < today
@@ -96,6 +98,8 @@ impl StatisticsDay {
             start: start.map(|ms| clock::time(ms, true)),
             end: end.map(|ms| clock::time(ms, true)),
             end_next_day,
+            overtime_start_ms: baseline_end,
+            end_ms: end,
             work,
             overtime,
             break_deducted,
