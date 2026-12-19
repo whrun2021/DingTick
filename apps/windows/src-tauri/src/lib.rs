@@ -21,7 +21,7 @@ use crate::core::overtime::{
 use crate::core::statistics::StatisticsDay;
 use crate::core::model::{DingTalkError, Schedule};
 use crate::core::skin::AppSkin;
-use crate::dingtalk::overtime::OvertimeService;
+use crate::dingtalk::overtime::{OvertimeService, SubmitOutcome};
 use crate::dingtalk::DingTalkClient;
 use crate::platform::{PlatformBridge, SystemEvent};
 use crate::state::window_layout::{
@@ -37,10 +37,14 @@ struct RuntimeContext {
     last_panel_blur_ms: AtomicI64,
     overtime_submitting: Arc<AtomicBool>,
     overtime_ledger: crate::dingtalk::overtime::SubmissionLedger,
-    overtime_session: Mutex<OvertimeSession>,
+    overtime_session: std::sync::Mutex<OvertimeSession>,
 }
 
 impl RuntimeContext {
+    fn overtime_session(&self) -> Result<std::sync::MutexGuard<'_, OvertimeSession>, String> {
+        self.overtime_session.lock().map_err(|_| "加班申请状态不可用".into())
+    }
+
     fn cli(&self) -> DingTalkClient {
         DingTalkClient::new(self.resource_dir.clone())
     }
@@ -661,14 +665,14 @@ struct OvertimeSession {
     context: Option<overtime::SubmissionContext>,
     schema: Option<OvertimeFormSchema>,
     rule: Option<OvertimeRule>,
-    preview: Option<(OvertimeDraft, OvertimeForecast)>,
+    drafts: overtime::DraftGate,
     revision: u64,
 }
 
 impl OvertimeSession {
     fn invalidate(&mut self) -> u64 {
         self.revision += 1;
-        self.preview = None;
+        self.drafts.clear();
         self.revision
     }
 }
@@ -701,9 +705,12 @@ async fn overtime_load_context(
     process_code: Option<String>,
 ) -> Result<OvertimeContextDto, String> {
     let generation = {
-        let mut s = ctx.overtime_session.lock().await;
+        let mut s = ctx.overtime_session()?;
         s.invalidate();
         s.context = None;
+        s.schema = None;
+        s.rule = None;
+        s.drafts = overtime::DraftGate::default();
         s.generation += 1;
         s.generation
     };
@@ -828,16 +835,19 @@ async fn overtime_load_context(
     } else {
         None
     };
-    let mut session = ctx.overtime_session.lock().await;
+    // Never hold the session lock over an await. Edits revoke the preview synchronously.
+    let mut settings = if process_code.is_some() {
+        Some(ctx.state.lock().await)
+    } else {
+        None
+    };
+    let mut session = ctx.overtime_session()?;
     if session.generation != generation {
         return Err("加载已过期".into());
     }
     if let Some(code) = selected_process_code.as_ref() {
-        if process_code.is_some() {
-            ctx.state
-                .lock()
-                .await
-                .set_selected_overtime_process_code(&account_id, Some(code.clone()));
+        if let Some(state) = settings.as_mut() {
+            state.set_selected_overtime_process_code(&account_id, Some(code.clone()));
         }
         session.schema = schema.clone().filter(|s| s.process_code == *code);
         session.rule = Some(rule.clone());
@@ -850,6 +860,8 @@ async fn overtime_load_context(
             history: history.clone(),
         });
     }
+    drop(session);
+    drop(settings);
     let applied_by_day = history
         .records
         .iter()
@@ -891,7 +903,7 @@ async fn overtime_history(
         .ok_or("账号已更换")?;
     let (first, last, _, _) = month_bounds(&month)?;
     let rev = {
-        let mut s = ctx.overtime_session.lock().await;
+        let mut s = ctx.overtime_session()?;
         if s.generation != generation || !s.schema.as_ref().is_some_and(|v| v.process_code == process_code) {
             return Err("模板已切换".into());
         }
@@ -906,7 +918,7 @@ async fn overtime_history(
             verify,
         )
         .await;
-    let mut s = ctx.overtime_session.lock().await;
+    let mut s = ctx.overtime_session()?;
     if s.revision != rev {
         return Err("核验已过期".into());
     }
@@ -914,6 +926,21 @@ async fn overtime_history(
     context.month = month;
     context.history = history.clone();
     Ok(history)
+}
+
+#[tauri::command]
+fn overtime_draft_changed(
+    ctx: State<'_, Arc<RuntimeContext>>,
+    generation: u64,
+    draft_version: u64,
+) -> Result<(), String> {
+    let mut s = ctx.overtime_session()?;
+    if s.generation != generation {
+        return Err("上下文已过期".into());
+    }
+    // Edits invalidate a preview immediately without cancelling an in-flight history query.
+    s.drafts.edited(draft_version);
+    Ok(())
 }
 
 #[tauri::command]
@@ -925,6 +952,7 @@ async fn overtime_forecast(
     draft: OvertimeDraft,
     schema: OvertimeFormSchema,
     generation: u64,
+    draft_version: u64,
 ) -> Result<OvertimeForecast, String> {
     let account = {
         let st = ctx.state.lock().await;
@@ -934,7 +962,7 @@ async fn overtime_forecast(
             .ok_or("账号已更换")?
     };
     let rev = {
-        let mut s = ctx.overtime_session.lock().await;
+        let mut s = ctx.overtime_session()?;
         let c = s.context.as_ref().ok_or("上下文已过期")?;
         if c.generation != generation
             || c.account_id != account_id
@@ -947,16 +975,18 @@ async fn overtime_forecast(
         {
             return Err("请重新加载模板及部门".into());
         }
+        s.drafts.check_version(draft_version)?;
         s.invalidate()
     };
     let forecast = OvertimeService::shared(ctx.cli(), &ctx.overtime_ledger)
         .forecast_process(&account, &process_code, &dept_id, &draft, &schema)
         .await?;
-    let mut s = ctx.overtime_session.lock().await;
+    let mut s = ctx.overtime_session()?;
     if s.revision != rev {
         return Err("预演已过期".into());
     }
-    s.preview = Some((draft, forecast.clone()));
+    let context = s.context.as_ref().ok_or("上下文已过期")?.clone();
+    s.drafts.finish_preview(draft_version, &context, &schema, &draft, &forecast)?;
     Ok(forecast)
 }
 
@@ -968,10 +998,10 @@ async fn overtime_submit_confirmed(
     dept_id: String,
     confirmation: OvertimeSubmissionConfirmation,
     warnings_acknowledged: bool,
-) -> Result<Option<String>, String> {
+    draft_version: u64,
+) -> Result<SubmitOutcome, String> {
     let _submit_guard =
         overtime::SubmitLockGuard::try_acquire(&ctx.overtime_submitting).map_err(|e| e.to_string())?;
-    overtime::validate_confirmation_payload(&confirmation).map_err(|e| e.to_string())?;
     let account = {
         let st = ctx.state.lock().await;
         st.account()
@@ -980,13 +1010,16 @@ async fn overtime_submit_confirmed(
             .ok_or("账号已更换")?
     };
     {
-        let mut s = ctx.overtime_session.lock().await;
+        let mut s = ctx.overtime_session()?;
         if s.context.as_ref() != Some(&confirmation.context)
             || s.schema.as_ref() != Some(&confirmation.schema)
-            || s.preview.as_ref() != Some(&(confirmation.draft.clone(), confirmation.forecast.clone()))
+            || confirmation.context.account_id != account_id
+            || confirmation.context.dept_id != dept_id
+            || confirmation.schema.process_code != process_code
         {
             return Err("上下文已变更，请重新预演".into());
         }
+        s.drafts.validate_submit(draft_version, &confirmation)?;
         let rules = s.rule.as_ref().ok_or("规则未加载")?;
         let rule = if confirmation
             .draft
@@ -1452,6 +1485,7 @@ pub fn run() {
             open_overtime,
             overtime_load_context,
             overtime_history,
+            overtime_draft_changed,
             overtime_forecast,
             overtime_submit_confirmed,
             open_external_url,

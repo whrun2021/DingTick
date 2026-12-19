@@ -535,7 +535,13 @@ public struct OvertimeDraft: Equatable, Sendable {
     public var startText: String {
         didSet { day = OvertimeCalculator.parseDateTime(startText).map(WorkClock.day) ?? "" }
     }
-    public var isDirty: Bool { !reason.isEmpty || extraTextValues.values.contains { !$0.isEmpty } }
+    public func isDirty(comparedTo initial: Self) -> Bool {
+        startText != initial.startText || endText != initial.endText || reason != initial.reason
+            || selectValues.filter { !$0.value.isEmpty } != initial.selectValues.filter { !$0.value.isEmpty }
+            || extraTextValues.filter { !$0.value.isEmpty } != initial.extraTextValues.filter { !$0.value.isEmpty }
+    }
+
+    public var hasEnteredText: Bool { !reason.isEmpty || extraTextValues.values.contains { !$0.isEmpty } }
     public func durationRule(_ rule: OvertimeRule) -> OvertimeDurationRule {
         selectValues.contains { $0.key.contains("假日") && $0.value == "是" } ? rule.holiday : rule.workDay
     }

@@ -795,6 +795,7 @@ pub struct SubmissionContext {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OvertimeSubmissionConfirmation {
+    pub draft_version: u64,
     pub context: SubmissionContext,
     pub draft: OvertimeDraft,
     pub schema: OvertimeFormSchema,
@@ -806,6 +807,108 @@ pub struct OvertimeSubmissionConfirmation {
     pub reason: String,
     pub form_values_json: String,
     pub summary_text: String,
+}
+
+// Keep the canonical values themselves so that no hash collision can authorize a different draft.
+#[derive(PartialEq, Eq)]
+struct ForecastBinding {
+    version: u64,
+    context: SubmissionContext,
+    schema: OvertimeFormSchema,
+    draft: OvertimeDraft,
+    form: String,
+    forecast: OvertimeForecast,
+}
+
+impl ForecastBinding {
+    fn new(
+        version: u64,
+        context: &SubmissionContext,
+        schema: &OvertimeFormSchema,
+        draft: &OvertimeDraft,
+        forecast: &OvertimeForecast,
+    ) -> Result<Self, String> {
+        let (start, end) = draft.parsed_interval().ok_or("时间无效")?;
+        let draft = OvertimeDraft {
+            day: clock::day(start),
+            start_text: clock::format_date_time(start),
+            end_text: clock::format_date_time(end),
+            ..draft.clone()
+        };
+        let form = serialize_form_values(&draft, schema, true).map_err(|e| e.to_string())?;
+        Ok(Self {
+            version,
+            context: context.clone(),
+            schema: schema.clone(),
+            draft,
+            form,
+            forecast: forecast.clone(),
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct DraftGate {
+    version: u64,
+    preview: Option<ForecastBinding>,
+}
+
+impl DraftGate {
+    pub fn edited(&mut self, version: u64) {
+        if version > self.version {
+            self.version = version;
+            self.clear();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.preview = None;
+    }
+
+    pub fn check_version(&self, version: u64) -> Result<(), String> {
+        if self.version != version || version == 0 {
+            return Err("草稿已变更，请重新预演".into());
+        }
+        Ok(())
+    }
+
+    pub fn finish_preview(
+        &mut self,
+        version: u64,
+        context: &SubmissionContext,
+        schema: &OvertimeFormSchema,
+        draft: &OvertimeDraft,
+        forecast: &OvertimeForecast,
+    ) -> Result<(), String> {
+        self.check_version(version)?;
+        self.clear();
+        if forecast.success
+            && !forecast.has_required_self_select
+            && !forecast
+                .nodes
+                .iter()
+                .any(OvertimeForecastNode::is_required_self_select)
+        {
+            self.preview = Some(ForecastBinding::new(version, context, schema, draft, forecast)?);
+        }
+        Ok(())
+    }
+
+    pub fn validate_submit(&self, version: u64, snap: &OvertimeSubmissionConfirmation) -> Result<(), String> {
+        self.check_version(version)?;
+        validate_confirmation_payload(snap).map_err(|e| e.to_string())?;
+        let binding = ForecastBinding::new(
+            snap.draft_version,
+            &snap.context,
+            &snap.schema,
+            &snap.draft,
+            &snap.forecast,
+        )?;
+        if self.preview.as_ref() != Some(&binding) {
+            return Err("草稿与预演不一致，请重新预演".into());
+        }
+        Ok(())
+    }
 }
 
 pub struct SubmitLockGuard {
@@ -962,6 +1065,7 @@ impl OvertimeSubmissionStateMachine {
             ..draft.clone()
         };
         let confirmation = OvertimeSubmissionConfirmation {
+            draft_version: 0,
             context,
             draft: draft.clone(),
             schema: schema.clone(),

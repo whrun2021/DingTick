@@ -6,7 +6,7 @@ use dingtick_windows_lib::core::overtime::{
     OvertimeValidationError, FORECAST_PLACEHOLDER_REASON,
 };
 use dingtick_windows_lib::core::statistics::StatisticsDay;
-use dingtick_windows_lib::dingtalk::overtime::{CommandRunner, OvertimeService};
+use dingtick_windows_lib::dingtalk::overtime::{CommandRunner, OvertimeService, SubmitOutcome};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -382,12 +382,20 @@ async fn forecast_self_select_and_mock_create_instance_state_machine() {
         .submit_confirmed(&account, "PROC-DEMO-OT-CLASSIC", "900101", &confirmed, false)
         .await
         .unwrap();
-    assert_eq!(created.as_deref(), Some("INST-MOCK-888"));
+    assert_eq!(
+        created,
+        SubmitOutcome::Submitted {
+            instance_id: "INST-MOCK-888".into()
+        }
+    );
     assert!(service
         .submit_confirmed(&account, "PROC-DEMO-OT-CLASSIC", "900101", &confirmed, false)
         .await
         .is_err());
-    machine.mark_succeeded(created);
+    let SubmitOutcome::Submitted { instance_id } = created else {
+        panic!("missing receipt")
+    };
+    machine.mark_succeeded(Some(instance_id));
     assert_eq!(
         machine.state(),
         &OvertimeSubmissionState::Succeeded(Some("INST-MOCK-888".into()))
@@ -608,6 +616,7 @@ async fn dedup_skips_text_fields_and_submit_lock_and_placeholder_guards() {
     let (runner, cmds) = MockRunner::new(|_| Ok(b"{}".to_vec()));
     let service = OvertimeService::new(runner);
     let bad_confirm = OvertimeSubmissionConfirmation {
+        draft_version: 0,
         context: demo_context(),
         schema: classic_schema(),
         forecast: good_preview(),
@@ -756,7 +765,7 @@ async fn reject_tampering_and_lock_unconfirmed_result() {
         svc.submit_confirmed(&acct, &code, "900101", &snap, false)
             .await
             .unwrap(),
-        None
+        SubmitOutcome::PendingVerification
     );
     assert!(svc
         .submit_confirmed(&acct, &code, "900101", &snap, false)
@@ -849,4 +858,264 @@ async fn mismatched_context_and_missing_ack_never_reach_runner() {
             .is_err());
     }
     assert!(cmds.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn previous_month_initiation_blocks_overnight_overlap() {
+    let (runner, _) = MockRunner::new(|args| {
+        if args.iter().any(|a| a == "detail") {
+            return Ok(br#"{"result":{"status":"RUNNING","formValueVOS":[{"componentType":"DDDateRangeField","value":["2026-05-31 23:00","2026-06-01 01:00",null]}]}}"#.to_vec());
+        }
+        assert!(args.iter().any(|a| a == "2026-04-27T00:00:00+08:00"));
+        Ok(br#"{"result":{"processInstanceList":[{"processInstanceId":"synthetic-cross","processInstanceStatus":"RUNNING","processInstanceCreateTime":"2026-05-31 20:00"}],"hasMore":false}}"#.to_vec())
+    });
+    let h = OvertimeService::new(runner)
+        .fetch_applied_records(
+            &demo_account(),
+            "demo",
+            "2026-06-01T00:00:00+08:00",
+            "2026-06-30T23:59:59+08:00",
+        )
+        .await;
+    assert!(h.records.is_empty());
+    assert_eq!(h.boundary_records[0].day, "2026-05-31");
+    let draft = OvertimeDraft {
+        day: "2026-06-01".into(),
+        start_text: "2026-06-01 00:45".into(),
+        end_text: "2026-06-01 02:00".into(),
+        ..demo_draft()
+    };
+    assert!(h.overlaps(&draft));
+}
+
+#[tokio::test]
+async fn pending_requires_complete_coverage_of_initiation() {
+    let snap = confirmation();
+    let account = demo_account();
+    let clocks: [fn() -> i64; 3] = [
+        || clock::parse_absolute("2026-05-31T23:59:00+08:00").unwrap(),
+        || clock::parse_absolute("2026-04-01T12:00:00+08:00").unwrap(),
+        || clock::parse_absolute("2026-11-30T23:59:00+08:00").unwrap(),
+    ];
+    for now in clocks {
+        for truncated in [false, true] {
+            let (runner, commands) = MockRunner::new(move |args| {
+                if !args.iter().any(|a| a == "list-initiated") {
+                    return Err(DingTalkError::Timeout);
+                }
+                Ok(serde_json::to_vec(
+                    &serde_json::json!({"result":{"processInstanceList":[],"hasMore":truncated}}),
+                )
+                .unwrap())
+            });
+            let svc = OvertimeService::new(runner).with_clock(now);
+            let code = &snap.schema.process_code;
+            let outcome = svc
+                .submit_confirmed(&account, code, &snap.context.dept_id, &snap, false)
+                .await
+                .unwrap();
+            assert_eq!(outcome, SubmitOutcome::PendingVerification);
+            let h = svc
+                .history(
+                    &account,
+                    code,
+                    "2026-06-01T00:00:00+08:00",
+                    "2026-06-30T23:59:59+08:00",
+                    true,
+                )
+                .await;
+            assert_eq!(h.history_truncated, truncated);
+            assert_eq!(h.records.iter().any(|r| r.status == "PENDING"), truncated);
+            let mut covered = false;
+            for args in commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|args| args.iter().any(|a| a == "list-initiated"))
+            {
+                let time = |key: &str| {
+                    clock::parse_absolute(&args[args.iter().position(|a| a == key).unwrap() + 1]).unwrap()
+                };
+                let (lower, upper) = (time("--start"), time("--end"));
+                assert!(upper - lower <= 119 * 86_400_000i64);
+                covered |= (lower..upper).contains(&now());
+            }
+            assert!(truncated || covered);
+        }
+    }
+}
+
+#[test]
+fn editing_immediately_revokes_previews_and_rejects_rebuilt_tampered_forms() {
+    let mut gate = overtime::DraftGate::default();
+    let mut snap = confirmation();
+    snap.draft_version = 7;
+    gate.edited(7);
+    let mut preview_draft = snap.draft.clone();
+    preview_draft.start_text.push_str(":39");
+    gate.finish_preview(7, &snap.context, &snap.schema, &preview_draft, &snap.forecast)
+        .unwrap();
+    assert!(gate.validate_submit(7, &snap).is_ok());
+    for field in [
+        "start", "end", "option", "text", "reason", "dept", "account", "template", "version",
+    ] {
+        let mut changed = snap.clone();
+        match field {
+            "start" => {
+                changed.start_text = "2026-06-10 18:20".into();
+                changed.draft.start_text = changed.start_text.clone();
+            }
+            "end" => {
+                changed.end_text = "2026-06-10 22:00".into();
+                changed.draft.end_text = changed.end_text.clone();
+            }
+            "option" => {
+                changed
+                    .draft
+                    .select_values
+                    .insert("是否法定假日".into(), "是".into());
+            }
+            "text" => {
+                changed
+                    .draft
+                    .extra_text_values
+                    .insert("多人加班".into(), "合成组".into());
+            }
+            "reason" => {
+                changed.reason = "合成原因".into();
+                changed.draft.reason = changed.reason.clone();
+            }
+            "dept" => changed.context.dept_id = "other".into(),
+            "account" => changed.context.account_id = "other".into(),
+            "template" => changed.schema.process_code = "other".into(),
+            "version" => changed.draft_version += 1,
+            _ => unreachable!(),
+        }
+        changed.form_values_json =
+            overtime::serialize_form_values(&changed.draft, &changed.schema, false).unwrap();
+        assert!(
+            overtime::validate_confirmation_payload(&changed).is_ok(),
+            "{field}"
+        );
+        assert!(gate.validate_submit(7, &changed).is_err(), "{field}");
+    }
+    gate.edited(8);
+    gate.edited(7); // Delayed IPC must not restore the old version.
+    assert!(gate.validate_submit(7, &snap).is_err());
+    assert!(gate
+        .finish_preview(7, &snap.context, &snap.schema, &snap.draft, &snap.forecast)
+        .is_err());
+    snap.draft_version = 8;
+    assert!(gate.validate_submit(8, &snap).is_err());
+    let mut blocked = snap.forecast.clone();
+    blocked.has_required_self_select = true;
+    gate.finish_preview(8, &snap.context, &snap.schema, &snap.draft, &blocked)
+        .unwrap();
+    assert!(gate.validate_submit(8, &snap).is_err());
+    gate.finish_preview(8, &snap.context, &snap.schema, &snap.draft, &snap.forecast)
+        .unwrap();
+    assert!(gate.validate_submit(8, &snap).is_ok());
+    gate.clear();
+    assert!(gate.validate_submit(8, &snap).is_err());
+}
+
+#[tokio::test]
+async fn explicit_rejection_releases_reservation_and_uncertain_receipt_locks_it() {
+    let snap = confirmation();
+    let account = demo_account();
+    assert_eq!(
+        dingtick_windows_lib::dingtalk::classify_error("permissiondenied"),
+        DingTalkError::Denied
+    );
+    for (response, uncertain) in [
+        (Err(DingTalkError::Denied), false),
+        (Ok(br#"{"code":"PermissionDenied"}"#.to_vec()), false),
+        (
+            Ok(br#"{"success":false,"code":"PermissionDenied"}"#.to_vec()),
+            false,
+        ),
+        (Ok(br#"{"ok":false,"error":"timeout"}"#.to_vec()), true),
+        (Err(DingTalkError::Authentication), false),
+        (Err(DingTalkError::CommandFailed), false),
+        (
+            Ok(br#"{"result":{"success":false,"instanceId":"ignore"}}"#.to_vec()),
+            false,
+        ),
+        (Err(DingTalkError::Offline), true),
+        (Err(DingTalkError::Timeout), true),
+        (Err(DingTalkError::UnexpectedResponse), true),
+        (Ok(Vec::new()), true),
+        (
+            Ok(br#"{"success":true,"result":{"instanceId":" "}}"#.to_vec()),
+            true,
+        ),
+    ] {
+        let (runner, commands) = MockRunner::new(move |_| response.clone());
+        let svc = OvertimeService::new(runner);
+        let submit = || {
+            svc.submit_confirmed(
+                &account,
+                &snap.schema.process_code,
+                &snap.context.dept_id,
+                &snap,
+                false,
+            )
+        };
+        let first = submit().await;
+        if uncertain {
+            assert_eq!(
+                serde_json::to_value(first.unwrap()).unwrap(),
+                serde_json::json!({"status":"pending_verification"})
+            );
+        } else {
+            assert!(first.is_err());
+        }
+        assert!(submit().await.is_err());
+        let attempts = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|args| args.iter().any(|a| a == "create-instance"))
+            .count();
+        assert_eq!(attempts, if uncertain { 1 } else { 2 });
+    }
+    let submitted = SubmitOutcome::Submitted {
+        instance_id: "synthetic".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(submitted).unwrap(),
+        serde_json::json!({"status":"submitted","instanceId":"synthetic"})
+    );
+}
+
+#[tokio::test]
+async fn matching_pending_verification_keeps_accepted_interval_locked() {
+    let snap = confirmation();
+    let account = demo_account();
+    let (runner, _) = MockRunner::new(|args| {
+        if args.iter().any(|a| a == "detail") {
+            return Ok(load_fixture("detail-applied.json"));
+        }
+        if args.iter().any(|a| a == "list-initiated") {
+            return Ok(br#"{"result":{"processInstanceList":[{"processInstanceId":"INST-DEMO-001","processInstanceStatus":"RUNNING"}],"hasMore":false}}"#.to_vec());
+        }
+        Err(DingTalkError::Timeout)
+    });
+    let svc = OvertimeService::new(runner)
+        .with_clock(|| clock::parse_absolute("2026-05-31T23:59:00+08:00").unwrap());
+    let code = &snap.schema.process_code;
+    let submit = || svc.submit_confirmed(&account, code, &snap.context.dept_id, &snap, false);
+    assert_eq!(submit().await.unwrap(), SubmitOutcome::PendingVerification);
+    let h = svc
+        .history(
+            &account,
+            code,
+            "2026-06-01T00:00:00+08:00",
+            "2026-06-30T23:59:59+08:00",
+            true,
+        )
+        .await;
+    assert_eq!(h.records.len(), 1);
+    assert_eq!(h.records[0].status, "SUBMITTED");
+    assert!(submit().await.is_err());
 }

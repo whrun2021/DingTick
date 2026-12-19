@@ -25,6 +25,10 @@ struct OvertimePanel: View {
     @State private var verifyRevision = 0
     @State private var verifyRequested = false
     @State private var previewRevision = 0
+    private enum PanelFocus: Hashable { case reason, submit, cancelConfirmation }
+    @FocusState private var focusedField: PanelFocus?
+    @State private var returnFocus: PanelFocus?
+    @State private var initialDraft = OvertimeDraft(day: "", startText: "", endText: "")
     @State private var acknowledge = false
     @State private var attendanceErrors = [String]()
     @State private var lastValidDay = ""
@@ -178,6 +182,11 @@ struct OvertimePanel: View {
             await refreshHistory()
         }
         .task(id: previewRevision) { await runForecastDebounced() }
+        .onChange(of: confirming || model.overtimeSubmitting) { _, busy in
+            guard !busy, let target = returnFocus else { return }
+            returnFocus = nil
+            focusedField = disabledReason == nil ? target : .reason
+        }
         .onChange(of: navigation) {
             guard !model.overtimeSubmitting, let target = initialDay else { return }
             if target.count == 10, let item = candidates.first(where: { $0.day == target }) {
@@ -686,6 +695,7 @@ struct OvertimePanel: View {
                 }
             ))
             .font(.system(size: 13))
+            .focused($focusedField, equals: .reason)
             .frame(height: 76)
             .padding(4)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
@@ -885,6 +895,7 @@ struct OvertimePanel: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(accent)
+            .focused($focusedField, equals: .submit)
             .disabled(disabledReason != nil)
         }
     }
@@ -927,8 +938,13 @@ struct OvertimePanel: View {
                 HStack {
                     Spacer()
                     Button("返回修改") {
+                        guard !model.overtimeSubmitting, !submission.isSubmitting else { return }
                         submission.cancelConfirmation()
                     }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(model.overtimeSubmitting || submission.isSubmitting)
+                    .focused($focusedField, equals: .cancelConfirmation)
+                    .onAppear { focusedField = .cancelConfirmation }
                     .buttonStyle(.bordered)
                     Button("确认提交到钉钉") {
                         Task { await executeConfirmedSubmit() }
@@ -981,12 +997,17 @@ struct OvertimePanel: View {
         previewRevision += 1
     }
 
+    private func installDraft(_ value: OvertimeDraft) {
+        initialDraft = value
+        draft = value
+    }
+
     private func mayDiscard() -> Bool {
         guard !model.overtimeSubmitting else { return false }
         if case .succeeded = submission.state { return true }
-        guard draft.isDirty else { return true }
+        guard draft.isDirty(comparedTo: initialDraft) else { return true }
         let alert = NSAlert()
-        alert.messageText = "放弃已填写的原因和额外信息？"
+        alert.messageText = "放弃当前加班申请的所有修改？"
         alert.addButton(withTitle: "继续填写")
         alert.addButton(withTitle: "放弃草稿")
         return alert.runModal() == .alertSecondButtonReturn
@@ -1013,7 +1034,7 @@ struct OvertimePanel: View {
         verifyRequested = false
         appliedByDay = [:]
         loadError = nil
-        draft = OvertimeDraft(day: "", startText: "", endText: "")
+        installDraft(OvertimeDraft(day: "", startText: "", endText: ""))
         reloadToken += 1
     }
 
@@ -1027,18 +1048,18 @@ struct OvertimePanel: View {
         guard candidate.day != selectedCandidateDay, mayDiscard() else { return }
         lastValidDay = candidate.day
         selectedCandidateDay = candidate.day
-        draft = OvertimeDraft(
+        installDraft(OvertimeDraft(
             day: candidate.day,
             startText: OvertimeCalculator.formatDateTime(candidate.start),
             endText: OvertimeCalculator.formatDateTime(candidate.end),
-            selectValues: schema?.defaultSelectValues(for: rule.workDay) ?? [:])
+            selectValues: schema?.defaultSelectValues(for: rule.workDay) ?? [:]))
         invalidate()
     }
 
     private func updateStart(_ text: String) -> Bool {
         if let start = OvertimeCalculator.parseDateTime(text) {
             let day = WorkClock.day(start)
-            if !lastValidDay.isEmpty && lastValidDay != day && draft.isDirty {
+            if !lastValidDay.isEmpty && lastValidDay != day && draft.hasEnteredText {
                 guard mayDiscard() else { return false }
                 draft.reason = ""
                 draft.extraTextValues = [:]
@@ -1066,6 +1087,7 @@ struct OvertimePanel: View {
         guard disabledReason == nil, let schema else { return }
         acknowledge = false
         validationMessage = nil
+        let opener = focusedField ?? .submit
         let result = submission.requestConfirmation(
             draft: draft,
             schema: schema,
@@ -1075,6 +1097,8 @@ struct OvertimePanel: View {
         )
         if case let .failure(error) = result {
             validationMessage = error.message
+        } else {
+            returnFocus = opener
         }
     }
 
@@ -1284,7 +1308,8 @@ struct OvertimePanel: View {
             selectCandidate(pick)
             return
         }
-        draft = OvertimeDraft(day: "", startText: "", endText: "", selectValues: schema?.defaultSelectValues(for: rule.workDay) ?? [:])
+        installDraft(OvertimeDraft(
+            day: "", startText: "", endText: "", selectValues: schema?.defaultSelectValues(for: rule.workDay) ?? [:]))
     }
 
     private func runForecastDebounced() async {

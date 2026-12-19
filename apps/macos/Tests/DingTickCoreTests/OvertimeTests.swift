@@ -278,6 +278,8 @@ private func makeDemoAccount() throws -> Account {
         Issue.record("Expected beginSubmit to succeed from awaitingConfirmation")
         return
     }
+    // Escape cannot dismiss an in-flight submission.
+    machine.cancelConfirmation()
     // Double submit is blocked while submitting
     #expect(machine.beginSubmit() == .failure(.alreadySubmitting))
     #expect(machine.isSubmitting)
@@ -600,7 +602,7 @@ private func exampleConfirmation() throws -> OvertimeSubmissionConfirmation {
 @Test func draftNormalizationSchemaAndPreviewGates() throws {
     let snap = try exampleConfirmation()
     var draft = snap.draft
-    #expect(draft.isDirty && snap.summaryText.contains("合成组"))
+    #expect(draft.hasEnteredText && snap.summaryText.contains("合成组"))
     #expect(
         try (JSONSerialization.jsonObject(with: Data(snap.formValuesJSON.utf8)) as? [String: String])?["加班原因"]
             == draft.reason)
@@ -670,4 +672,113 @@ private func exampleConfirmation() throws -> OvertimeSubmissionConfirmation {
             for: other, processCode: snap.processCode, deptID: snap.deptID, confirmation: snap)
     }
     #expect(await runner.commands().isEmpty)
+}
+
+@Test func draftChangesComparedToCandidateDefaults() throws {
+    var initial = try exampleConfirmation().draft
+    initial.reason = ""
+    initial.extraTextValues = [:]
+    var draft = initial
+    #expect(!draft.isDirty(comparedTo: initial))
+    draft.startText = "2026-06-10 18:20"
+    #expect(draft.isDirty(comparedTo: initial))
+    draft = initial
+    draft.endText = "2026-06-10 22:00"
+    #expect(draft.isDirty(comparedTo: initial))
+    draft = initial
+    draft.selectValues["是否法定假日"] = "是"
+    #expect(draft.isDirty(comparedTo: initial))
+    draft = initial
+    draft.reason = "合成原因"
+    #expect(draft.isDirty(comparedTo: initial))
+    draft.reason = ""
+    draft.extraTextValues["多人加班"] = "合成组"
+    #expect(draft.isDirty(comparedTo: initial))
+    draft.extraTextValues["多人加班"] = ""
+    #expect(!draft.isDirty(comparedTo: initial))
+}
+
+@Test func previousMonthInitiationBlocksOvernightOverlap() async throws {
+    let runner = MockCommandRunner { args, _ in
+        if args.contains("detail") {
+            return Data(#"{"result":{"status":"RUNNING","formValueVOS":[{"componentType":"DDDateRangeField","value":["2026-05-31 23:00","2026-06-01 01:00",null]}]}}"#.utf8)
+        }
+        guard args.contains("2026-04-27T00:00:00+08:00") else { throw DingTalkError.unexpectedResponse }
+        return Data(#"{"result":{"processInstanceList":[{"processInstanceId":"synthetic-cross","processInstanceStatus":"RUNNING","processInstanceCreateTime":"2026-05-31 20:00"}],"hasMore":false}}"#.utf8)
+    }
+    let history = await OvertimeService(runner: runner).fetchAppliedRecords(
+        for: try makeDemoAccount(), processCode: "demo",
+        monthStartISO: "2026-06-01T00:00:00+08:00", monthEndISO: "2026-06-30T23:59:59+08:00")
+    let draft = OvertimeDraft(day: "", startText: "2026-06-01 00:45", endText: "2026-06-01 02:00")
+    #expect(history.records.isEmpty)
+    #expect(history.boundaryRecords.first?.day == "2026-05-31")
+    #expect(history.conflict(draft) != nil)
+}
+
+@Test func pendingVerificationRequiresCompleteCoverageOfInitiation() async throws {
+    let account = try makeDemoAccount(), snap = try exampleConfirmation()
+    for timestamp in ["2026-05-31T23:59:00+08:00", "2026-04-01T12:00:00+08:00", "2026-11-30T23:59:00+08:00"] {
+        let since = try #require(WorkClock.parseAbsolute(timestamp))
+        for truncated in [true, false] {
+            let runner = MockCommandRunner { args, _ in
+                guard args.contains("list-initiated") else { throw DingTalkError.timeout }
+                return Data(#"{"result":{"processInstanceList":[],"hasMore":\#(truncated)}}"#.utf8)
+            }
+            let service = OvertimeService(runner: runner, now: { since })
+            let id = try await service.submitConfirmed(
+                for: account, processCode: snap.processCode, deptID: snap.deptID, confirmation: snap)
+            #expect(id == nil)
+            let h = await service.fetchAppliedRecords(
+                for: account, processCode: snap.processCode,
+                monthStartISO: "2026-06-01T00:00:00+08:00", monthEndISO: "2026-06-30T23:59:59+08:00",
+                verifyPending: true)
+            #expect(h.historyTruncated == truncated)
+            #expect((h.records.first?.status == "PENDING") == truncated)
+            let queries = await runner.commands().filter { $0.contains("list-initiated") }
+            var covered = false
+            for args in queries {
+                let lower = try #require(WorkClock.parseAbsolute(args[args.firstIndex(of: "--start")! + 1]))
+                let upper = try #require(WorkClock.parseAbsolute(args[args.firstIndex(of: "--end")! + 1]))
+                #expect(upper.timeIntervalSince(lower) <= 119 * 86400)
+                if lower <= since && since < upper { covered = true }
+            }
+            if !truncated { #expect(covered) }
+        }
+    }
+}
+
+@Test func cancelConfirmationReturnsToEditingWithoutAuthorizingSubmission() throws {
+    let snap = try exampleConfirmation()
+    var machine = OvertimeSubmissionStateMachine()
+    _ = try machine.requestConfirmation(
+        draft: snap.draft, schema: snap.schema, forecast: snap.forecast, rule: .fallback,
+        account: makeDemoAccount(), deptID: snap.deptID, month: snap.month, generation: 1, history: snap.history
+    ).get()
+    machine.cancelConfirmation()
+    #expect(machine.state == .idle)
+    #expect(machine.beginSubmit() == .failure(.confirmationRequired))
+}
+
+@Test func matchingPendingVerificationKeepsAcceptedIntervalLocked() async throws {
+    let snap = try exampleConfirmation(), account = try makeDemoAccount()
+    let since = try #require(WorkClock.parseAbsolute("2026-05-31T23:59:00+08:00"))
+    let runner = MockCommandRunner { args, _ in
+        if args.contains("detail") { return try loadOvertimeFixture("detail-applied.json") }
+        if args.contains("list-initiated") {
+            return Data(#"{"result":{"processInstanceList":[{"processInstanceId":"INST-DEMO-001","processInstanceStatus":"RUNNING"}],"hasMore":false}}"#.utf8)
+        }
+        throw DingTalkError.timeout
+    }
+    let service = OvertimeService(runner: runner, now: { since })
+    let id = try await service.submitConfirmed(
+        for: account, processCode: snap.processCode, deptID: snap.deptID, confirmation: snap)
+    #expect(id == nil)
+    let h = await service.fetchAppliedRecords(
+        for: account, processCode: snap.processCode, monthStartISO: "2026-06-01T00:00:00+08:00",
+        monthEndISO: "2026-06-30T23:59:59+08:00", verifyPending: true)
+    #expect(h.records.map(\.status) == ["SUBMITTED"])
+    await #expect(throws: OvertimeValidationError.self) {
+        _ = try await service.submitConfirmed(
+            for: account, processCode: snap.processCode, deptID: snap.deptID, confirmation: snap)
+    }
 }

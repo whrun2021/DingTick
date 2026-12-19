@@ -7,6 +7,7 @@ import type {
   OvertimeForecast,
   OvertimeFormSchema,
   OvertimeSubmissionConfirmation,
+  OvertimeSubmitOutcome,
   OvertimeHistory,
 } from "../types/overtime";
 import { buildMockState, normalizeManualTime, type MockScenario } from "./mockBridge";
@@ -408,13 +409,18 @@ export async function overtimeHistory(
   return (await loadOvertimeContext(accountId, month)).history;
 }
 
+export async function overtimeDraftChanged(generation: number, draftVersion: number): Promise<void> {
+  if (isTauriRuntime) await invoke("overtime_draft_changed", { generation, draftVersion });
+}
+
 export async function overtimeForecast(
   accountId: string,
   processCode: string,
   deptId: string,
   draft: OvertimeDraft,
   schema: OvertimeFormSchema,
-  generation: number
+  generation: number,
+  draftVersion: number
 ): Promise<OvertimeForecast> {
   if (isTauriRuntime) {
     return invoke<OvertimeForecast>("overtime_forecast", {
@@ -424,6 +430,7 @@ export async function overtimeForecast(
       draft,
       schema,
       generation,
+      draftVersion,
     });
   }
   return {
@@ -448,14 +455,15 @@ export async function overtimeSubmitConfirmed(
   deptId: string,
   confirmation: OvertimeSubmissionConfirmation,
   warningsAcknowledged: boolean
-): Promise<string | null> {
+): Promise<OvertimeSubmitOutcome> {
   if (isTauriRuntime) {
-    return invoke<string | null>("overtime_submit_confirmed", {
+    return invoke<OvertimeSubmitOutcome>("overtime_submit_confirmed", {
       accountId,
       processCode,
       deptId,
       confirmation,
       warningsAcknowledged,
+      draftVersion: confirmation.draftVersion,
     });
   }
   const instanceId = crypto.randomUUID();
@@ -467,5 +475,5 @@ export async function overtimeSubmitConfirmed(
     startMs: Date.parse(confirmation.startText.replace(" ", "T") + ":00+08:00"),
     endMs: Date.parse(confirmation.endText.replace(" ", "T") + ":00+08:00"),
   });
-  return instanceId;
+  return { status: "submitted", instanceId };
 }

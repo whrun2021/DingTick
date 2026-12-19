@@ -134,7 +134,12 @@ export interface SubmissionContext {
   history: OvertimeHistory;
 }
 
+export type OvertimeSubmitOutcome =
+  | { status: "submitted"; instanceId: string }
+  | { status: "pending_verification" };
+
 export interface OvertimeSubmissionConfirmation {
+  draftVersion: number;
   context: SubmissionContext;
   schema: OvertimeFormSchema;
   draft: OvertimeDraft;

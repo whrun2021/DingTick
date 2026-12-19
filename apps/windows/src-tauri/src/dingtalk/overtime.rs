@@ -27,15 +27,55 @@ pub trait CommandRunner: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, DingTalkError>> + Send + 'a>>;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SubmitOutcome {
+    Submitted {
+        #[serde(rename = "instanceId")]
+        instance_id: String,
+    },
+    PendingVerification,
+}
+
+fn submission_outcome(data: Result<Vec<u8>, DingTalkError>) -> Result<SubmitOutcome, String> {
+    let error = match data {
+        Ok(raw) => {
+            let rejected = response::has_business_error(&raw);
+            if !rejected {
+                if let Some(instance_id) = overtime::parse_created_instance_id(&raw) {
+                    return Ok(SubmitOutcome::Submitted { instance_id });
+                }
+            }
+            // Some CLI errors only contain a code, without an explicit success flag.
+            let error = super::classify_error(&String::from_utf8_lossy(&raw).to_lowercase());
+            if !rejected && error == DingTalkError::CommandFailed {
+                return Ok(SubmitOutcome::PendingVerification);
+            }
+            error
+        }
+        Err(error) => error,
+    };
+    match error {
+        DingTalkError::Timeout | DingTalkError::Offline | DingTalkError::UnexpectedResponse => {
+            Ok(SubmitOutcome::PendingVerification)
+        }
+        DingTalkError::Denied => Err("无权提交此审批，请核实权限或在钉钉中打开".into()),
+        DingTalkError::CommandFailed => Err("无法提交申请，请核对表单和权限".into()),
+        other => Err(other.to_string()),
+    }
+}
+
 pub struct OvertimeService<R: CommandRunner> {
     runner: R,
     ledger: SubmissionLedger,
+    now: fn() -> i64,
 }
 
 impl<R: CommandRunner> OvertimeService<R> {
     pub fn new(runner: R) -> Self {
         Self {
             runner,
+            now: clock::now_ms,
             ledger: SubmissionLedger::default(),
         }
     }
@@ -43,8 +83,14 @@ impl<R: CommandRunner> OvertimeService<R> {
     pub fn shared(runner: R, ledger: &SubmissionLedger) -> Self {
         Self {
             runner,
+            now: clock::now_ms,
             ledger: ledger.clone(),
         }
+    }
+
+    pub fn with_clock(mut self, now: fn() -> i64) -> Self {
+        self.now = now;
+        self
     }
 
     pub async fn fetch_rule(&self, account: &Account) -> OvertimeRule {
@@ -178,76 +224,77 @@ impl<R: CommandRunner> OvertimeService<R> {
             .filter(|(r, _)| verify && r.status == "PENDING" && r.day.starts_with(month))
             .cloned()
             .collect();
-        let now = clock::now_ms();
+        // An application can be initiated before or after the overtime month.
+        let now = (self.now)();
         let day = 86_400_000;
-        let through = (now + day).min(end + 35 * day);
-        let mut windows = vec![(start, through)];
-        if let Some(since) = pending.iter().map(|(_, t)| *t).min().filter(|_| through < now) {
-            windows.push((through.max(since - day), now + day));
+        let mut lower = start - 35 * day;
+        let mut upper = (now + day).min(end + 35 * day);
+        for (_, since) in &pending {
+            lower = lower.min(since - 300_000);
+            upper = upper.max(now + 300_000).max(since + 300_000);
         }
         let mut seen = BTreeSet::new();
         let mut history = OvertimeHistory::default();
         let (mut failed, mut listed) = (false, false);
-        for (mut from, upper) in windows {
-            while from < upper && !history.history_truncated {
-                let to = upper.min(from + 119 * day);
-                let mut cursor = "0".to_owned();
-                for index in 0..5 {
+        let mut from = lower;
+        while from < upper && !history.history_truncated {
+            let to = upper.min(from + 119 * day);
+            let mut cursor = "0".to_owned();
+            for index in 0..5 {
+                let raw = self
+                    .run_profile(
+                        &[
+                            "oa",
+                            "approval",
+                            "list-initiated",
+                            "--process-code",
+                            process_code,
+                            "--start",
+                            &clock::to_beijing(from).to_rfc3339(),
+                            "--end",
+                            &clock::to_beijing(to).to_rfc3339(),
+                            "--cursor",
+                            &cursor,
+                            "--limit",
+                            "20",
+                        ],
+                        account,
+                        Duration::from_secs(15),
+                    )
+                    .await;
+                let Some(page) = raw.ok().and_then(|v| overtime::history_page(&v)) else {
+                    failed = true;
+                    break;
+                };
+                listed = true;
+                failed |= page.incomplete;
+                for (id, status, _, _) in page.items {
+                    if !seen.insert(id.clone()) {
+                        continue;
+                    }
                     let raw = self
                         .run_profile(
-                            &[
-                                "oa",
-                                "approval",
-                                "list-initiated",
-                                "--process-code",
-                                process_code,
-                                "--start",
-                                &clock::to_beijing(from).to_rfc3339(),
-                                "--end",
-                                &clock::to_beijing(to).to_rfc3339(),
-                                "--cursor",
-                                &cursor,
-                                "--limit",
-                                "20",
-                            ],
+                            &["oa", "approval", "detail", "--instance-id", &id],
                             account,
-                            Duration::from_secs(15),
+                            Duration::from_secs(12),
                         )
                         .await;
-                    let Some(page) = raw.ok().and_then(|v| overtime::history_page(&v)) else {
+                    if let Some((records, bad)) =
+                        raw.ok().and_then(|v| overtime::history_detail(&v, &id, &status))
+                    {
+                        failed |= bad;
+                        history.records.extend(records);
+                    } else {
                         failed = true;
-                        break;
-                    };
-                    listed = true;
-                    failed |= page.incomplete;
-                    for (id, status, _, _) in page.items {
-                        if !seen.insert(id.clone()) {
-                            continue;
-                        }
-                        let raw = self
-                            .run_profile(
-                                &["oa", "approval", "detail", "--instance-id", &id],
-                                account,
-                                Duration::from_secs(12),
-                            )
-                            .await;
-                        if let Some((records, bad)) =
-                            raw.ok().and_then(|v| overtime::history_detail(&v, &id, &status))
-                        {
-                            failed |= bad;
-                            history.records.extend(records);
-                        } else {
-                            failed = true;
-                        }
                     }
-                    if !page.more {
-                        break;
-                    }
-                    history.history_truncated = index == 4;
-                    cursor = page.cursor.unwrap_or_else(|| ((index + 1) * 20).to_string());
                 }
-                from = to;
+                if !page.more {
+                    break;
+                }
+                history.history_truncated = index == 4;
+                cursor = page.cursor.unwrap_or_else(|| ((index + 1) * 20).to_string());
             }
+            from = to;
         }
         let empty = history.records.is_empty();
         history.boundary_records = history
@@ -272,6 +319,9 @@ impl<R: CommandRunner> OvertimeService<R> {
         let entries = ledger.entry(key).or_default();
         if history.complete() {
             for (record, since) in pending {
+                if !(lower..from).contains(&since) {
+                    continue;
+                }
                 let Some(index) = entries.iter().position(|(r, _)| r == &record) else {
                     continue;
                 };
@@ -340,7 +390,7 @@ impl<R: CommandRunner> OvertimeService<R> {
         dept_id: &str,
         confirmation: &OvertimeSubmissionConfirmation,
         warnings_acknowledged: bool,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<SubmitOutcome, String> {
         overtime::validate_confirmation_payload(confirmation).map_err(|e| e.to_string())?;
         let context = &confirmation.context;
         if context.account_id != account.id
@@ -378,7 +428,7 @@ impl<R: CommandRunner> OvertimeService<R> {
                     status: "SENDING".into(),
                     title: None,
                 },
-                clock::now_ms(),
+                (self.now)(),
             ));
         }
         let data = self
@@ -399,24 +449,22 @@ impl<R: CommandRunner> OvertimeService<R> {
                 Duration::from_secs(30),
             )
             .await;
-        let id = data
-            .ok()
-            .and_then(|raw| overtime::parse_created_instance_id(&raw));
+        let outcome = submission_outcome(data);
         let mut ledger = self.ledger.0.lock().unwrap();
-        if let Some((r, _)) = ledger
-            .entry(key)
-            .or_default()
-            .iter_mut()
-            .find(|(r, _)| r.instance_id == token)
-        {
-            if let Some(id) = &id {
-                r.status = "SUBMITTED".into();
-                r.instance_id = id.clone();
-            } else {
-                r.status = "PENDING".into();
+        let entries = ledger.entry(key).or_default();
+        if let Some(index) = entries.iter().position(|(r, _)| r.instance_id == token) {
+            match &outcome {
+                Ok(SubmitOutcome::Submitted { instance_id }) => {
+                    entries[index].0.status = "SUBMITTED".into();
+                    entries[index].0.instance_id = instance_id.clone();
+                }
+                Ok(SubmitOutcome::PendingVerification) => entries[index].0.status = "PENDING".into(),
+                Err(_) => {
+                    entries.remove(index);
+                }
             }
         }
-        Ok(id)
+        outcome
     }
 
     async fn run_profile(

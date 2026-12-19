@@ -220,7 +220,9 @@ impl DingTalkClient {
         })
         .await;
 
+        let creating = args.windows(3).any(|a| a == ["oa", "approval", "create-instance"]);
         let (stdout, stderr, status) = match wait_result {
+            Ok((_, _, Err(_))) if creating => return Err(DingTalkError::UnexpectedResponse),
             Ok((out, err, Ok(status))) => (out, err, status),
             Ok((_, _, Err(_))) => return Err(DingTalkError::CommandFailed),
             Err(_) => {
@@ -236,7 +238,16 @@ impl DingTalkClient {
                 String::from_utf8_lossy(&stderr)
             )
             .to_lowercase();
-            return Err(classify_error(&combined));
+            let error = classify_error(&combined);
+            // An interrupted process without a server rejection may have sent the request.
+            if creating
+                && matches!(error, DingTalkError::CommandFailed)
+                && !response::has_business_error(&stdout)
+                && !response::has_business_error(&stderr)
+            {
+                return Err(DingTalkError::UnexpectedResponse);
+            }
+            return Err(error);
         }
 
         Ok(stdout)
@@ -345,6 +356,7 @@ pub fn classify_error(error: &str) -> DingTalkError {
     }
     if [
         "permission denied",
+        "permissiondenied",
         "forbidden",
         "accessdenied",
         "permission_denied",

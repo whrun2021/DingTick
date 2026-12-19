@@ -73,6 +73,10 @@ final class OvertimeWindowController: NSObject, NSWindowDelegate {
         )
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        hostingView?.rootView.model.overtimeSubmitting != true
+    }
+
     func windowWillClose(_ notification: Notification) {
         let closing = notification.object as? NSWindow
         window = nil

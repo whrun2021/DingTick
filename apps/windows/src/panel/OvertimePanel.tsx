@@ -18,6 +18,7 @@ import {
   loadOvertimeContext,
   openExternalUrl,
   overtimeForecast,
+  overtimeDraftChanged,
   overtimeHistory,
   overtimeSubmitConfirmed,
 } from "../bridge/client";
@@ -32,6 +33,8 @@ import {
   draftRule,
   historyReview,
   hasEdits,
+  hasEnteredText,
+  submissionResult,
   defaultSelectValues,
   serializeOvertimeFormValues,
   parseBeijingDateTime,
@@ -145,6 +148,15 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
   const requestedCode = useRef<string | undefined>(undefined);
   const dialog = useRef<HTMLDialogElement>(null);
   const previewRevision = useRef(0);
+  const draftVersion = useRef(0);
+  const versionSync = useRef<Promise<boolean>>(Promise.resolve(false));
+  const advanceVersion = (generation: number) => {
+    const version = ++draftVersion.current;
+    versionSync.current = overtimeDraftChanged(generation, version).then(
+      () => true,
+      () => false
+    );
+  };
   const lastValidDay = useRef("");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -159,6 +171,11 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
     extraTextValues: {},
     reason: "",
   });
+  const initialDraft = useRef(draft);
+  const installDraft = (value: OvertimeDraft) => {
+    initialDraft.current = structuredClone(value);
+    setDraft(value);
+  };
   const [forecast, setForecast] = useState<OvertimeForecast | null>(null);
   const [forecasting, setForecasting] = useState(false);
   const [forecastError, setForecastError] = useState<string | null>(null);
@@ -192,6 +209,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
   const pending = unresolved.length > 0;
   const context = { accountId, corpId: accountId.split(":")[0], deptId, month, generation, history };
   const invalidate = () => {
+    advanceVersion(generation);
     ++previewRevision.current;
     setForecast(null);
     setForecastError(null);
@@ -203,9 +221,9 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
   };
   const mayDiscard = () =>
     !submittingRef.current &&
-    (!hasEdits(draft) ||
+    (!hasEdits(draft, initialDraft.current) ||
       submission.kind === "succeeded" ||
-      window.confirm("已填写的原因或额外信息将丢失，是否继续？"));
+      window.confirm("当前加班申请的所有修改将丢失，是否继续？"));
   const reload = (target = activeMonth, preferred: string | null = null, code?: string) => {
     if (!mayDiscard()) return;
     ++templateReqSeqRef.current;
@@ -219,7 +237,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
     setSelectedDay(null);
     setErrors([]);
     setLoadError(null);
-    setDraft({ day: "", startText: "", endText: "", reason: "", selectValues: {}, extraTextValues: {} });
+    installDraft({ day: "", startText: "", endText: "", reason: "", selectValues: {}, extraTextValues: {} });
     setCheckedMonth("");
     setHistory({ records: [], state: "unknown", historyTruncated: false });
     preferredDayRef.current = preferred;
@@ -235,12 +253,12 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
     lastValidDay.current = c.day;
     invalidate();
     setSelectedDay(c.day);
-    setDraft(buildPrefilledDraft(c, schema, rule));
+    installDraft(buildPrefilledDraft(c, schema, rule));
   };
   const updateDraft = (update: (prev: OvertimeDraft) => OvertimeDraft) => {
     if (submittingRef.current) return;
     const next = syncDay(update(draft));
-    if (next.day && lastValidDay.current && next.day !== lastValidDay.current && hasEdits(draft)) {
+    if (next.day && lastValidDay.current && next.day !== lastValidDay.current && hasEnteredText(draft)) {
       if (!mayDiscard()) return;
       next.reason = "";
       next.extraTextValues = {};
@@ -262,6 +280,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
     loadOvertimeContext(accountId, activeMonth, requestedCode.current)
       .then((ctx) => {
         if (seq !== templateReqSeqRef.current) return;
+        advanceVersion(ctx.generation);
         setGeneration(ctx.generation);
         setRule(ctx.rule);
         setDeptId(ctx.deptId);
@@ -280,7 +299,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
             ctx.candidates[0]);
         lastValidDay.current = pick?.day ?? "";
         setSelectedDay(pick?.day ?? null);
-        setDraft(
+        installDraft(
           pick
             ? buildPrefilledDraft(pick, ctx.schema, ctx.rule)
             : {
@@ -362,16 +381,20 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
     )
       return;
     const rev = ++previewRevision.current;
+    const version = draftVersion.current;
     setForecasting(true);
     const timer = window.setTimeout(async () => {
       try {
+        if (!(await versionSync.current)) throw new Error("无法同步草稿，请刷新");
+        if (rev !== previewRevision.current || version !== draftVersion.current) return;
         const result = await overtimeForecast(
           accountId,
           selectedProcessCode,
           deptId,
           syncDay(draft, true),
           schema,
-          generation
+          generation,
+          version
         );
         if (rev === previewRevision.current) setForecast(result);
       } catch (err) {
@@ -401,6 +424,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
     if (!draft.reason.trim()) return "请填写加班原因";
     const payload = serializeOvertimeFormValues(draft, schema, false);
     if (!payload.ok) return payload.error;
+    if (submission.kind === "failed") return "提交失败，请修改表单或在钉钉中打开";
     if (forecastError || forecast?.success === false) return "预演失败，请刷新或在钉钉中打开";
     if (forecasting || !forecast) return "审批流预演中";
     if (forecast.hasRequiredSelfSelect) return "需自选审批人，请在钉钉中打开";
@@ -493,7 +517,15 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
     if (!schema || !canRequestConfirm) return;
     setAck(false);
     setValidationError(null);
-    const res = requestSubmissionConfirmation(submission, draft, schema, forecast, activeRule, context);
+    const res = requestSubmissionConfirmation(
+      submission,
+      draft,
+      schema,
+      forecast,
+      activeRule,
+      context,
+      draftVersion.current
+    );
     if (!res.ok) {
       setValidationError(res.error);
       return;
@@ -511,6 +543,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
     const snap = began.confirmation;
     if (
       !canRequestConfirm ||
+      snap.draftVersion !== draftVersion.current ||
       (review.warning && !ack) ||
       JSON.stringify([snap.context, snap.schema, snap.draft, snap.forecast]) !==
         JSON.stringify([context, schema, syncDay(draft, true), forecast])
@@ -523,19 +556,18 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
     setSubmission(began.next);
     const seq = templateReqSeqRef.current;
     try {
-      const id = await overtimeSubmitConfirmed(
-        snap.context.accountId,
-        snap.schema.processCode,
-        snap.context.deptId,
-        snap,
-        ack
-      ).catch((err) => {
-        if (seq === templateReqSeqRef.current) setValidationError("未取得可靠回执：" + String(err));
-        return null;
-      });
+      const outcome = await submissionResult(
+        overtimeSubmitConfirmed(snap.context.accountId, snap.schema.processCode, snap.context.deptId, snap, ack)
+      );
       if (seq !== templateReqSeqRef.current) return;
-      setSubmission(id ? { kind: "succeeded", instanceId: id } : { kind: "idle" });
       setForecast(null);
+      if (outcome.status === "failed") {
+        setSubmission({ kind: "failed", message: outcome.message, canFallbackToDingTalk: true });
+        setValidationError("提交失败：" + outcome.message);
+        return;
+      }
+      const id = outcome.status === "submitted" ? outcome.instanceId : null;
+      setSubmission(id ? { kind: "succeeded", instanceId: id } : { kind: "idle" });
       setHistory((prev) => ({
         ...prev,
         records: [

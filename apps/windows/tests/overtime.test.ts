@@ -8,6 +8,7 @@ import {
   historyReview,
   draftRule,
   hasEdits,
+  submissionResult,
   parseBeijingDateTime,
   buildDingTalkAppLink,
   buildPrefilledDraft,
@@ -327,7 +328,7 @@ test("minute boundaries, day synchronization, holiday selection and dirty draft"
   assert.equal(syncDay({ ...draft, startText: "2026-07-01 00:01" }).day, "2026-07-01");
   assert.equal(calculateOvertimeDuration(draft.startText, draft.endText, demoRule.workDay), null);
   assert.equal(draftRule(draft, demoRule), demoRule.holiday);
-  assert.ok(hasEdits(draft));
+  assert.ok(hasEdits(draft, { ...draft, extraTextValues: {} }));
   assert.equal(
     calculateOvertimeDuration("2026-06-01 15:00", "2026-06-14 15:00", {
       ...demoRule.workDay,
@@ -354,7 +355,7 @@ test("snapshot isolation, blocked forecasts, overlap and incomplete history", ()
   };
   const history = { state: "partial", historyTruncated: true, records: [row] };
   const check = (f, ctx) =>
-    requestSubmissionConfirmation({ kind: "idle" }, draft, classicSchema, f, demoRule.workDay, ctx);
+    requestSubmissionConfirmation({ kind: "idle" }, draft, classicSchema, f, demoRule.workDay, ctx, 42);
   for (const f of [null, { ...forecast, success: false }, { ...forecast, hasRequiredSelfSelect: true }])
     assert.equal(check(f, context).ok, false);
   const result = check(forecast, { ...context, history });
@@ -364,10 +365,46 @@ test("snapshot isolation, blocked forecasts, overlap and incomplete history", ()
   draft.endText = "2026-06-10 21:11";
   assert.equal(check(forecast, { ...context, history }).ok, false);
   assert.equal(result.next.confirmation.draft.reason, 'a"b\\c');
+  assert.equal(result.next.confirmation.draftVersion, 42);
   assert.match(result.next.confirmation.summaryText, /合成组/);
   assert.equal(
     serializeOvertimeFormValues({ ...draft, selectValues: { 是否法定假日: "非法" } }, classicSchema, false)
       .ok,
     false
   );
+});
+
+test("dirty state compares every field with the selected candidate and clears on revert", () => {
+  const initial = {
+    day: "2026-06-10",
+    startText: "2026-06-10 18:20",
+    endText: "2026-06-10 21:10",
+    selectValues: { 是否法定假日: "否", 加班核算方式: "申请调休" },
+    extraTextValues: {},
+    reason: "",
+  };
+  for (const patch of [
+    { startText: "2026-06-10 18:35" },
+    { endText: "2026-06-10 21:25" },
+    { selectValues: { ...initial.selectValues, 是否法定假日: "是" } },
+    { reason: "合成原因" },
+    { extraTextValues: { 多人加班: "合成组" } },
+  ]) {
+    assert.ok(hasEdits({ ...initial, ...patch }, initial));
+  }
+  const reverted = {
+    ...initial,
+    extraTextValues: { 多人加班: "" },
+    selectValues: { 加班核算方式: "申请调休", 是否法定假日: "否" },
+  };
+  assert.equal(hasEdits(reverted, initial), false);
+});
+
+test("native rejections stay editable and only the explicit uncertain outcome locks retries", async () => {
+  for (const message of ["PermissionDenied", "校验失败", "业务拒绝", "正在提交"]) {
+    assert.deepEqual(await submissionResult(Promise.reject(message)), { status: "failed", message });
+  }
+  for (const receipt of [{ status: "pending_verification" }, { status: "submitted", instanceId: "synthetic" }]) {
+    assert.deepEqual(await submissionResult(Promise.resolve(receipt)), receipt);
+  }
 });

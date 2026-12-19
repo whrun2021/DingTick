@@ -10,6 +10,7 @@ import type {
   OvertimeRule,
   OvertimeSkipFrame,
   OvertimeSubmissionConfirmation,
+  OvertimeSubmitOutcome,
   OvertimeTemplate,
 } from "../types/overtime";
 
@@ -344,7 +345,19 @@ export function draftRule(draft: OvertimeDraft, rule: OvertimeRule) {
     : rule.workDay;
 }
 
-export function hasEdits(draft: OvertimeDraft) {
+export function hasEdits(draft: OvertimeDraft, initial: OvertimeDraft) {
+  const changed = (a: Record<string, string>, b: Record<string, string>) =>
+    [...new Set([...Object.keys(a), ...Object.keys(b)])].some((key) => (a[key] ?? "") !== (b[key] ?? ""));
+  return (
+    draft.startText !== initial.startText ||
+    draft.endText !== initial.endText ||
+    draft.reason !== initial.reason ||
+    changed(draft.selectValues, initial.selectValues) ||
+    changed(draft.extraTextValues, initial.extraTextValues)
+  );
+}
+
+export function hasEnteredText(draft: OvertimeDraft) {
   return !!draft.reason || Object.values(draft.extraTextValues).some(Boolean);
 }
 
@@ -379,13 +392,25 @@ export type SubmissionState =
   | { kind: "succeeded"; instanceId: string | null }
   | { kind: "failed"; message: string; canFallbackToDingTalk: true };
 
+export async function submissionResult(request: Promise<OvertimeSubmitOutcome>) {
+  try {
+    const outcome = await request;
+    if (outcome.status === "pending_verification") return outcome;
+    if (outcome.status === "submitted" && outcome.instanceId.trim()) return outcome;
+    throw new Error("提交回执格式异常，请刷新历史核实");
+  } catch (error) {
+    return { status: "failed" as const, message: String(error) };
+  }
+}
+
 export function requestSubmissionConfirmation(
   current: SubmissionState,
   draft: OvertimeDraft,
   schema: OvertimeFormSchema,
   forecast: OvertimeForecast | null,
   rule: OvertimeDurationRule,
-  context: SubmissionContext
+  context: SubmissionContext,
+  draftVersion = 0
 ): { ok: true; next: SubmissionState } | { ok: false; error: string } {
   if (current.kind === "submitting") {
     return { ok: false, error: "正在提交加班申请，请勿重复操作。" };
@@ -417,6 +442,7 @@ export function requestSubmissionConfirmation(
   if (!breakdown.meetsThreshold || !breakdown.roundedHours)
     return { ok: false, error: "不足起算门槛或折算时长为零" };
   const confirmation: OvertimeSubmissionConfirmation = {
+    draftVersion,
     context,
     draft,
     schema,
