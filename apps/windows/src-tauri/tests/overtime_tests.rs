@@ -429,6 +429,8 @@ async fn dedup_extraction_external_url_security_and_candidates() {
     assert!(overtime::validate_external_url("file:///C:/Windows/System32/cmd.exe").is_err());
     assert!(overtime::validate_external_url("javascript:alert(1)").is_err());
     assert!(overtime::validate_external_url("https://example.com/a\"b").is_err());
+    assert!(overtime::validate_external_url("https://example.com\\foo").is_err());
+    assert!(overtime::validate_external_url("dingtalk://page\\bad").is_err());
 
     let unsafe_tpl = OvertimeTemplate {
         process_code: "PROC-DEMO-OT-CLASSIC".into(),
@@ -478,4 +480,136 @@ async fn dedup_extraction_external_url_security_and_candidates() {
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].day, "2026-06-12");
     assert!(candidates[0].is_live_ongoing);
+}
+
+#[test]
+fn skip_frame_zero_width_and_pre_midnight_overnight_overlap() {
+    use dingtick_windows_lib::core::overtime::{OvertimeRoundType, OvertimeSkipFrame};
+    let rule = OvertimeDurationRule {
+        enable_after_off_duty: true,
+        start_time: 30,
+        skip_time_by_frames: vec![
+            OvertimeSkipFrame {
+                start_time: "20:00".into(),
+                end_time: "20:00".into(),
+            },
+            OvertimeSkipFrame {
+                start_time: "23:30".into(),
+                end_time: "00:30".into(),
+            },
+        ],
+        round_type: OvertimeRoundType::Floor,
+        step_value: 0.5,
+        overtime_redress_by: "vacation".into(),
+    };
+    let start = clock::parse_absolute("2026-06-19 00:10").unwrap();
+    let end = clock::parse_absolute("2026-06-19 01:30").unwrap();
+    let bd = overtime::calculate_duration(start, end, &rule);
+    assert_eq!(bd.raw_minutes, 80);
+    assert_eq!(bd.skipped_minutes, 20);
+    assert_eq!(bd.effective_minutes, 60);
+    assert!((bd.rounded_hours - 1.0).abs() < 0.001);
+}
+
+#[test]
+fn forecast_multi_approver_allowed_multi_is_not_self_select() {
+    let payload = r#"{
+      "ok": true,
+      "result": {
+        "forecastSuccess": true,
+        "workflowActivityRuleVOs": [
+          {
+            "activityId": "act_multi_1",
+            "activityName": "部门会签",
+            "activityType": "APPROVAL",
+            "workflowActor": {
+              "allowedMulti": true,
+              "actorType": "APPROVER",
+              "required": true
+            },
+            "actors": [{"name": "张经理"}, {"name": "李总监"}]
+          }
+        ]
+      }
+    }"#.as_bytes();
+    let fc = overtime::parse_forecast(payload).unwrap();
+    assert!(fc.success);
+    assert!(!fc.has_required_self_select);
+    assert_eq!(fc.nodes.len(), 1);
+    assert!(!fc.nodes[0].target_select);
+}
+
+#[tokio::test]
+async fn dedup_skips_text_fields_and_submit_lock_and_placeholder_guards() {
+    use dingtick_windows_lib::core::overtime::{OvertimeSubmissionConfirmation, SubmitLockGuard};
+    use std::sync::atomic::AtomicBool;
+
+    let detail = r#"{
+      "ok": true,
+      "result": {
+        "processInstanceId": "INST-TXT-1",
+        "status": "RUNNING",
+        "formComponentValues": [
+          {
+            "name": "明细",
+            "componentType": "TableField",
+            "value": "[[{\"name\":\"[\\\"开始时间\\\",\\\"结束时间\\\"]\",\"value\":\"[\\\"2026-06-10 18:05\\\",\\\"2026-06-10 19:45\\\"]\"}]]"
+          },
+          {
+            "name": "加班原因",
+            "componentType": "TextareaField",
+            "value": "2026-06-20 紧急版本演练"
+          },
+          {
+            "name": "备注",
+            "value": "2026-06-22 复盘"
+          }
+        ]
+      }
+    }"#.as_bytes();
+    let records = overtime::parse_applied_days_from_detail(detail, "INST-TXT-1", "RUNNING");
+    assert_eq!(
+        records.iter().map(|r| r.day.as_str()).collect::<Vec<_>>(),
+        vec!["2026-06-10"]
+    );
+
+    // Concurrent SubmitLockGuard rejects second acquire and releases automatically on drop
+    let lock = Arc::new(AtomicBool::new(false));
+    {
+        let _guard1 = SubmitLockGuard::try_acquire(&lock).expect("first lock succeeds");
+        assert_eq!(
+            SubmitLockGuard::try_acquire(&lock).err(),
+            Some(OvertimeValidationError::AlreadySubmitting)
+        );
+    }
+    let _guard2 = SubmitLockGuard::try_acquire(&lock).expect("lock released after drop");
+
+    // submit_confirmed rejects placeholder reason inside form_values_json with 0 CLI calls
+    let account = demo_account();
+    let (runner, cmds) = MockRunner::new(|_| Ok(b"{}".to_vec()));
+    let service = OvertimeService::new(runner);
+    let bad_confirm = OvertimeSubmissionConfirmation {
+        day: "2026-06-10".into(),
+        start_text: "2026-06-10 18:05".into(),
+        end_text: "2026-06-10 19:45".into(),
+        rounded_hours_text: "1.5h".into(),
+        reason: "正常理由".into(),
+        form_values_json: r#"{"加班原因":"（预演占位）"}"#.into(),
+        summary_text: String::new(),
+    };
+    assert!(service
+        .submit_confirmed(&account, "PROC-DEMO-OT-CLASSIC", "900101", &bad_confirm)
+        .await
+        .is_err());
+    assert!(cmds.lock().unwrap().is_empty());
+
+    let empty_reason_in_json = OvertimeSubmissionConfirmation {
+        form_values_json: r#"{"加班原因":"   "}"#.into(),
+        ..bad_confirm
+    };
+    assert!(service
+        .submit_confirmed(&account, "PROC-DEMO-OT-CLASSIC", "900101", &empty_reason_in_json)
+        .await
+        .is_err());
+    assert!(cmds.lock().unwrap().is_empty());
 }

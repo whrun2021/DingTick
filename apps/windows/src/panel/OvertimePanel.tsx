@@ -157,9 +157,12 @@ export function OvertimePanel({
   const [forecasting, setForecasting] = useState(false);
   const [forecastError, setForecastError] = useState<string | null>(null);
   const [submission, setSubmission] = useState<SubmissionState>({ kind: "idle" });
+  const [submittingLock, setSubmittingLock] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [copiedNotice, setCopiedNotice] = useState(false);
   const preferredDayRef = useRef<string | null>(initialDay ?? null);
+  const submittingRef = useRef(false);
+  const templateReqSeqRef = useRef(0);
 
   useEffect(() => {
     if (initialDay) {
@@ -265,17 +268,20 @@ export function OvertimePanel({
     void load();
     return () => {
       cancelled = true;
+      templateReqSeqRef.current += 1;
     };
   }, [accountId, activeMonth, reloadToken]);
 
   const handleSelectTemplate = async (processCode: string) => {
     const tpl = templates.find((t) => t.processCode === processCode);
     if (!tpl || processCode === selectedProcessCode) return;
+    const reqSeq = ++templateReqSeqRef.current;
     setSelectedProcessCode(processCode);
     setLoading(true);
     setLoadError(null);
     try {
       const detail = await overtimeSelectTemplate(accountId, tpl, activeMonth);
+      if (reqSeq !== templateReqSeqRef.current) return;
       setSchema(detail.schema);
       setAppliedByDay(detail.appliedByDay);
       setDedupWarning(detail.dedupWarning);
@@ -284,9 +290,12 @@ export function OvertimePanel({
         selectCandidate(selectedCandidate, detail.schema, rule);
       }
     } catch (err) {
+      if (reqSeq !== templateReqSeqRef.current) return;
       setLoadError(String(err));
     } finally {
-      setLoading(false);
+      if (reqSeq === templateReqSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -307,11 +316,13 @@ export function OvertimePanel({
       !schema.isFullSupport ||
       !currentBreakdown
     ) {
+      setForecasting(false);
       setForecast(null);
       setForecastError(null);
       return;
     }
     let cancelled = false;
+    setForecasting(false);
     const timer = window.setTimeout(async () => {
       setForecasting(true);
       setForecastError(null);
@@ -336,6 +347,7 @@ export function OvertimePanel({
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      setForecasting(false);
     };
     // Intentionally exclude draft.reason so typing doesn't spam forecast;
     // backend uses internal placeholder when empty and never touches draft.reason.
@@ -419,12 +431,14 @@ export function OvertimePanel({
   };
 
   const handleConfirmSubmit = async () => {
-    if (!selectedTemplate) return;
+    if (submittingRef.current || !selectedTemplate) return;
     const began = beginConfirmedSubmit(submission);
     if (!began.ok) {
       setValidationError(began.error);
       return;
     }
+    submittingRef.current = true;
+    setSubmittingLock(true);
     setSubmission(began.next);
     try {
       const instanceId = await overtimeSubmitConfirmed(
@@ -449,6 +463,9 @@ export function OvertimePanel({
         message: String(err),
         canFallbackToDingTalk: true,
       });
+    } finally {
+      submittingRef.current = false;
+      setSubmittingLock(false);
     }
   };
 
@@ -1045,17 +1062,19 @@ export function OvertimePanel({
             <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
+                disabled={submittingLock}
                 onClick={() => setSubmission({ kind: "idle" })}
-                className="px-3 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 font-medium cursor-pointer"
+                className="px-3 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 font-medium cursor-pointer disabled:opacity-40"
               >
                 返回修改
               </button>
               <button
                 type="button"
+                disabled={submittingLock}
                 onClick={() => void handleConfirmSubmit()}
-                className="px-4 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white font-semibold cursor-pointer"
+                className="px-4 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               >
-                确认提交到钉钉
+                {submittingLock ? "提交中…" : "确认提交到钉钉"}
               </button>
             </div>
           </div>

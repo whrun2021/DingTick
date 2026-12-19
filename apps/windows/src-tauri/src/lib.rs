@@ -4,7 +4,7 @@ pub mod platform;
 pub mod state;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -35,6 +35,7 @@ struct RuntimeContext {
     platform: PlatformBridge,
     pending_pill_pos: std::sync::Mutex<Option<(WindowPosition, i64)>>,
     last_panel_blur_ms: AtomicI64,
+    overtime_submitting: Arc<AtomicBool>,
 }
 
 impl RuntimeContext {
@@ -879,6 +880,9 @@ async fn overtime_submit_confirmed(
     dept_id: String,
     confirmation: OvertimeSubmissionConfirmation,
 ) -> Result<Option<String>, String> {
+    let _submit_guard =
+        overtime::SubmitLockGuard::try_acquire(&ctx.overtime_submitting).map_err(|e| e.to_string())?;
+    overtime::validate_confirmation_payload(&confirmation).map_err(|e| e.to_string())?;
     let account = {
         let st = ctx.state.lock().await;
         st.account()
@@ -894,7 +898,10 @@ async fn overtime_submit_confirmed(
 
 #[tauri::command]
 async fn open_external_url(url: String) -> Result<(), String> {
-    crate::platform::open_external_url(&url)
+    let validated = overtime::validate_external_url(&url)?;
+    tauri::async_runtime::spawn_blocking(move || crate::platform::open_external_url(&validated))
+        .await
+        .map_err(|e| format!("打开外部链接任务异常：{e}"))?
 }
 
 #[tauri::command]
@@ -1060,6 +1067,7 @@ pub fn run() {
                 platform,
                 pending_pill_pos: std::sync::Mutex::new(None),
                 last_panel_blur_ms: AtomicI64::new(0),
+                overtime_submitting: Arc::new(AtomicBool::new(false)),
             });
             app.manage(ctx.clone());
 

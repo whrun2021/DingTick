@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use super::clock;
 use super::model::{Account, DingTalkError, Punch, Snapshot, TargetSource};
@@ -159,18 +161,22 @@ pub fn calculate_duration(
     let mut frame_intervals: Vec<(i64, i64, OvertimeSkipFrame)> = Vec::new();
     let start_day = clock::day(start_ms);
     let end_day = clock::day(end_ms);
-    if let (Some(mut cursor_day), Some(end_midnight)) = (
+    if let (Some(start_midnight), Some(end_midnight)) = (
         clock::date_on_day("00:00", &start_day),
         clock::date_on_day("00:00", &end_day),
     ) {
+        let mut cursor_day = start_midnight - 86_400_000;
         let mut steps = 0;
-        while cursor_day <= end_midnight && steps < 8 {
+        while cursor_day <= end_midnight && steps < 10 {
             let day_key = clock::day(cursor_day);
             for frame in &rule.skip_time_by_frames {
                 if let (Some(fs), Some(raw_fe)) = (
                     clock::date_on_day(&frame.start_time, &day_key),
                     clock::date_on_day(&frame.end_time, &day_key),
                 ) {
+                    if raw_fe == fs {
+                        continue;
+                    }
                     let fe = if raw_fe > fs { raw_fe } else { raw_fe + 86_400_000 };
                     if fe > start_ms && fs < end_ms {
                         frame_intervals.push((fs, fe, frame.clone()));
@@ -623,9 +629,11 @@ pub fn validate_external_url(raw: &str) -> Result<String, String> {
         return Err("链接不能为空".into());
     }
     if trimmed.len() > 2048
-        || trimmed
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\\')
+        })
     {
         return Err("链接包含不安全字符".into());
     }
@@ -730,6 +738,52 @@ pub struct OvertimeSubmissionConfirmation {
     pub reason: String,
     pub form_values_json: String,
     pub summary_text: String,
+}
+
+pub struct SubmitLockGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl SubmitLockGuard {
+    pub fn try_acquire(flag: &Arc<AtomicBool>) -> Result<Self, OvertimeValidationError> {
+        if flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            Ok(Self {
+                flag: Arc::clone(flag),
+            })
+        } else {
+            Err(OvertimeValidationError::AlreadySubmitting)
+        }
+    }
+}
+
+impl Drop for SubmitLockGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
+pub fn validate_confirmation_payload(
+    confirmation: &OvertimeSubmissionConfirmation,
+) -> Result<(), OvertimeValidationError> {
+    let trimmed_reason = confirmation.reason.trim();
+    if trimmed_reason.is_empty() || trimmed_reason.contains(FORECAST_PLACEHOLDER_REASON) {
+        return Err(OvertimeValidationError::EmptyReason);
+    }
+    let parsed: BTreeMap<String, String> = serde_json::from_str(&confirmation.form_values_json)
+        .map_err(|_| OvertimeValidationError::SerializationFailed)?;
+    for (key, value) in &parsed {
+        let trimmed_val = value.trim();
+        if trimmed_val.contains(FORECAST_PLACEHOLDER_REASON) {
+            return Err(OvertimeValidationError::EmptyReason);
+        }
+        if (key.contains("原因") || key.contains("事由")) && trimmed_val.is_empty() {
+            return Err(OvertimeValidationError::EmptyReason);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1507,6 +1561,42 @@ pub fn parse_applied_days_from_detail(
 
     let mut days = BTreeSet::new();
 
+    fn is_skipped_component(obj: &Map<String, Value>) -> bool {
+        const SKIPPED_TYPES: &[&str] = &[
+            "textfield",
+            "textareafield",
+            "ddselectfield",
+            "ddmultiselectfield",
+            "radiofield",
+            "textnote",
+            "numberfield",
+            "moneyfield",
+            "ddattachment",
+            "ddphotofield",
+            "imagefield",
+            "attachmentfield",
+        ];
+        if let Some(raw_type) = val_str(
+            obj.get("componentType")
+                .or_else(|| obj.get("component_type"))
+                .or_else(|| obj.get("componentName")),
+        ) {
+            let lowered = raw_type.trim().to_lowercase();
+            if !lowered.is_empty() {
+                return SKIPPED_TYPES.contains(&lowered.as_str());
+            }
+        }
+        if let Some(field_name) = val_str(obj.get("name")) {
+            let trimmed = field_name.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('[') {
+                const SKIPPED_NAME_KEYWORDS: &[&str] =
+                    &["原因", "事由", "备注", "说明", "假日", "核算", "多人"];
+                return SKIPPED_NAME_KEYWORDS.iter().any(|kw| trimmed.contains(kw));
+            }
+        }
+        false
+    }
+
     fn extract_days(v: &Value, days: &mut BTreeSet<String>) {
         match v {
             Value::String(s) => {
@@ -1537,6 +1627,9 @@ pub fn parse_applied_days_from_detail(
                 }
             }
             Value::Object(obj) => {
+                if is_skipped_component(obj) {
+                    return;
+                }
                 if let Some(val) = obj.get("value") {
                     extract_days(val, days);
                 }
@@ -1627,22 +1720,46 @@ pub fn parse_forecast(data: &[u8]) -> Result<OvertimeForecast, DingTalkError> {
         } else {
             OvertimeNodeKind::Other
         };
-        let target_select = val_bool(
+        let workflow_actor = obj.get("workflowActor").and_then(Value::as_object);
+        let explicit_target_select = val_bool(
             obj.get("targetSelect")
                 .or_else(|| obj.get("isTargetSelect"))
-                .or_else(|| obj.get("selfSelect")),
-        )
-        .or_else(|| {
-            obj.get("workflowActor")
-                .and_then(Value::as_object)
-                .and_then(|wa| val_bool(wa.get("allowedMulti")))
-        })
-        .unwrap_or(false);
+                .or_else(|| obj.get("selfSelect"))
+                .or_else(|| workflow_actor.and_then(|wa| wa.get("targetSelect")))
+                .or_else(|| workflow_actor.and_then(|wa| wa.get("isTargetSelect")))
+                .or_else(|| workflow_actor.and_then(|wa| wa.get("selfSelect"))),
+        );
+        let semantic_self_select = {
+            const TOKENS: &[&str] = &[
+                "TARGET_SELECT",
+                "SELF_SELECT",
+                "INITIATOR_SELECT",
+                "START_USER_SELECT",
+                "OPTIONAL_USER",
+                "MANUAL_SELECT",
+            ];
+            let candidates = [
+                raw_type.clone(),
+                val_str(obj.get("actorType")).unwrap_or_default().to_uppercase(),
+                val_str(obj.get("actorSelectionType"))
+                    .unwrap_or_default()
+                    .to_uppercase(),
+                val_str(workflow_actor.and_then(|wa| wa.get("actorType")))
+                    .unwrap_or_default()
+                    .to_uppercase(),
+                val_str(workflow_actor.and_then(|wa| wa.get("actorSelectionType")))
+                    .unwrap_or_default()
+                    .to_uppercase(),
+            ];
+            candidates
+                .iter()
+                .any(|c| TOKENS.iter().any(|tok| c.contains(tok)))
+        };
+        let target_select = explicit_target_select.unwrap_or(semantic_self_select);
         let required = val_bool(obj.get("required").or_else(|| obj.get("isRequired")))
             .unwrap_or_else(|| {
                 if target_select {
-                    obj.get("workflowActor")
-                        .and_then(Value::as_object)
+                    workflow_actor
                         .and_then(|wa| val_bool(wa.get("required")))
                         .unwrap_or(true)
                 } else {

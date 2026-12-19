@@ -72,9 +72,13 @@ final class OvertimeWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        let closing = notification.object as? NSWindow
         window = nil
         hostingView = nil
-        if NSApp.windows.filter({ $0.isVisible && $0.title.hasPrefix("叮刻 · ") }).isEmpty {
+        let hasOtherToolWindow = NSApp.windows.contains {
+            $0 !== closing && $0.isVisible && $0.title.hasPrefix("叮刻 · ")
+        }
+        if !hasOtherToolWindow {
             NSApp.setActivationPolicy(.accessory)
         }
     }

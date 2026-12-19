@@ -7,7 +7,6 @@ use crate::core::model::{Account, DingTalkError};
 use crate::core::overtime::{
     self, AppliedOvertimeRecord, OvertimeDraft, OvertimeForecast, OvertimeFormSchema, OvertimeRule,
     OvertimeSubmissionConfirmation, OvertimeTemplate, OvertimeTemplateSource,
-    OvertimeValidationError,
 };
 use crate::core::response;
 
@@ -239,9 +238,7 @@ impl<R: CommandRunner> OvertimeService<R> {
         dept_id: &str,
         confirmation: &OvertimeSubmissionConfirmation,
     ) -> Result<Option<String>, String> {
-        if confirmation.reason.trim().is_empty() {
-            return Err(OvertimeValidationError::EmptyReason.to_string());
-        }
+        overtime::validate_confirmation_payload(confirmation).map_err(|e| e.to_string())?;
         let data = self
             .run_profile(
                 &[

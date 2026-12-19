@@ -237,13 +237,14 @@ public enum OvertimeCalculator {
         let endDay = WorkClock.day(end)
         if let startMidnight = WorkClock.date("00:00", on: startDay),
            let endMidnight = WorkClock.date("00:00", on: endDay) {
-            var cursorDay = startMidnight
+            var cursorDay = WorkClock.calendar.date(byAdding: .day, value: -1, to: startMidnight) ?? startMidnight
             var guardSteps = 0
-            while cursorDay <= endMidnight && guardSteps < 8 {
+            while cursorDay <= endMidnight && guardSteps < 10 {
                 let dayKey = WorkClock.day(cursorDay)
                 for frame in rule.skipTimeByFrames {
                     guard let frameStart = WorkClock.date(frame.startTime, on: dayKey),
-                          let rawFrameEnd = WorkClock.date(frame.endTime, on: dayKey) else {
+                          let rawFrameEnd = WorkClock.date(frame.endTime, on: dayKey),
+                          rawFrameEnd != frameStart else {
                         continue
                     }
                     let frameEnd = rawFrameEnd > frameStart
@@ -1290,6 +1291,27 @@ public enum OvertimeResponse {
 
         var days = Set<String>()
 
+        let skippedComponentTypes: Set<String> = [
+            "textfield", "textareafield", "ddselectfield", "ddmultiselectfield",
+            "radiofield", "textnote", "numberfield", "moneyfield",
+            "ddattachment", "ddphotofield", "imagefield", "attachmentfield",
+        ]
+        let skippedFieldNameKeywords = ["原因", "事由", "备注", "说明", "假日", "核算", "多人"]
+
+        func isSkippedComponent(_ obj: Object) -> Bool {
+            if let rawType = stringValue(obj["componentType"] ?? obj["component_type"] ?? obj["componentName"])?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !rawType.isEmpty {
+                return skippedComponentTypes.contains(rawType)
+            }
+            if let fieldName = stringValue(obj["name"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !fieldName.isEmpty,
+               !fieldName.hasPrefix("[") {
+                return skippedFieldNameKeywords.contains(where: fieldName.contains)
+            }
+            return false
+        }
+
         func extractDays(from value: Any) {
             if let str = value as? String {
                 let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1318,6 +1340,9 @@ public enum OvertimeResponse {
                 return
             }
             if let obj = value as? Object {
+                if isSkippedComponent(obj) {
+                    return
+                }
                 if let val = obj["value"] {
                     extractDays(from: val)
                 }
@@ -1359,11 +1384,30 @@ public enum OvertimeResponse {
             } else {
                 .other
             }
-            let targetSelect = boolValue(item["targetSelect"] ?? item["isTargetSelect"] ?? item["selfSelect"])
-                ?? boolValue((item["workflowActor"] as? Object)?["allowedMulti"])
-                ?? false
+            let workflowActor = item["workflowActor"] as? Object
+            let explicitTargetSelect = boolValue(
+                item["targetSelect"] ?? item["isTargetSelect"] ?? item["selfSelect"]
+                    ?? workflowActor?["targetSelect"] ?? workflowActor?["isTargetSelect"] ?? workflowActor?["selfSelect"]
+            )
+            let semanticSelfSelect: Bool = {
+                let candidates = [
+                    rawType,
+                    (stringValue(item["actorType"]) ?? "").uppercased(),
+                    (stringValue(item["actorSelectionType"]) ?? "").uppercased(),
+                    (stringValue(workflowActor?["actorType"]) ?? "").uppercased(),
+                    (stringValue(workflowActor?["actorSelectionType"]) ?? "").uppercased(),
+                ]
+                let selfSelectTokens = [
+                    "TARGET_SELECT", "SELF_SELECT", "INITIATOR_SELECT",
+                    "START_USER_SELECT", "OPTIONAL_USER", "MANUAL_SELECT",
+                ]
+                return candidates.contains { value in
+                    selfSelectTokens.contains(where: value.contains)
+                }
+            }()
+            let targetSelect = explicitTargetSelect ?? semanticSelfSelect
             let required = boolValue(item["required"] ?? item["isRequired"])
-                ?? (targetSelect ? (boolValue((item["workflowActor"] as? Object)?["required"]) ?? true) : false)
+                ?? (targetSelect ? (boolValue(workflowActor?["required"]) ?? true) : false)
             var actors: [String] = []
             for key in ["actors", "approvers", "users", "userList", "actorList"] {
                 if let list = item[key] as? [Any] {

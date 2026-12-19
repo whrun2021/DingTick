@@ -414,3 +414,114 @@ private func makeDemoAccount() throws -> Account {
     #expect(candidates[0].isLiveOngoing)
     #expect(!candidates[1].isLiveOngoing)
 }
+
+@Test func skipFrameEdgeCasesZeroWidthAndOvernightPreMidnightOverlap() throws {
+    let rule = OvertimeDurationRule(
+        enableAfterOffDuty: true,
+        startTime: 30,
+        skipTimeByFrames: [
+            OvertimeSkipFrame(startTime: "20:00", endTime: "20:00"),
+            OvertimeSkipFrame(startTime: "23:30", endTime: "00:30"),
+        ],
+        roundType: .floor,
+        stepValue: 0.5,
+        overtimeRedressBy: "vacation"
+    )
+    // Early-morning overtime 00:10-01:30 overlaps previous day's 23:30-00:30 frame by 20m;
+    // zero-width 20:00-20:00 frame must be ignored.
+    let start = try #require(OvertimeCalculator.parseDateTime("2026-06-19 00:10"))
+    let end = try #require(OvertimeCalculator.parseDateTime("2026-06-19 01:30"))
+    let bd = OvertimeCalculator.calculate(start: start, end: end, rule: rule)
+    #expect(bd.rawMinutes == 80)
+    #expect(bd.skippedMinutes == 20)
+    #expect(bd.effectiveMinutes == 60)
+    #expect(abs(bd.roundedHours - 1.0) < 0.001)
+}
+
+@Test func forecastMultiApproverAllowedMultiIsNotSelfSelect() throws {
+    let payload = Data("""
+    {
+      "ok": true,
+      "result": {
+        "forecastSuccess": true,
+        "workflowActivityRuleVOs": [
+          {
+            "activityId": "act_multi_1",
+            "activityName": "部门会签",
+            "activityType": "APPROVAL",
+            "workflowActor": {
+              "allowedMulti": true,
+              "actorType": "APPROVER",
+              "required": true
+            },
+            "actors": [{"name": "张经理"}, {"name": "李总监"}]
+          }
+        ]
+      }
+    }
+    """.utf8)
+    let forecast = try OvertimeResponse.forecast(payload)
+    #expect(forecast.success)
+    #expect(!forecast.hasRequiredSelfSelect)
+    #expect(forecast.nodes.count == 1)
+    #expect(!forecast.nodes[0].targetSelect)
+}
+
+@Test func dedupSkipsTextFieldsContainingDatesAndSubmitRejectsPlaceholder() async throws {
+    let detailWithDateInReason = Data("""
+    {
+      "ok": true,
+      "result": {
+        "processInstanceId": "INST-TXT-1",
+        "status": "RUNNING",
+        "formComponentValues": [
+          {
+            "name": "明细",
+            "componentType": "TableField",
+            "value": "[[{\\"name\\":\\"[\\\\\\"开始时间\\\\\\",\\\\\\"结束时间\\\\\\"]\\",\\"value\\":\\"[\\\\\\"2026-06-10 18:05\\\\\\",\\\\\\"2026-06-10 19:45\\\\\\"]\\"}]]"
+          },
+          {
+            "name": "加班原因",
+            "componentType": "TextareaField",
+            "value": "2026-06-20 紧急发版演练准备"
+          },
+          {
+            "name": "备注",
+            "value": "2026-06-22 同步复盘"
+          }
+        ]
+      }
+    }
+    """.utf8)
+    let records = OvertimeResponse.appliedDaysFromDetail(
+        detailWithDateInReason,
+        fallbackInstanceID: "INST-TXT-1",
+        fallbackStatus: "RUNNING"
+    )
+    #expect(records.map(\.day) == ["2026-06-10"])
+
+    let account = try makeDemoAccount()
+    let runner = MockCommandRunner { _, _ in
+        Issue.record("Runner must not be invoked when placeholder reason is detected")
+        return Data()
+    }
+    let service = OvertimeService(runner: runner)
+    let badConfirm = OvertimeSubmissionConfirmation(
+        day: "2026-06-10",
+        startText: "2026-06-10 18:05",
+        endText: "2026-06-10 19:45",
+        roundedHoursText: "1.5h",
+        reason: "正常理由",
+        formValuesJSON: #"{"加班原因":"（预演占位）"}"#,
+        summaryText: ""
+    )
+    await #expect(throws: OvertimeValidationError.emptyReason) {
+        _ = try await service.submitConfirmed(
+            for: account,
+            processCode: "PROC-DEMO-OT-CLASSIC",
+            deptID: "900101",
+            confirmation: badConfirm
+        )
+    }
+    #expect(await runner.commands().isEmpty)
+}

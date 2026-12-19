@@ -151,8 +151,23 @@ public struct OvertimeService: Sendable {
         deptID: String,
         confirmation: OvertimeSubmissionConfirmation
     ) async throws -> String? {
-        guard !confirmation.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let trimmedReason = confirmation.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedReason.isEmpty,
+              !trimmedReason.contains(OvertimeSerializer.forecastPlaceholderReason) else {
             throw OvertimeValidationError.emptyReason
+        }
+        guard let payloadData = confirmation.formValuesJSON.data(using: .utf8),
+              let payloadMap = try? JSONSerialization.jsonObject(with: payloadData) as? [String: String] else {
+            throw OvertimeValidationError.serializationFailed
+        }
+        for (key, value) in payloadMap {
+            let trimmedVal = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedVal.contains(OvertimeSerializer.forecastPlaceholderReason) {
+                throw OvertimeValidationError.emptyReason
+            }
+            if (key.contains("原因") || key.contains("事由")) && trimmedVal.isEmpty {
+                throw OvertimeValidationError.emptyReason
+            }
         }
         let data = try await runProfile(
             [

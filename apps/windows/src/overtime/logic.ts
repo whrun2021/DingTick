@@ -76,16 +76,17 @@ export function calculateOvertimeDuration(
   const meetsThreshold = rawMinutes >= Math.max(0, rule.startTime);
 
   const frameIntervals: { start: number; end: number; frame: OvertimeSkipFrame }[] = [];
-  let cursorMs = parseBeijingDateTime(`${beijingDay(startMs)} 00:00`);
+  const startMidnight = parseBeijingDateTime(`${beijingDay(startMs)} 00:00`);
   const endMidnight = parseBeijingDateTime(`${beijingDay(endMs)} 00:00`);
-  if (cursorMs !== null && endMidnight !== null) {
+  if (startMidnight !== null && endMidnight !== null) {
+    let cursorMs = startMidnight - 86_400_000;
     let steps = 0;
-    while (cursorMs <= endMidnight && steps < 8) {
+    while (cursorMs <= endMidnight && steps < 10) {
       const dayKey = beijingDay(cursorMs);
       for (const frame of rule.skipTimeByFrames) {
         const fs = parseBeijingDateTime(`${dayKey} ${frame.startTime}`);
         const rawFe = parseBeijingDateTime(`${dayKey} ${frame.endTime}`);
-        if (fs === null || rawFe === null) continue;
+        if (fs === null || rawFe === null || rawFe === fs) continue;
         const fe = rawFe > fs ? rawFe : rawFe + 86_400_000;
         if (fe > startMs && fs < endMs) {
           frameIntervals.push({ start: fs, end: fe, frame });

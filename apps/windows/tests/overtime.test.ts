@@ -277,3 +277,23 @@ test("AppLink construction, unsafe submitUrl filtering, and summary formatting",
   assert.ok(summary.includes("有效 140 分钟（折算 2.0h）"));
   assert.ok(summary.includes("加班原因：（待填写）"));
 });
+
+test("skip frames ignore zero-width frames and handle pre-midnight overnight overlap", () => {
+  const rule: OvertimeDurationRule = {
+    enableAfterOffDuty: true,
+    startTime: 30,
+    skipTimeByFrames: [
+      { startTime: "20:00", endTime: "20:00" },
+      { startTime: "23:30", endTime: "00:30" },
+    ],
+    roundType: "floor",
+    stepValue: 0.5,
+    overtimeRedressBy: "vacation",
+  };
+  const bd = calculateOvertimeDuration("2026-06-19 00:10", "2026-06-19 01:30", rule);
+  assert.ok(bd);
+  assert.equal(bd.rawMinutes, 80);
+  assert.equal(bd.skippedMinutes, 20);
+  assert.equal(bd.effectiveMinutes, 60);
+  assert.ok(Math.abs(bd.roundedHours - 1.0) < 0.001);
+});

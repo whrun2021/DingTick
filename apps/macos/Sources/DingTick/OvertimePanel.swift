@@ -1054,6 +1054,7 @@ struct OvertimePanel: View {
             applyInitialCandidateSelection()
             return
         }
+        loadError = nil
         let service = OvertimeService()
         let firstDay = WorkClock.day(monthInfo.first)
         let lastDay = WorkClock.day(monthInfo.dates.last ?? today)
@@ -1091,6 +1092,11 @@ struct OvertimePanel: View {
         let list = candidates
         guard !list.isEmpty else {
             selectedCandidateDay = nil
+            draft = OvertimeDraft(day: "", startText: "", endText: "", reason: "")
+            forecast = nil
+            forecastError = nil
+            validationMessage = nil
+            submission.invalidateConfirmation()
             return
         }
         if let current = selectedCandidateDay, let match = list.first(where: { $0.day == current }) {
@@ -1108,15 +1114,21 @@ struct OvertimePanel: View {
         guard let template = selectedTemplate,
               let schema, schema.supportLevel.isFull,
               draft.parsedInterval != nil else {
+            forecasting = false
             forecast = nil
             forecastError = nil
             return
         }
+        forecasting = false
         try? await Task.sleep(for: .milliseconds(350))
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else {
+            forecasting = false
+            return
+        }
 
         forecasting = true
         forecastError = nil
+        defer { forecasting = false }
         let service = OvertimeService()
         do {
             let result = try await service.forecastProcess(
@@ -1137,6 +1149,5 @@ struct OvertimePanel: View {
             forecast = nil
             forecastError = "审批流预演失败"
         }
-        forecasting = false
     }
 }
