@@ -117,6 +117,8 @@ impl OvertimeDurationBreakdown {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppliedOvertimeRecord {
+    pub start_ms: i64,
+    pub end_ms: i64,
     pub day: String,
     pub instance_id: String,
     pub status: String,
@@ -144,7 +146,7 @@ pub fn calculate_duration(
 ) -> OvertimeDurationBreakdown {
     let start_ms = clock::truncate_to_minute_ms(raw_start_ms);
     let end_ms = clock::truncate_to_minute_ms(raw_end_ms);
-    if end_ms <= start_ms {
+    if end_ms <= start_ms || end_ms.saturating_sub(start_ms) > 31 * 86_400_000 {
         return OvertimeDurationBreakdown {
             raw_minutes: 0,
             skipped_minutes: 0,
@@ -166,8 +168,7 @@ pub fn calculate_duration(
         clock::date_on_day("00:00", &end_day),
     ) {
         let mut cursor_day = start_midnight - 86_400_000;
-        let mut steps = 0;
-        while cursor_day <= end_midnight && steps < 10 {
+        while cursor_day <= end_midnight {
             let day_key = clock::day(cursor_day);
             for frame in &rule.skip_time_by_frames {
                 if let (Some(fs), Some(raw_fe)) = (
@@ -184,7 +185,6 @@ pub fn calculate_duration(
                 }
             }
             cursor_day += 86_400_000;
-            steps += 1;
         }
     }
 
@@ -392,12 +392,11 @@ impl OvertimeFormSchema {
                 || label.contains("折算")
             {
                 let redress = rule.overtime_redress_by.to_lowercase();
-                let preferred: &[&str] =
-                    if redress.contains("money") || redress.contains("salary") {
-                        &["加班费", "工资", "薪资"]
-                    } else {
-                        &["调休", "补休", "休假"]
-                    };
+                let preferred: &[&str] = if redress.contains("money") || redress.contains("salary") {
+                    &["加班费", "工资", "薪资"]
+                } else {
+                    &["调休", "补休", "休假"]
+                };
                 if let Some(matched) = field
                     .options
                     .iter()
@@ -446,15 +445,18 @@ impl OvertimeDraft {
     }
 
     pub fn parsed_interval(&self) -> Option<(i64, i64)> {
-        let start = clock::parse_absolute(self.start_text.trim())?;
-        let end = clock::parse_absolute(self.end_text.trim())?;
-        if end <= start {
+        if ![16, 19].contains(&self.start_text.trim().len())
+            || ![16, 19].contains(&self.end_text.trim().len())
+        {
             return None;
         }
-        Some((
+        let start = clock::parse_absolute(self.start_text.trim())?;
+        let end = clock::parse_absolute(self.end_text.trim())?;
+        let (a, b) = (
             clock::truncate_to_minute_ms(start),
             clock::truncate_to_minute_ms(end),
-        ))
+        );
+        (a < b && b - a <= 31 * 86_400_000).then_some((a, b))
     }
 }
 
@@ -516,12 +518,18 @@ impl std::fmt::Display for OvertimeValidationError {
             }
             Self::MissingDateRange => write!(f, "审批模板缺少加班起止时间控件。"),
             Self::InvalidTimeRange => {
-                write!(f, "请检查加班起止时间（格式 yyyy-MM-dd HH:mm，且结束时间须晚于开始时间）。")
+                write!(
+                    f,
+                    "请检查加班起止时间（格式 yyyy-MM-dd HH:mm，且结束时间须晚于开始时间）。"
+                )
             }
             Self::EmptyReason => write!(f, "请先由本人填写「加班原因」，系统不会自动代填。"),
             Self::MissingRequiredField(label) => write!(f, "请填写必填项「{label}」。"),
             Self::RequiredSelfSelectNotSupported => {
-                write!(f, "当前审批流包含必填自选审批人，暂不支持自动选人，请在钉钉中打开完成提交。")
+                write!(
+                    f,
+                    "当前审批流包含必填自选审批人，暂不支持自动选人，请在钉钉中打开完成提交。"
+                )
             }
             Self::ConfirmationRequired => write!(f, "请先在二次确认弹窗中确认加班信息后再提交。"),
             Self::AlreadySubmitting => write!(f, "正在提交加班申请，请勿重复操作。"),
@@ -574,11 +582,12 @@ pub fn serialize_form_values(
             .unwrap_or("");
         if val.is_empty() {
             if !for_forecast && field.required {
-                return Err(OvertimeValidationError::MissingRequiredField(
-                    field.label.clone(),
-                ));
+                return Err(OvertimeValidationError::MissingRequiredField(field.label.clone()));
             }
         } else {
+            if !field.options.iter().any(|v| v == val) {
+                return Err(OvertimeValidationError::MissingRequiredField(field.label.clone()));
+            }
             map.insert(field.label.clone(), val.to_string());
         }
     }
@@ -597,10 +606,8 @@ pub fn serialize_form_values(
         } else {
             map.insert(reason_field.label.clone(), trimmed_reason.to_string());
         }
-    } else if !for_forecast && trimmed_reason.is_empty() {
+    } else {
         return Err(OvertimeValidationError::EmptyReason);
-    } else if !trimmed_reason.is_empty() {
-        map.insert("加班原因".to_string(), trimmed_reason.to_string());
     }
 
     for extra in &schema.extra_text_fields {
@@ -611,15 +618,16 @@ pub fn serialize_form_values(
             .unwrap_or("");
         if val.is_empty() {
             if !for_forecast && extra.required {
-                return Err(OvertimeValidationError::MissingRequiredField(
-                    extra.label.clone(),
-                ));
+                return Err(OvertimeValidationError::MissingRequiredField(extra.label.clone()));
             }
         } else {
             map.insert(extra.label.clone(), val.to_string());
         }
     }
 
+    if !for_forecast && map.values().any(|v| v.contains(FORECAST_PLACEHOLDER_REASON)) {
+        return Err(OvertimeValidationError::EmptyReason);
+    }
     serde_json::to_string(&map).map_err(|_| OvertimeValidationError::SerializationFailed)
 }
 
@@ -629,11 +637,9 @@ pub fn validate_external_url(raw: &str) -> Result<String, String> {
         return Err("链接不能为空".into());
     }
     if trimmed.len() > 2048
-        || trimmed.chars().any(|c| {
-            c.is_control()
-                || c.is_whitespace()
-                || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\\')
-        })
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\\'))
     {
         return Err("链接包含不安全字符".into());
     }
@@ -718,19 +724,81 @@ pub fn format_summary(
             }
         }
     }
+    for (key, value) in &draft.extra_text_values {
+        if !value.is_empty() {
+            lines.push(format!("{key}：{value}"));
+        }
+    }
     let trimmed = draft.reason.trim();
     lines.push(format!(
         "加班原因：{}",
-        if trimmed.is_empty() { "（待填写）" } else { trimmed }
+        if trimmed.is_empty() {
+            "（待填写）"
+        } else {
+            trimmed
+        }
     ));
     lines.join("\n")
 }
 
 // MARK: - Submission Confirmation State Machine
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HistoryState {
+    VerifiedEmpty,
+    VerifiedWithRecords,
+    Partial,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OvertimeHistory {
+    pub records: Vec<AppliedOvertimeRecord>,
+    #[serde(default)]
+    pub boundary_records: Vec<AppliedOvertimeRecord>,
+    pub state: HistoryState,
+    pub history_truncated: bool,
+}
+
+impl OvertimeHistory {
+    pub fn overlaps(&self, draft: &OvertimeDraft) -> bool {
+        self.records
+            .iter()
+            .chain(&self.boundary_records)
+            .any(|r| r.overlaps(draft))
+    }
+    pub fn needs_confirmation(&self, day: &str) -> bool {
+        !self.complete() || self.records.iter().any(|r| r.day == day)
+    }
+    pub fn complete(&self) -> bool {
+        matches!(
+            self.state,
+            HistoryState::VerifiedEmpty | HistoryState::VerifiedWithRecords
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmissionContext {
+    pub account_id: String,
+    pub corp_id: String,
+    pub dept_id: String,
+    pub month: String,
+    pub generation: u64,
+    pub history: OvertimeHistory,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OvertimeSubmissionConfirmation {
+    pub context: SubmissionContext,
+    pub draft: OvertimeDraft,
+    pub schema: OvertimeFormSchema,
+    pub forecast: OvertimeForecast,
     pub day: String,
     pub start_text: String,
     pub end_text: String,
@@ -768,12 +836,43 @@ impl Drop for SubmitLockGuard {
 pub fn validate_confirmation_payload(
     confirmation: &OvertimeSubmissionConfirmation,
 ) -> Result<(), OvertimeValidationError> {
+    let draft = &confirmation.draft;
+    let Some((start, end)) = draft.parsed_interval() else {
+        return Err(OvertimeValidationError::InvalidTimeRange);
+    };
+    if confirmation.context.month.len() != 7
+        || !draft.day.starts_with(&confirmation.context.month)
+        || !confirmation.forecast.success
+        || confirmation.forecast.has_required_self_select
+        || confirmation
+            .forecast
+            .nodes
+            .iter()
+            .any(|n| n.is_required_self_select())
+        || draft.reason.trim() != confirmation.reason
+        || draft.day != confirmation.day
+        || draft.day != clock::day(start)
+        || confirmation.start_text != clock::format_date_time(start)
+        || confirmation.end_text != clock::format_date_time(end)
+        || draft.start_text != confirmation.start_text
+        || draft.end_text != confirmation.end_text
+        || confirmation.context.history.overlaps(draft)
+    {
+        return Err(OvertimeValidationError::ConfirmationRequired);
+    }
+    let rebuilt = serialize_form_values(draft, &confirmation.schema, false)?;
     let trimmed_reason = confirmation.reason.trim();
     if trimmed_reason.is_empty() || trimmed_reason.contains(FORECAST_PLACEHOLDER_REASON) {
         return Err(OvertimeValidationError::EmptyReason);
     }
     let parsed: BTreeMap<String, String> = serde_json::from_str(&confirmation.form_values_json)
         .map_err(|_| OvertimeValidationError::SerializationFailed)?;
+    if parsed
+        != serde_json::from_str::<BTreeMap<String, String>>(&rebuilt)
+            .map_err(|_| OvertimeValidationError::SerializationFailed)?
+    {
+        return Err(OvertimeValidationError::SerializationFailed);
+    }
     for (key, value) in &parsed {
         let trimmed_val = value.trim();
         if trimmed_val.contains(FORECAST_PLACEHOLDER_REASON) {
@@ -823,11 +922,29 @@ impl OvertimeSubmissionStateMachine {
         schema: &OvertimeFormSchema,
         forecast: Option<&OvertimeForecast>,
         rule: &OvertimeDurationRule,
+        context: SubmissionContext,
     ) -> Result<OvertimeSubmissionConfirmation, OvertimeValidationError> {
         if self.is_submitting() {
             return Err(OvertimeValidationError::AlreadySubmitting);
         }
-        if forecast.is_some_and(|f| f.has_required_self_select) {
+        if matches!(self.state, OvertimeSubmissionState::Succeeded(_)) {
+            return Err(OvertimeValidationError::ConfirmationRequired);
+        }
+        self.state = OvertimeSubmissionState::Idle;
+        let forecast = forecast
+            .filter(|f| f.success)
+            .ok_or(OvertimeValidationError::ConfirmationRequired)?;
+        if context.month.len() != 7
+            || !draft.day.starts_with(&context.month)
+            || context.dept_id.is_empty()
+            || context.dept_id == "-1"
+        {
+            return Err(OvertimeValidationError::ConfirmationRequired);
+        }
+        if context.history.overlaps(draft) {
+            return Err(OvertimeValidationError::ConfirmationRequired);
+        }
+        if forecast.has_required_self_select || forecast.nodes.iter().any(|n| n.is_required_self_select()) {
             return Err(OvertimeValidationError::RequiredSelfSelectNotSupported);
         }
         let form_values_json = serialize_form_values(draft, schema, false)?;
@@ -835,7 +952,20 @@ impl OvertimeSubmissionStateMachine {
             .parsed_interval()
             .ok_or(OvertimeValidationError::InvalidTimeRange)?;
         let breakdown = calculate_duration(start_ms, end_ms, rule);
+        if !breakdown.meets_threshold || breakdown.rounded_hours <= 0.0 {
+            return Err(OvertimeValidationError::InvalidTimeRange);
+        }
+        let draft = &OvertimeDraft {
+            day: clock::day(start_ms),
+            start_text: clock::format_date_time(start_ms),
+            end_text: clock::format_date_time(end_ms),
+            ..draft.clone()
+        };
         let confirmation = OvertimeSubmissionConfirmation {
+            context,
+            draft: draft.clone(),
+            schema: schema.clone(),
+            forecast: forecast.clone(),
             day: draft.day.clone(),
             start_text: clock::format_date_time(start_ms),
             end_text: clock::format_date_time(end_ms),
@@ -1011,9 +1141,7 @@ fn parse_duration_rule(obj: Option<&Map<String, Value>>) -> Option<OvertimeDurat
     let enable = val_bool(obj.get("enableAfterOffDuty")).unwrap_or(true);
     let start_time = val_i64(obj.get("startTime")).unwrap_or(30).max(0);
     let round_type = OvertimeRoundType::parse(val_str(obj.get("roundType")).as_deref());
-    let step_value = val_f64(obj.get("stepValue"))
-        .filter(|&v| v > 0.0)
-        .unwrap_or(0.5);
+    let step_value = val_f64(obj.get("stepValue")).filter(|&v| v > 0.0).unwrap_or(0.5);
     let redress = val_str(obj.get("overtimeRedressBy"))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "vacation".to_string());
@@ -1046,8 +1174,8 @@ fn parse_duration_rule(obj: Option<&Map<String, Value>>) -> Option<OvertimeDurat
 pub fn parse_overtime_rule(data: &[u8]) -> Option<OvertimeRule> {
     let root = parse_json(data)?;
     let settings = find_object_named("durationSettings", &root)?;
-    let work_day = parse_duration_rule(settings.get("workDay").and_then(Value::as_object))
-        .unwrap_or_default();
+    let work_day =
+        parse_duration_rule(settings.get("workDay").and_then(Value::as_object)).unwrap_or_default();
     let rest_day = parse_duration_rule(settings.get("restDay").and_then(Value::as_object))
         .unwrap_or_else(|| work_day.clone());
     let holiday = parse_duration_rule(settings.get("holiday").and_then(Value::as_object))
@@ -1063,7 +1191,7 @@ pub fn parse_overtime_rule(data: &[u8]) -> Option<OvertimeRule> {
 fn valid_dept_id(v: Option<&Value>) -> Option<String> {
     let s = val_str(v)?;
     let trimmed = s.trim();
-    if trimmed.is_empty() || trimmed == "0" {
+    if trimmed.is_empty() || trimmed == "0" || trimmed == "-1" {
         None
     } else {
         Some(trimmed.to_string())
@@ -1087,7 +1215,8 @@ pub fn parse_dept_id(data: &[u8]) -> Option<String> {
                     if let Some(depts) = emp.get("depts").and_then(Value::as_array) {
                         for d in depts {
                             if let Some(dobj) = d.as_object() {
-                                if let Some(id) = valid_dept_id(dobj.get("deptId").or_else(|| dobj.get("id"))) {
+                                if let Some(id) = valid_dept_id(dobj.get("deptId").or_else(|| dobj.get("id")))
+                                {
                                     return Some(id);
                                 }
                             }
@@ -1201,28 +1330,15 @@ fn primary_label(raw: Option<&Value>) -> Option<String> {
     }
 }
 
-fn pair_labels(raw: Option<&Value>) -> (String, String) {
-    if let Some(Value::Array(arr)) = raw {
-        let strs: Vec<String> = arr
-            .iter()
-            .filter_map(|v| val_str(Some(v)))
-            .filter(|s| !s.is_empty())
-            .collect();
-        if strs.len() >= 2 {
-            return (strs[0].clone(), strs[1].clone());
-        }
-    }
-    if let Some(Value::String(s)) = raw {
-        let parts: Vec<String> = s
-            .split(',')
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect();
-        if parts.len() >= 2 {
-            return (parts[0].clone(), parts[1].clone());
-        }
-    }
-    ("开始时间".to_string(), "结束时间".to_string())
+fn pair_labels(raw: Option<&Value>) -> Option<(String, String)> {
+    let parts: Vec<&str> = match raw? {
+        Value::Array(a) => a.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?,
+        Value::String(s) => s.split(',').collect(),
+        _ => return None,
+    };
+    let [a, b] = parts.as_slice() else { return None };
+    let (a, b) = (a.trim(), b.trim());
+    (!a.is_empty() && !b.is_empty() && a != b).then(|| (a.to_string(), b.to_string()))
 }
 
 fn parse_select_options(raw: Option<&Value>) -> Vec<String> {
@@ -1301,8 +1417,12 @@ pub fn parse_form_schema(
     let mut reason_field: Option<OvertimeTextFieldSpec> = None;
     let mut text_candidates: Vec<OvertimeTextFieldSpec> = Vec::new();
 
+    let mut labels = BTreeSet::new();
     for item in items {
-        let Some(obj) = item.as_object() else { continue };
+        let Some(obj) = item.as_object() else {
+            degraded_reasons.push("无效字段".into());
+            continue;
+        };
         let component = val_str(obj.get("componentName").or_else(|| obj.get("type"))).unwrap_or_default();
         let props = obj.get("props").and_then(Value::as_object);
         let label = primary_label(props.and_then(|p| p.get("label"))).unwrap_or_else(|| component.clone());
@@ -1310,6 +1430,19 @@ pub fn parse_form_schema(
             .unwrap_or_else(|| label.clone());
         let required = val_bool(props.and_then(|p| p.get("required"))).unwrap_or(false);
 
+        if matches!(
+            component.as_str(),
+            "TableField"
+                | "DDSelectField"
+                | "RadioField"
+                | "TextField"
+                | "TextareaField"
+                | "DDDateRangeField"
+        ) && (primary_label(props.and_then(|p| p.get("label"))).is_none()
+            || !labels.insert(label.trim().to_owned()))
+        {
+            degraded_reasons.push("缺失或重复的字段标签".into());
+        }
         let comp_lower = component.to_lowercase();
         if comp_lower.contains("bizsuite") || comp_lower.contains("yida") {
             degraded_reasons.push(format!("包含复杂套件/宜搭控件「{label}」({component})"));
@@ -1325,17 +1458,29 @@ pub fn parse_form_schema(
                 let mut table_range: Option<OvertimeDateRangeSpec> = None;
                 if let Some(children) = children {
                     for child in children {
-                        let Some(cobj) = child.as_object() else { continue };
+                        let Some(cobj) = child.as_object() else {
+                            degraded_reasons.push("明细子控件无效".into());
+                            continue;
+                        };
                         let ccomp = val_str(cobj.get("componentName").or_else(|| cobj.get("type")))
                             .unwrap_or_default();
                         let cprops = cobj.get("props").and_then(Value::as_object);
+                        if ccomp.is_empty() {
+                            degraded_reasons.push("明细子控件缺少类型".into());
+                        }
                         let creq = val_bool(cprops.and_then(|p| p.get("required"))).unwrap_or(false);
                         let clabel = primary_label(cprops.and_then(|p| p.get("label")))
                             .unwrap_or_else(|| ccomp.clone());
                         if ccomp == "DDDateRangeField" {
-                            let (sl, el) = pair_labels(cprops.and_then(|p| p.get("label")));
+                            let Some((sl, el)) = pair_labels(cprops.and_then(|p| p.get("label"))) else {
+                                degraded_reasons.push("明细时间标签无效".into());
+                                continue;
+                            };
                             let fmt = val_str(cprops.and_then(|p| p.get("format")))
                                 .unwrap_or_else(|| "yyyy-MM-dd HH:mm".to_string());
+                            if table_range.is_some() || date_range.is_some() {
+                                degraded_reasons.push("包含多个时间区间".into())
+                            }
                             let push_tag = cprops
                                 .and_then(|p| p.get("push"))
                                 .and_then(Value::as_object)
@@ -1350,9 +1495,8 @@ pub fn parse_form_schema(
                                 table_range = Some(spec);
                             }
                         } else if creq {
-                            degraded_reasons.push(format!(
-                                "明细内包含暂不支持的必填子控件「{clabel}」({ccomp})"
-                            ));
+                            degraded_reasons
+                                .push(format!("明细内包含暂不支持的必填子控件「{clabel}」({ccomp})"));
                         }
                     }
                 }
@@ -1365,8 +1509,14 @@ pub fn parse_form_schema(
                 }
             }
             "DDDateRangeField" => {
+                if date_range.is_some() {
+                    degraded_reasons.push("包含多个时间区间".into())
+                }
                 if date_range.is_none() {
-                    let (sl, el) = pair_labels(props.and_then(|p| p.get("label")));
+                    let Some((sl, el)) = pair_labels(props.and_then(|p| p.get("label"))) else {
+                        degraded_reasons.push("时间标签无效".into());
+                        continue;
+                    };
                     let fmt = val_str(props.and_then(|p| p.get("format")))
                         .unwrap_or_else(|| "yyyy-MM-dd HH:mm".to_string());
                     date_range = Some(OvertimeDateRangeSpec {
@@ -1379,6 +1529,9 @@ pub fn parse_form_schema(
             }
             "DDSelectField" | "RadioField" => {
                 let options = parse_select_options(props.and_then(|p| p.get("options")));
+                if options.is_empty() {
+                    degraded_reasons.push("缺少可选项".into())
+                }
                 select_fields.push(OvertimeSelectField {
                     id,
                     label,
@@ -1402,6 +1555,9 @@ pub fn parse_form_schema(
                     required,
                     is_multiline: component == "TextareaField",
                 };
+                if is_reason && reason_field.is_some() {
+                    degraded_reasons.push("多个原因字段".into())
+                }
                 if is_reason && reason_field.is_none() {
                     reason_field = Some(OvertimeTextFieldSpec {
                         required: true,
@@ -1426,15 +1582,16 @@ pub fn parse_form_schema(
         }
     }
 
-    if reason_field.is_none() {
-        if let Some(pos) = text_candidates.iter().position(|t| t.required) {
-            let mut picked = text_candidates.remove(pos);
-            picked.required = true;
-            picked.is_multiline = true;
-            reason_field = Some(picked);
+    if let Some(range) = &date_range {
+        if (range.table_label.is_some() && !labels.insert(range.start_label.clone()))
+            || !labels.insert(range.end_label.clone())
+        {
+            degraded_reasons.push("时间标签重复".into());
         }
     }
-
+    if reason_field.is_none() {
+        degraded_reasons.push("缺少明确的加班原因字段".into());
+    }
     if date_range.is_none() {
         degraded_reasons.push("未识别到加班起止时间控件".to_string());
     }
@@ -1452,215 +1609,197 @@ pub fn parse_form_schema(
     })
 }
 
-pub fn parse_initiated_instances(data: &[u8]) -> Vec<(String, String, Option<String>)> {
-    let Some(root) = parse_json(data) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-
-    fn visit(
-        v: &Value,
-        out: &mut Vec<(String, String, Option<String>)>,
-        seen: &mut BTreeSet<String>,
-    ) {
-        match v {
-            Value::Array(arr) => {
-                for item in arr {
-                    visit(item, out, seen);
-                }
-            }
-            Value::Object(obj) => {
-                if let Some(id) = val_str(
-                    obj.get("processInstanceId")
-                        .or_else(|| obj.get("instanceId"))
-                        .or_else(|| obj.get("id")),
-                ) {
-                    let trimmed = id.trim().to_string();
-                    if !trimmed.is_empty()
-                        && (obj.contains_key("status")
-                            || obj.contains_key("processInstanceId")
-                            || obj.contains_key("instanceId"))
-                    {
-                        let status = val_str(obj.get("status"))
-                            .unwrap_or_else(|| "RUNNING".to_string())
-                            .to_uppercase();
-                        let result = val_str(obj.get("result").or_else(|| obj.get("bizAction")))
-                            .unwrap_or_default()
-                            .to_lowercase();
-                        let title = val_str(obj.get("title"));
-                        let ignored_status = matches!(
-                            status.as_str(),
-                            "TERMINATED" | "CANCELED" | "CANCELLED" | "ABORTED" | "DELETED"
-                        );
-                        let ignored_result = matches!(
-                            result.as_str(),
-                            "refuse" | "refused" | "rejected" | "revoke" | "revoked"
-                        );
-                        if !ignored_status && !ignored_result && seen.insert(trimmed.clone()) {
-                            out.push((trimmed, status, title));
-                        }
-                    }
-                }
-                for key in ["list", "instances", "items", "result", "data"] {
-                    if let Some(child) = obj.get(key) {
-                        visit(child, out, seen);
-                    }
-                }
-            }
-            _ => {}
-        }
+impl AppliedOvertimeRecord {
+    pub fn overlaps(&self, draft: &OvertimeDraft) -> bool {
+        draft
+            .parsed_interval()
+            .is_some_and(|(start, end)| start < self.end_ms && self.start_ms < end)
     }
-
-    visit(&root, &mut out, &mut seen);
-    out
 }
 
-fn extract_leading_date(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.len() < 10 || !trimmed.is_char_boundary(10) {
-        return None;
-    }
-    let prefix = &trimmed[..10];
-    let parts: Vec<&str> = prefix.split('-').collect();
-    if parts.len() != 3
-        || parts[0].len() != 4
-        || parts[1].len() != 2
-        || parts[2].len() != 2
-        || !parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
-    clock::date_on_day("00:00", prefix)?;
-    Some(prefix.to_string())
+#[derive(Default)]
+pub struct HistoryPage {
+    pub items: Vec<(String, String, Option<String>, Option<i64>)>,
+    pub more: bool,
+    pub cursor: Option<String>,
+    pub incomplete: bool,
 }
 
-pub fn parse_applied_days_from_detail(
-    data: &[u8],
-    fallback_instance_id: &str,
-    fallback_status: &str,
-) -> Vec<AppliedOvertimeRecord> {
-    let Some(root) = parse_json(data) else {
-        return Vec::new();
-    };
-    let container = root
-        .as_object()
-        .and_then(|o| {
-            o.get("result")
-                .and_then(Value::as_object)
-                .or_else(|| o.get("data").and_then(Value::as_object))
-                .or(Some(o))
-        });
-    let instance_id = container
-        .and_then(|c| val_str(c.get("processInstanceId").or_else(|| c.get("instanceId"))))
-        .unwrap_or_else(|| fallback_instance_id.to_string());
-    let status = container
-        .and_then(|c| val_str(c.get("status")))
-        .unwrap_or_else(|| fallback_status.to_string());
-    let title = container.and_then(|c| val_str(c.get("title")));
-
-    let mut days = BTreeSet::new();
-
-    fn is_skipped_component(obj: &Map<String, Value>) -> bool {
-        const SKIPPED_TYPES: &[&str] = &[
-            "textfield",
-            "textareafield",
-            "ddselectfield",
-            "ddmultiselectfield",
-            "radiofield",
-            "textnote",
-            "numberfield",
-            "moneyfield",
-            "ddattachment",
-            "ddphotofield",
-            "imagefield",
-            "attachmentfield",
-        ];
-        if let Some(raw_type) = val_str(
-            obj.get("componentType")
-                .or_else(|| obj.get("component_type"))
-                .or_else(|| obj.get("componentName")),
-        ) {
-            let lowered = raw_type.trim().to_lowercase();
-            if !lowered.is_empty() {
-                return SKIPPED_TYPES.contains(&lowered.as_str());
-            }
-        }
-        if let Some(field_name) = val_str(obj.get("name")) {
-            let trimmed = field_name.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('[') {
-                const SKIPPED_NAME_KEYWORDS: &[&str] =
-                    &["原因", "事由", "备注", "说明", "假日", "核算", "多人"];
-                return SKIPPED_NAME_KEYWORDS.iter().any(|kw| trimmed.contains(kw));
-            }
-        }
-        false
-    }
-
-    fn extract_days(v: &Value, days: &mut BTreeSet<String>) {
-        match v {
-            Value::String(s) => {
-                let trimmed = s.trim();
-                if trimmed.starts_with('[') || trimmed.starts_with('{') {
-                    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-                        extract_days(&parsed, days);
-                        return;
-                    }
-                }
-                if let Some(d) = extract_leading_date(trimmed) {
-                    days.insert(d);
-                }
-            }
-            Value::Array(arr) => {
-                if arr.len() == 2 {
-                    if let (Some(a), Some(b)) = (arr[0].as_str(), arr[1].as_str()) {
-                        if let (Some(start_day), Some(_)) =
-                            (extract_leading_date(a), extract_leading_date(b))
-                        {
-                            days.insert(start_day);
-                            return;
-                        }
-                    }
-                }
-                for item in arr {
-                    extract_days(item, days);
-                }
-            }
-            Value::Object(obj) => {
-                if is_skipped_component(obj) {
-                    return;
-                }
-                if let Some(val) = obj.get("value") {
-                    extract_days(val, days);
-                }
-                if let Some(ext) = obj.get("extValue") {
-                    extract_days(ext, days);
-                }
-                for key in [
-                    "formComponentValues",
-                    "form_component_values",
-                    "result",
-                    "data",
-                    "rowValue",
-                ] {
-                    if let Some(child) = obj.get(key) {
-                        extract_days(child, days);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    extract_days(&root, &mut days);
-    days.into_iter()
-        .map(|day| AppliedOvertimeRecord {
-            day,
-            instance_id: instance_id.clone(),
-            status: status.clone(),
-            title: title.clone(),
+fn inactive(obj: &Value, status: &str) -> bool {
+    std::iter::once(status)
+        .chain(
+            [
+                "status",
+                "processInstanceStatus",
+                "processInstanceResult",
+                "result",
+                "bizAction",
+            ]
+            .into_iter()
+            .filter_map(|key| obj[key].as_str()),
+        )
+        .any(|s| {
+            matches!(
+                s.trim().to_ascii_uppercase().as_str(),
+                "TERMINATED"
+                    | "CANCELED"
+                    | "CANCELLED"
+                    | "ABORTED"
+                    | "DELETED"
+                    | "REFUSE"
+                    | "REFUSED"
+                    | "REJECTED"
+                    | "REVOKE"
+                    | "REVOKED"
+            )
         })
+}
+
+pub fn history_page(data: &[u8]) -> Option<HistoryPage> {
+    let root = parse_json(data)?;
+    let obj = root
+        .get("result")
+        .filter(|v| v.is_object())
+        .or_else(|| root.get("data"))
+        .unwrap_or(&root);
+    let rows = ["processInstanceList", "list", "instances", "items"]
+        .iter()
+        .find_map(|k| obj.get(k))?
+        .as_array()?;
+    let mut page = HistoryPage::default();
+    if let Some(flag) = obj.get("hasMore") {
+        page.more = val_bool(Some(flag))?;
+    }
+    page.cursor = val_str(obj.get("nextCursor").or_else(|| obj.get("nextToken")));
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        let id = val_str(
+            row.get("processInstanceId")
+                .or_else(|| row.get("instanceId"))
+                .or_else(|| row.get("id")),
+        )
+        .unwrap_or_default();
+        let status = val_str(row.get("processInstanceStatus"))
+            .or_else(|| val_str(row.get("status")))
+            .unwrap_or_default()
+            .to_uppercase();
+        if id.is_empty() || status.is_empty() {
+            page.incomplete = true;
+            continue;
+        }
+        if !inactive(row, &status) && seen.insert(id.clone()) {
+            page.items.push((
+                id,
+                status,
+                val_str(row.get("processInstanceTitle")).or_else(|| val_str(row.get("title"))),
+                val_i64(row.get("processInstanceCreateTime")),
+            ));
+        }
+    }
+    Some(page)
+}
+
+pub fn parse_initiated_instances(data: &[u8]) -> Vec<(String, String, Option<String>)> {
+    history_page(data)
+        .unwrap_or_default()
+        .items
+        .into_iter()
+        .map(|(id, s, t, _)| (id, s, t))
         .collect()
+}
+
+pub fn parse_applied_days_from_detail(data: &[u8], id: &str, status: &str) -> Vec<AppliedOvertimeRecord> {
+    history_detail(data, id, status).unwrap_or_default().0
+}
+
+pub fn history_detail(data: &[u8], id: &str, fallback: &str) -> Option<(Vec<AppliedOvertimeRecord>, bool)> {
+    let root = parse_json(data)?;
+    let obj = root
+        .get("result")
+        .filter(|v| v.is_object())
+        .or_else(|| root.get("data"))
+        .unwrap_or(&root);
+    if inactive(obj, fallback) {
+        return Some((vec![], false));
+    }
+    let fields = ["formValueVOS", "formComponentValues", "form_component_values"]
+        .iter()
+        .find_map(|k| obj.get(k))?;
+    fn decode(v: &Value) -> Value {
+        match v.as_str() {
+            Some(s) => serde_json::from_str(s).unwrap_or_default(),
+            None => v.clone(),
+        }
+    }
+    fn interval(v: &Value) -> Option<(i64, i64)> {
+        let pair = v.as_array()?;
+        if !(pair.len() == 2 || (pair.len() == 3 && pair[2].is_null())) {
+            return None;
+        }
+        let parse = |i: usize| {
+            clock::parse_absolute(pair[i].as_str().filter(|s| s.len() >= 16)?)
+                .map(clock::truncate_to_minute_ms)
+        };
+        let (a, b) = (parse(0)?, parse(1)?);
+        (a < b).then_some((a, b))
+    }
+    fn visit(v: &Value, depth: usize, out: &mut BTreeSet<(i64, i64)>) -> bool {
+        if depth >= 12 {
+            return false;
+        }
+        if let Some(rows) = v.as_array() {
+            let mut ok = true;
+            for row in rows {
+                ok &= visit(row, depth + 1, out);
+            }
+            return ok;
+        }
+        if !v.is_object() {
+            return false;
+        }
+        let kind = ["componentType", "componentName", "component_type", "key"]
+            .iter()
+            .find_map(|k| v[k].as_str())
+            .unwrap_or("");
+        if kind == "TableField" || (kind.is_empty() && v["name"] == "明细") {
+            return visit(&decode(v.get("value").unwrap_or(&v["rowValue"])), depth + 1, out);
+        }
+        if kind.is_empty() && v.get("rowValue").is_some() {
+            return visit(&decode(&v["rowValue"]), depth + 1, out);
+        }
+        if kind == "DDDateRangeField"
+            || kind.starts_with("DDDateRangeField-")
+            || kind.starts_with("DDDateRangeField_")
+            || (kind.is_empty()
+                && depth > 1
+                && decode(&v["name"]) == serde_json::json!(["开始时间", "结束时间"]))
+        {
+            let Some(pair) = interval(&decode(&v["value"])) else {
+                return false;
+            };
+            out.insert(pair);
+        }
+        true
+    }
+    let mut pairs = BTreeSet::new();
+    let bad = !visit(&decode(fields), 0, &mut pairs) || pairs.is_empty();
+    Some((
+        pairs
+            .into_iter()
+            .map(|(start_ms, end_ms)| AppliedOvertimeRecord {
+                day: clock::day(start_ms),
+                start_ms,
+                end_ms,
+                instance_id: val_str(obj.get("processInstanceId")).unwrap_or_else(|| id.into()),
+                status: val_str(obj.get("status"))
+                    .or_else(|| val_str(obj.get("processInstanceStatus")))
+                    .unwrap_or_else(|| fallback.into())
+                    .to_uppercase(),
+                title: val_str(obj.get("processInstanceTitle").or_else(|| obj.get("title"))),
+            })
+            .collect(),
+        bad,
+    ))
 }
 
 pub fn parse_forecast(data: &[u8]) -> Result<OvertimeForecast, DingTalkError> {
@@ -1672,30 +1811,25 @@ pub fn parse_forecast(data: &[u8]) -> Result<OvertimeForecast, DingTalkError> {
         .or_else(|| root_obj.get("data").and_then(Value::as_object))
         .unwrap_or(root_obj);
 
-    let raw_nodes = container
-        .get("workflowActivityRuleVOs")
-        .and_then(Value::as_array)
-        .or_else(|| {
-            container
-                .get("workflow_activity_rule_vos")
-                .and_then(Value::as_array)
-        })
-        .or_else(|| container.get("activityRules").and_then(Value::as_array))
-        .cloned()
-        .unwrap_or_default();
-
-    let explicit_success = val_bool(
-        container
-            .get("forecastSuccess")
-            .or_else(|| container.get("success")),
-    );
-    let success = explicit_success.unwrap_or(!raw_nodes.is_empty());
+    let node_value = [
+        "workflowActivityRuleVOs",
+        "workflow_activity_rule_vos",
+        "activityRules",
+    ]
+    .iter()
+    .find_map(|k| container.get(*k));
+    let raw_nodes = match node_value {
+        None => Vec::new(),
+        Some(Value::Array(rows)) if rows.iter().all(Value::is_object) => rows.clone(),
+        _ => return Err(DingTalkError::UnexpectedResponse),
+    };
+    let success = container.get("forecastSuccess").and_then(Value::as_bool) == Some(true);
 
     let mut nodes = Vec::new();
     for (idx, item) in raw_nodes.iter().enumerate() {
         let Some(obj) = item.as_object() else { continue };
-        let id = val_str(obj.get("activityId").or_else(|| obj.get("id")))
-            .unwrap_or_else(|| format!("node_{idx}"));
+        let id =
+            val_str(obj.get("activityId").or_else(|| obj.get("id"))).unwrap_or_else(|| format!("node_{idx}"));
         let name = val_str(
             obj.get("activityName")
                 .or_else(|| obj.get("name"))
@@ -1755,20 +1889,30 @@ pub fn parse_forecast(data: &[u8]) -> Result<OvertimeForecast, DingTalkError> {
                 .iter()
                 .any(|c| TOKENS.iter().any(|tok| c.contains(tok)))
         };
-        let target_select = explicit_target_select.unwrap_or(semantic_self_select);
-        let required = val_bool(obj.get("required").or_else(|| obj.get("isRequired")))
-            .unwrap_or_else(|| {
-                if target_select {
-                    workflow_actor
-                        .and_then(|wa| val_bool(wa.get("required")))
-                        .unwrap_or(true)
-                } else {
-                    false
-                }
-            });
+        let target_select = explicit_target_select == Some(true)
+            || semantic_self_select
+            || workflow_actor.is_some_and(|a| val_bool(a.get("targetSelect")) == Some(true));
+        let required = val_bool(obj.get("required").or_else(|| obj.get("isRequired"))).unwrap_or_else(|| {
+            if target_select {
+                workflow_actor
+                    .and_then(|wa| val_bool(wa.get("required")))
+                    .unwrap_or(true)
+            } else {
+                false
+            }
+        });
 
+        let required = required
+            || (target_select && workflow_actor.is_some_and(|a| val_bool(a.get("required")) == Some(true)));
         let mut actors = Vec::new();
-        for key in ["actors", "approvers", "users", "userList", "actorList"] {
+        for key in [
+            "activityActioners",
+            "actors",
+            "approvers",
+            "users",
+            "userList",
+            "actorList",
+        ] {
             if let Some(list) = obj.get(key).and_then(Value::as_array) {
                 for entry in list {
                     match entry {
@@ -1810,7 +1954,8 @@ pub fn parse_forecast(data: &[u8]) -> Result<OvertimeForecast, DingTalkError> {
         });
     }
 
-    let has_required_self_select = nodes.iter().any(|n| n.is_required_self_select());
+    let has_required_self_select = val_bool(container.get("hasRequiredSelfSelect")) == Some(true)
+        || nodes.iter().any(|n| n.is_required_self_select());
     Ok(OvertimeForecast {
         success,
         nodes,
@@ -1827,14 +1972,13 @@ pub fn parse_created_instance_id(data: &[u8]) -> Option<String> {
         Some(root_obj),
     ];
     for obj in containers.into_iter().flatten() {
-        if let Some(id) = val_str(
-            obj.get("instanceId")
-                .or_else(|| obj.get("processInstanceId"))
-                .or_else(|| obj.get("id")),
-        ) {
-            if !id.is_empty() {
-                return Some(id);
-            }
+        if let Some(id) = obj
+            .get("instanceId")
+            .or_else(|| obj.get("processInstanceId"))
+            .and_then(Value::as_str)
+            .filter(|v| !v.trim().is_empty())
+        {
+            return Some(id.to_string());
         }
     }
     None

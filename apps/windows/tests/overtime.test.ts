@@ -4,6 +4,11 @@ import path from "node:path";
 import test from "node:test";
 import {
   beginConfirmedSubmit,
+  syncDay,
+  historyReview,
+  draftRule,
+  hasEdits,
+  parseBeijingDateTime,
   buildDingTalkAppLink,
   buildPrefilledDraft,
   calculateOvertimeDuration,
@@ -25,6 +30,14 @@ import type {
 
 const fixturesDir = path.resolve(import.meta.dirname, "../../../spec/fixtures/overtime");
 
+const context = {
+  accountId: "corp_demo:user_demo",
+  corpId: "corp_demo",
+  deptId: "900101",
+  generation: 1,
+  month: "2026-06",
+  history: { records: [], state: "verifiedEmpty", historyTruncated: false },
+};
 const classicSchema: OvertimeFormSchema = {
   processCode: "PROC-DEMO-OT-CLASSIC",
   name: "加班申请单",
@@ -205,7 +218,8 @@ test("secondary confirmation state machine enforces confirmation, blocks self-se
     draft,
     classicSchema,
     forecastSelfSelect,
-    demoRule.workDay
+    demoRule.workDay,
+    context
   );
   assert.equal(selfBlocked.ok, false);
 
@@ -215,7 +229,8 @@ test("secondary confirmation state machine enforces confirmation, blocks self-se
     draft,
     classicSchema,
     forecastOk,
-    demoRule.workDay
+    demoRule.workDay,
+    context
   );
   assert.equal(confirmed1.ok, true);
   if (confirmed1.ok) state = confirmed1.next;
@@ -229,7 +244,8 @@ test("secondary confirmation state machine enforces confirmation, blocks self-se
     draft,
     classicSchema,
     forecastOk,
-    demoRule.workDay
+    demoRule.workDay,
+    context
   );
   assert.equal(confirmed2.ok, true);
   if (confirmed2.ok) state = confirmed2.next;
@@ -296,4 +312,62 @@ test("skip frames ignore zero-width frames and handle pre-midnight overnight ove
   assert.equal(bd.skippedMinutes, 20);
   assert.equal(bd.effectiveMinutes, 60);
   assert.ok(Math.abs(bd.roundedHours - 1.0) < 0.001);
+});
+
+test("minute boundaries, day synchronization, holiday selection and dirty draft", () => {
+  const draft = syncDay({
+    day: "old",
+    startText: "2026-06-10 22:00:45",
+    endText: "2026-06-10 22:00:59",
+    selectValues: { 是否法定假日: "是" },
+    reason: "",
+    extraTextValues: { 多人加班: "合成组" },
+  });
+  assert.equal(draft.day, "2026-06-10");
+  assert.equal(syncDay({ ...draft, startText: "2026-07-01 00:01" }).day, "2026-07-01");
+  assert.equal(calculateOvertimeDuration(draft.startText, draft.endText, demoRule.workDay), null);
+  assert.equal(draftRule(draft, demoRule), demoRule.holiday);
+  assert.ok(hasEdits(draft));
+  assert.equal(
+    calculateOvertimeDuration("2026-06-01 15:00", "2026-06-14 15:00", {
+      ...demoRule.workDay,
+      skipTimeByFrames: [{ startTime: "16:00", endTime: "17:00" }],
+    })?.skippedMinutes,
+    780
+  );
+});
+
+test("snapshot isolation, blocked forecasts, overlap and incomplete history", () => {
+  const draft = {
+    day: "",
+    startText: "2026-06-10 18:20",
+    endText: "2026-06-10 21:10",
+    selectValues: { 是否法定假日: "否", 加班核算方式: "申请调休" },
+    extraTextValues: { 多人加班: "合成组" },
+    reason: 'a"b\\c',
+  };
+  const forecast = { success: true, nodes: [], hasRequiredSelfSelect: false };
+  const row = {
+    day: "2026-06-10",
+    startMs: parseBeijingDateTime(draft.endText),
+    endMs: parseBeijingDateTime("2026-06-11 01:00"),
+  };
+  const history = { state: "partial", historyTruncated: true, records: [row] };
+  const check = (f, ctx) =>
+    requestSubmissionConfirmation({ kind: "idle" }, draft, classicSchema, f, demoRule.workDay, ctx);
+  for (const f of [null, { ...forecast, success: false }, { ...forecast, hasRequiredSelfSelect: true }])
+    assert.equal(check(f, context).ok, false);
+  const result = check(forecast, { ...context, history });
+  assert.ok(result.ok);
+  assert.match(historyReview(history, syncDay(draft)).warning, /截断.*未能完整核验.*\n同日/);
+  draft.reason = "changed";
+  draft.endText = "2026-06-10 21:11";
+  assert.equal(check(forecast, { ...context, history }).ok, false);
+  assert.equal(result.next.confirmation.draft.reason, 'a"b\\c');
+  assert.match(result.next.confirmation.summaryText, /合成组/);
+  assert.equal(
+    serializeOvertimeFormValues({ ...draft, selectValues: { 是否法定假日: "非法" } }, classicSchema, false)
+      .ok,
+    false
+  );
 });

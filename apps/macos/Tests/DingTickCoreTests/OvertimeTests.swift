@@ -109,10 +109,10 @@ private func makeDemoAccount() throws -> Account {
     let resolved = await service.fetchDeptID(for: account)
     #expect(resolved == "77701")
 
-    // Final fallback to "-1"
+    // Missing department blocks submission
     let failingRunner = MockCommandRunner { _, _ in throw DingTalkError.commandFailed }
     let failingService = OvertimeService(runner: failingRunner)
-    #expect(await failingService.fetchDeptID(for: account) == "-1")
+    #expect(await failingService.fetchDeptID(for: account) == "")
 }
 
 @Test func dualPathTemplateDiscoveryFallsBackToOASearch() async throws {
@@ -253,12 +253,12 @@ private func makeDemoAccount() throws -> Account {
 
     // Self-select required blocks confirmation
     #expect(machine.requestConfirmation(
-        draft: draft, schema: classic, forecast: forecastSelfSelect, rule: .fallback
+        draft: draft, schema: classic, forecast: forecastSelfSelect, rule: .fallback, account: account, deptID: "900101", month: "2026-06", generation: 1, history: .init(state: .verifiedEmpty)
     ) == .failure(.requiredSelfSelectNotSupported))
 
     // Valid confirmation request
     let confirmResult = machine.requestConfirmation(
-        draft: draft, schema: classic, forecast: forecastOK, rule: .fallback
+        draft: draft, schema: classic, forecast: forecastOK, rule: .fallback, account: account, deptID: "900101", month: "2026-06", generation: 1, history: .init(state: .verifiedEmpty)
     )
     guard case .success = confirmResult else {
         Issue.record("Expected confirmation to succeed")
@@ -272,7 +272,7 @@ private func makeDemoAccount() throws -> Account {
 
     // Re-confirm and submit via MockCommandRunner (NEVER calls real dws)
     _ = machine.requestConfirmation(
-        draft: draft, schema: classic, forecast: forecastOK, rule: .fallback
+        draft: draft, schema: classic, forecast: forecastOK, rule: .fallback, account: account, deptID: "900101", month: "2026-06", generation: 1, history: .init(state: .verifiedEmpty)
     )
     guard case let .success(confirmation) = machine.beginSubmit() else {
         Issue.record("Expected beginSubmit to succeed from awaitingConfirmation")
@@ -296,6 +296,11 @@ private func makeDemoAccount() throws -> Account {
         confirmation: confirmation
     )
     #expect(createdID == "INST-MOCK-999")
+    await #expect(throws: OvertimeValidationError.self) {
+        _ = try await service.submitConfirmed(
+            for: account, processCode: confirmation.processCode, deptID: confirmation.deptID, confirmation: confirmation
+        )
+    }
     machine.markSucceeded(instanceID: createdID)
     #expect(machine.state == .succeeded(instanceID: "INST-MOCK-999"))
 
@@ -378,7 +383,7 @@ private func makeDemoAccount() throws -> Account {
     let statsNoise = StatisticsDay(
         snapNoise,
         today: "2026-06-12",
-        plannedEnd: try #require(WorkClock.date("18:00", on: dayNoise))
+        plannedEnd: WorkClock.date("18:00", on: dayNoise)
     )
 
     let dayValid = "2026-06-10"
@@ -390,7 +395,7 @@ private func makeDemoAccount() throws -> Account {
     let statsValid = StatisticsDay(
         snapValid,
         today: "2026-06-12",
-        plannedEnd: try #require(WorkClock.date("18:05", on: dayValid))
+        plannedEnd: WorkClock.date("18:05", on: dayValid)
     )
 
     let today = "2026-06-12"
@@ -398,7 +403,7 @@ private func makeDemoAccount() throws -> Account {
     snapToday.schedule = .work(Shift(
         start: try #require(WorkClock.date("09:00", on: today)),
         end: try #require(WorkClock.date("18:00", on: today)),
-        adjustedEnd: try #require(WorkClock.date("18:10", on: today)),
+        adjustedEnd: WorkClock.date("18:10", on: today),
         classID: nil
     ))
     snapToday.punches = [.start: try #require(WorkClock.date("09:10", on: today))]
@@ -506,22 +511,163 @@ private func makeDemoAccount() throws -> Account {
         return Data()
     }
     let service = OvertimeService(runner: runner)
-    let badConfirm = OvertimeSubmissionConfirmation(
-        day: "2026-06-10",
-        startText: "2026-06-10 18:05",
-        endText: "2026-06-10 19:45",
-        roundedHoursText: "1.5h",
-        reason: "正常理由",
-        formValuesJSON: #"{"加班原因":"（预演占位）"}"#,
-        summaryText: ""
-    )
-    await #expect(throws: OvertimeValidationError.emptyReason) {
+    let valid = try exampleConfirmation()
+    for payload in ["null", "{}", #"{"加班原因":null}"#, #"{"加班原因":"（预演占位）"}"#, #"{"明细":"[[]]","加班原因":"合成"}"#] {
+        let bad = OvertimeSubmissionConfirmation(
+            accountID: account.id, corpID: account.corpID, deptID: valid.deptID,
+            month: valid.month, generation: valid.generation, draft: valid.draft, schema: valid.schema,
+            forecast: valid.forecast, history: valid.history, day: valid.day, startText: valid.startText,
+            endText: valid.endText, roundedHoursText: valid.roundedHoursText, reason: valid.reason,
+            formValuesJSON: payload, summaryText: valid.summaryText)
+        await #expect(throws: OvertimeValidationError.serializationFailed) {
+            _ = try await service.submitConfirmed(
+                for: account, processCode: bad.processCode, deptID: bad.deptID, confirmation: bad)
+        }
+    }
+    #expect(await runner.commands().isEmpty)
+}
+
+private func exampleConfirmation() throws -> OvertimeSubmissionConfirmation {
+    let schema = try OvertimeResponse.formSchema(
+        loadOvertimeFixture("schema-classic.json"), fallbackProcessCode: "demo")
+    let draft = OvertimeDraft(
+        day: "", startText: "2026-06-10 18:05", endText: "2026-06-10 19:45",
+        selectValues: schema.defaultSelectValues(for: .fallback), extraTextValues: ["多人加班": "合成组"], reason: "a\"b\\c")
+    var machine = OvertimeSubmissionStateMachine()
+    return try machine.requestConfirmation(
+        draft: draft, schema: schema, forecast: OvertimeResponse.forecast(loadOvertimeFixture("forecast-ok.json")),
+        rule: .fallback, account: makeDemoAccount(), deptID: "900101", month: "2026-06", generation: 1,
+        history: .init(state: .verifiedEmpty)
+    ).get()
+}
+
+@Test func historyPaginationAndOverlap() async throws {
+    for truncate in [false, true] {
+        let runner = MockCommandRunner { args, _ in
+            if args.contains("detail") {
+                return try loadOvertimeFixture(
+                    args.contains("INST-DEMO-001") ? "detail-applied.json" : "detail-multiple.json")
+            }
+            return try loadOvertimeFixture(truncate || args.contains("0") ? "list-initiated.json" : "list-last.json")
+        }
+        let h = await OvertimeService(runner: runner).fetchAppliedRecords(
+            for: try makeDemoAccount(), processCode: "demo",
+            monthStartISO: "2026-06-01T00:00:00+08:00", monthEndISO: "2026-06-30T23:59:59+08:00")
+        #expect(h.historyTruncated == truncate)
+        #expect(h.state == (truncate ? .partial : .verifiedWithRecords))
+        #expect(h.records.count == 3)
+        #expect(Set(h.records.map(\.day)) == ["2026-06-10"])
+        #expect(await runner.commands().count == (truncate ? 7 : 4))
+        var draft = try exampleConfirmation().draft
+        #expect(h.conflict(draft) != nil)
+        draft.startText = "2026-06-10 19:45"
+        draft.endText = "2026-06-10 20:05"
+        #expect(h.conflict(draft) == nil)
+        #expect(h.notice(draft)?.contains("同日已有申请") == true)
+        draft.startText = "2026-06-11 00:10"
+        draft.endText = "2026-06-11 01:10"
+        #expect(h.conflict(draft) != nil)
+    }
+    #expect(OvertimeResponse.page(Data("{".utf8)) == nil)
+    let bad = try loadOvertimeFixture("detail-malformed.json")
+    #expect(OvertimeResponse.detail(bad, id: "demo", status: "RUNNING")?.incomplete == true)
+}
+
+@Test func uncertainReceiptRequiresExplicitVerification() async throws {
+    let account = try makeDemoAccount(), snap = try exampleConfirmation()
+    let runner = MockCommandRunner { args, _ in
+        if args.contains("list-initiated") {
+            return Data(#"{"result":{"processInstanceList":[],"hasMore":false}}"#.utf8)
+        }
+        throw DingTalkError.timeout
+    }
+    let service = OvertimeService(runner: runner)
+    let id = try await service.submitConfirmed(
+        for: account, processCode: snap.processCode, deptID: snap.deptID, confirmation: snap)
+    #expect(id == nil)
+    await #expect(throws: OvertimeValidationError.self) {
         _ = try await service.submitConfirmed(
-            for: account,
-            processCode: "PROC-DEMO-OT-CLASSIC",
-            deptID: "900101",
-            confirmation: badConfirm
+            for: account, processCode: snap.processCode, deptID: snap.deptID, confirmation: snap)
+    }
+    for verify in [false, true] {
+        let h = await service.fetchAppliedRecords(
+            for: account, processCode: snap.processCode,
+            monthStartISO: "2026-06-01T00:00:00+08:00", monthEndISO: "2026-06-30T23:59:59+08:00", verifyPending: verify)
+        #expect(h.records.isEmpty == verify)
+    }
+}
+
+@Test func draftNormalizationSchemaAndPreviewGates() throws {
+    let snap = try exampleConfirmation()
+    var draft = snap.draft
+    #expect(draft.isDirty && snap.summaryText.contains("合成组"))
+    #expect(
+        try (JSONSerialization.jsonObject(with: Data(snap.formValuesJSON.utf8)) as? [String: String])?["加班原因"]
+            == draft.reason)
+    var machine = OvertimeSubmissionStateMachine()
+    let missing = try OvertimeResponse.forecast(Data(#"{"result":{"workflowActivityRuleVOs":[{}]}}"#.utf8))
+    #expect(!missing.success)
+    for forecast in [nil, missing] {
+        let result = machine.requestConfirmation(
+            draft: draft, schema: snap.schema, forecast: forecast, rule: .fallback,
+            account: try makeDemoAccount(), deptID: snap.deptID, month: snap.month, generation: 1, history: snap.history
         )
+        #expect((try? result.get()) == nil)
+    }
+    draft.selectValues["是否法定假日"] = "非法"
+    #expect(throws: OvertimeValidationError.self) {
+        try OvertimeSerializer.serializeFormValues(draft: draft, schema: snap.schema, forForecast: false)
+    }
+    draft.startText = "2026-07-01 00:00:11"
+    draft.endText = "2026-07-01 00:00:59"
+    #expect(draft.day == "2026-07-01" && draft.parsedInterval == nil)
+    let items =
+        #"[{"componentName":"DDDateRangeField","props":{"label":["开始","结束"]}},{"componentName":"TextField","props":{"label":"备注","required":true}}]"#
+    let schema = try OvertimeResponse.formSchema(Data("{\"items\":\(items)}".utf8), fallbackProcessCode: "demo")
+    #expect(!schema.supportLevel.isFull && schema.reasonField == nil)
+}
+
+@Test func historyBoundaryAndDetailStatus() throws {
+    let detail = try loadOvertimeFixture("detail-applied.json")
+    for flag in ["TERMINATED", "CANCELED", "REVOKED", "REFUSED"] {
+        let cancelled = Data(
+            String(decoding: detail, as: UTF8.self).replacingOccurrences(of: "RUNNING", with: flag).utf8)
+        #expect(
+            OvertimeResponse.appliedDaysFromDetail(cancelled, fallbackInstanceID: "demo", fallbackStatus: "RUNNING")
+                .isEmpty)
+    }
+    let snap = try exampleConfirmation()
+    var history = OvertimeHistory(state: .verifiedEmpty)
+    history.boundaryRecords = OvertimeResponse.appliedDaysFromDetail(
+        detail, fallbackInstanceID: "demo", fallbackStatus: "RUNNING")
+    #expect(history.conflict(snap.draft) != nil)
+    #expect(history.notice(snap.draft) == nil)
+    #expect(OvertimeResponse.createdInstanceID(Data(#"{"id":"request-only"}"#.utf8)) == nil)
+    let malformed = Data(#"{"result":{"forecastSuccess":true,"workflowActivityRuleVOs":[null]}}"#.utf8)
+    #expect(throws: DingTalkError.self) { try OvertimeResponse.forecast(malformed) }
+}
+
+@Test func warningAndAccountMismatchNeverReachRunner() async throws {
+    let snap = try exampleConfirmation()
+    let account = try makeDemoAccount()
+    let runner = MockCommandRunner { _, _ in throw DingTalkError.timeout }
+    let service = OvertimeService(runner: runner)
+    var machine = OvertimeSubmissionStateMachine()
+    for state in [OvertimeHistory.State.partial, .unknown] {
+        let unverified = try machine.requestConfirmation(
+            draft: snap.draft, schema: snap.schema, forecast: snap.forecast,
+            rule: .fallback, account: account, deptID: snap.deptID, month: snap.month, generation: 1,
+            history: .init(state: state)
+        ).get()
+        await #expect(throws: OvertimeValidationError.confirmationRequired) {
+            _ = try await service.submitConfirmed(
+                for: account, processCode: snap.processCode, deptID: snap.deptID, confirmation: unverified)
+        }
+    }
+    let other = try #require(Account(id: "demo:other", organization: nil, name: nil))
+    await #expect(throws: OvertimeValidationError.confirmationRequired) {
+        _ = try await service.submitConfirmed(
+            for: other, processCode: snap.processCode, deptID: snap.deptID, confirmation: snap)
     }
     #expect(await runner.commands().isEmpty)
 }

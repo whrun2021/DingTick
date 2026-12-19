@@ -1,0 +1,15 @@
+{
+  "success": true,
+  "result": {
+    "hasMore": false,
+    "processInstanceList": [
+      {
+        "processInstanceId": "INST-DEMO-001",
+        "processInstanceTitle": "合成测试单",
+        "processInstanceResult": "",
+        "processInstanceStatus": "RUNNING",
+        "processInstanceCreateTime": 1781000000000
+      }
+    ]
+  }
+}

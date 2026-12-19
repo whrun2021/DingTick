@@ -7,13 +7,11 @@ import type {
   OvertimeForecast,
   OvertimeFormSchema,
   OvertimeSubmissionConfirmation,
-  OvertimeTemplate,
-  OvertimeTemplateDetailDto,
+  OvertimeHistory,
 } from "../types/overtime";
 import { buildMockState, normalizeManualTime, type MockScenario } from "./mockBridge";
 
-export const isTauriRuntime =
-  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+export const isTauriRuntime = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 export interface BridgeClient {
   getState: () => Promise<AppStateDto>;
@@ -188,10 +186,8 @@ export const bridge: BridgeClient = isTauriRuntime
       },
       refreshAttendance: (recheckBreaks = true) =>
         invoke<AppStateDto>("refresh_attendance", { recheckBreaks }),
-      discoverAccounts: (signIn) =>
-        invoke<AppStateDto>("discover_accounts", { signIn }),
-      bindAccount: (accountId) =>
-        invoke<AppStateDto>("bind_account", { accountId }),
+      discoverAccounts: (signIn) => invoke<AppStateDto>("discover_accounts", { signIn }),
+      bindAccount: (accountId) => invoke<AppStateDto>("bind_account", { accountId }),
       hideAccounts: () => invoke<AppStateDto>("hide_accounts"),
       setSkin: (skin) => invoke<AppStateDto>("set_skin", { skin }),
       setStartReminderLeadMinutes: (minutes) =>
@@ -226,13 +222,14 @@ export async function openStatistics() {
   popup.focus();
 }
 
+const previewAccepted: OvertimeHistory["records"] = [];
 let overtimePopup: Window | null = null;
 
 export async function openOvertime(day?: string) {
   if (isTauriRuntime) return invoke<void>("open_overtime", { day: day ?? null });
   const target = day ? `overtime.html?day=${encodeURIComponent(day)}` : "overtime.html";
   if (overtimePopup && !overtimePopup.closed) {
-    overtimePopup.location.href = target;
+    overtimePopup.postMessage({ overtimeDay: day }, window.location.origin);
     overtimePopup.focus();
     return;
   }
@@ -249,15 +246,19 @@ export async function openExternalUrl(url: string): Promise<void> {
   if (!url.toLowerCase().startsWith("https://") && !url.toLowerCase().startsWith("dingtalk://")) {
     throw new Error("仅允许打开 https:// 或 dingtalk:// 链接");
   }
-  window.open(url, "_blank", "noopener,noreferrer");
+  const popup = window.open("about:blank", "_blank");
+  if (!popup) throw new Error("窗口被拦截");
+  popup.opener = null;
+  popup.location.replace(url);
 }
 
 export async function loadOvertimeContext(
   accountId: string,
-  month: string
+  month: string,
+  processCode?: string
 ): Promise<OvertimeContextDto> {
   if (isTauriRuntime) {
-    return invoke<OvertimeContextDto>("overtime_load_context", { accountId, month });
+    return invoke<OvertimeContextDto>("overtime_load_context", { accountId, month, processCode });
   }
   // Browser preview synthetic mock (never uses real accounts)
   const day1 = `${month}-10`;
@@ -366,44 +367,45 @@ export async function loadOvertimeContext(
         },
         appliedRecord: {
           day: day1,
+          startMs: Date.parse(day1 + "T18:05:00+08:00"),
+          endMs: Date.parse(day1 + "T19:45:00+08:00"),
           instanceId: "INST-DEMO-001",
           status: "RUNNING",
           title: "示例加班单",
         },
       },
     ],
-    appliedByDay: {
-      [day1]: {
-        day: day1,
-        instanceId: "INST-DEMO-001",
-        status: "RUNNING",
-        title: "示例加班单",
-      },
+    history: {
+      state: "verifiedWithRecords",
+      historyTruncated: false,
+      records: [
+        ...previewAccepted,
+        {
+          day: day1,
+          instanceId: "INST-DEMO-001",
+          status: "RUNNING",
+          title: null,
+          startMs: Date.parse(day1 + "T18:05:00+08:00"),
+          endMs: Date.parse(day1 + "T19:45:00+08:00"),
+        },
+      ],
     },
-    dedupWarning: null,
+    generation: 1,
+    attendanceErrors: [],
     loadError: null,
   };
 }
 
-export async function overtimeSelectTemplate(
+export async function overtimeHistory(
   accountId: string,
-  template: OvertimeTemplate,
-  month: string
-): Promise<OvertimeTemplateDetailDto> {
-  if (isTauriRuntime) {
-    return invoke<OvertimeTemplateDetailDto>("overtime_select_template", {
-      accountId,
-      template,
-      month,
-    });
-  }
-  const ctx = await loadOvertimeContext(accountId, month);
-  return {
-    schema: ctx.schema,
-    appliedByDay: ctx.appliedByDay,
-    dedupWarning: ctx.dedupWarning,
-    loadError: ctx.loadError,
-  };
+  processCode: string,
+  generation: number,
+  month: string,
+  verify: boolean
+): Promise<OvertimeHistory> {
+  if (isTauriRuntime)
+    return invoke("overtime_history", { accountId, processCode, generation, month, verify });
+  return (await loadOvertimeContext(accountId, month)).history;
 }
 
 export async function overtimeForecast(
@@ -411,7 +413,8 @@ export async function overtimeForecast(
   processCode: string,
   deptId: string,
   draft: OvertimeDraft,
-  schema: OvertimeFormSchema
+  schema: OvertimeFormSchema,
+  generation: number
 ): Promise<OvertimeForecast> {
   if (isTauriRuntime) {
     return invoke<OvertimeForecast>("overtime_forecast", {
@@ -420,6 +423,7 @@ export async function overtimeForecast(
       deptId,
       draft,
       schema,
+      generation,
     });
   }
   return {
@@ -442,7 +446,8 @@ export async function overtimeSubmitConfirmed(
   accountId: string,
   processCode: string,
   deptId: string,
-  confirmation: OvertimeSubmissionConfirmation
+  confirmation: OvertimeSubmissionConfirmation,
+  warningsAcknowledged: boolean
 ): Promise<string | null> {
   if (isTauriRuntime) {
     return invoke<string | null>("overtime_submit_confirmed", {
@@ -450,7 +455,17 @@ export async function overtimeSubmitConfirmed(
       processCode,
       deptId,
       confirmation,
+      warningsAcknowledged,
     });
   }
-  return "INST-PREVIEW-MOCK";
+  const instanceId = crypto.randomUUID();
+  previewAccepted.push({
+    instanceId,
+    title: null,
+    status: "SUBMITTED",
+    day: confirmation.day,
+    startMs: Date.parse(confirmation.startText.replace(" ", "T") + ":00+08:00"),
+    endMs: Date.parse(confirmation.endText.replace(" ", "T") + ":00+08:00"),
+  });
+  return instanceId;
 }

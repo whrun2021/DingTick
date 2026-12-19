@@ -527,7 +527,7 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
           <button
             className="shrink-0 whitespace-nowrap cursor-pointer font-medium bg-orange-500/15 text-orange-600 dark:text-orange-400 hover:bg-orange-500/25 transition-all flex items-center"
             style={{ ...buttonStyle, gap: sc(5) }}
-            onClick={() => void openOvertime()}
+            onClick={() => void openOvertime(month)}
           >
             <MoonStar style={{ width: sc(13.5), height: sc(13.5) }} />
             加班申请

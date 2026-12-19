@@ -333,7 +333,7 @@ struct StatisticsPanel: View {
                 .fixedSize()
             }
             Button {
-                openOvertime(nil, days)
+                openOvertime(String(WorkClock.day(month.first).prefix(7)), days)
             } label: {
                 Label("加班申请", systemImage: "moon.stars.fill")
             }

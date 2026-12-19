@@ -7,6 +7,7 @@ final class OvertimeWindowController: NSObject, NSWindowDelegate {
     private static let minContentSize = NSSize(width: 780, height: 600)
     private static let defaultContentSize = NSSize(width: 880, height: 680)
 
+    private var navigation = 0
     private var window: NSWindow?
     private var hostingView: NSHostingView<OvertimeRoot>?
     weak var menuAnchor: NSView?
@@ -14,8 +15,9 @@ final class OvertimeWindowController: NSObject, NSWindowDelegate {
     func show(model: AppModel, initialDay: String? = nil, preloadedDays: [StatisticsDay] = []) {
         guard model.account != nil else { return }
         menuAnchor?.window?.orderOut(nil)
+        navigation += 1
         let root = OvertimeRoot(
-            model: model,
+            model: model, navigation: navigation, sourceAccount: model.account?.id,
             initialDay: initialDay,
             preloadedDays: preloadedDays,
             onClose: { [weak self] in
@@ -86,6 +88,8 @@ final class OvertimeWindowController: NSObject, NSWindowDelegate {
 
 private struct OvertimeRoot: View {
     let model: AppModel
+    let navigation: Int
+    let sourceAccount: String?
     let initialDay: String?
     let preloadedDays: [StatisticsDay]
     let onClose: () -> Void
@@ -94,14 +98,14 @@ private struct OvertimeRoot: View {
         if let account = model.account, let day = model.snapshot?.day,
            let today = WorkClock.date("00:00", on: day) {
             OvertimePanel(
-                model: model,
+                model: model, navigation: navigation,
                 account: account,
                 today: today,
                 initialDay: initialDay,
-                preloadedDays: preloadedDays,
+                preloadedDays: account.id == sourceAccount ? preloadedDays : [],
                 onClose: onClose
             )
-            .id("\(account.id)-\(day)-\(initialDay ?? "")")
+            .id(account.id)
         } else {
             ContentUnavailableView("请先在菜单栏连接钉钉", systemImage: "person.crop.circle")
         }

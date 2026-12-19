@@ -34,6 +34,8 @@ export interface OvertimeDurationBreakdown {
 }
 
 export interface AppliedOvertimeRecord {
+  startMs: number;
+  endMs: number;
   day: string;
   instanceId: string;
   status: string;
@@ -116,7 +118,27 @@ export interface OvertimeForecast {
   hasRequiredSelfSelect: boolean;
 }
 
+export interface OvertimeHistory {
+  state: "verifiedEmpty" | "verifiedWithRecords" | "partial" | "unknown";
+  records: AppliedOvertimeRecord[];
+  boundaryRecords?: AppliedOvertimeRecord[];
+  historyTruncated: boolean;
+}
+
+export interface SubmissionContext {
+  accountId: string;
+  corpId: string;
+  deptId: string;
+  generation: number;
+  month: string;
+  history: OvertimeHistory;
+}
+
 export interface OvertimeSubmissionConfirmation {
+  context: SubmissionContext;
+  schema: OvertimeFormSchema;
+  draft: OvertimeDraft;
+  forecast: OvertimeForecast;
   day: string;
   startText: string;
   endText: string;
@@ -133,14 +155,8 @@ export interface OvertimeContextDto {
   selectedProcessCode: string | null;
   schema: OvertimeFormSchema | null;
   candidates: OvertimeCandidate[];
-  appliedByDay: Record<string, AppliedOvertimeRecord>;
-  dedupWarning: string | null;
-  loadError: string | null;
-}
-
-export interface OvertimeTemplateDetailDto {
-  schema: OvertimeFormSchema | null;
-  appliedByDay: Record<string, AppliedOvertimeRecord>;
-  dedupWarning: string | null;
+  history: OvertimeHistory;
+  generation: number;
+  attendanceErrors: string[];
   loadError: string | null;
 }

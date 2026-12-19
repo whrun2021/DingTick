@@ -2,8 +2,8 @@ use dingtick_windows_lib::core::clock;
 use dingtick_windows_lib::core::model::{Account, DingTalkError, Punch, Schedule, Shift, Snapshot};
 use dingtick_windows_lib::core::overtime::{
     self, OvertimeCandidate, OvertimeDraft, OvertimeDurationRule, OvertimeRule, OvertimeRuleSource,
-    OvertimeSubmissionState, OvertimeSubmissionStateMachine, OvertimeTemplate,
-    OvertimeTemplateSource, OvertimeValidationError, FORECAST_PLACEHOLDER_REASON,
+    OvertimeSubmissionState, OvertimeSubmissionStateMachine, OvertimeTemplate, OvertimeTemplateSource,
+    OvertimeValidationError, FORECAST_PLACEHOLDER_REASON,
 };
 use dingtick_windows_lib::core::statistics::StatisticsDay;
 use dingtick_windows_lib::dingtalk::overtime::{CommandRunner, OvertimeService};
@@ -152,7 +152,10 @@ async fn dept_id_extraction_and_fallbacks() {
     assert_eq!(service.fetch_dept_id(&account).await, "77701");
 
     let (fail_runner, _) = MockRunner::new(|_| Err(DingTalkError::CommandFailed));
-    assert_eq!(OvertimeService::new(fail_runner).fetch_dept_id(&account).await, "-1");
+    assert_eq!(
+        OvertimeService::new(fail_runner).fetch_dept_id(&account).await,
+        ""
+    );
 }
 
 #[tokio::test]
@@ -281,9 +284,15 @@ fn classic_and_degraded_schemas_and_table_serialization() {
     draft.reason = "版本发布保障".into();
     let submit_json = overtime::serialize_form_values(&draft, &classic, false).unwrap();
     let submit_map: BTreeMap<String, String> = serde_json::from_str(&submit_json).unwrap();
-    assert_eq!(submit_map.get("加班原因").map(String::as_str), Some("版本发布保障"));
+    assert_eq!(
+        submit_map.get("加班原因").map(String::as_str),
+        Some("版本发布保障")
+    );
     assert_eq!(submit_map.get("是否法定假日").map(String::as_str), Some("否"));
-    assert_eq!(submit_map.get("加班核算方式").map(String::as_str), Some("申请调休"));
+    assert_eq!(
+        submit_map.get("加班核算方式").map(String::as_str),
+        Some("申请调休")
+    );
 }
 
 #[tokio::test]
@@ -300,8 +309,7 @@ async fn forecast_self_select_and_mock_create_instance_state_machine() {
     assert!(!forecast_ok.has_required_self_select);
     assert_eq!(forecast_ok.nodes.len(), 2);
 
-    let forecast_self =
-        overtime::parse_forecast(&load_fixture("forecast-self-select.json")).unwrap();
+    let forecast_self = overtime::parse_forecast(&load_fixture("forecast-self-select.json")).unwrap();
     assert!(forecast_self.has_required_self_select);
 
     let mut select_values = BTreeMap::new();
@@ -326,7 +334,8 @@ async fn forecast_self_select_and_mock_create_instance_state_machine() {
             &draft,
             &classic,
             Some(&forecast_self),
-            &OvertimeDurationRule::default()
+            &OvertimeDurationRule::default(),
+            demo_context()
         ),
         Err(OvertimeValidationError::RequiredSelfSelectNotSupported)
     );
@@ -337,6 +346,7 @@ async fn forecast_self_select_and_mock_create_instance_state_machine() {
             &classic,
             Some(&forecast_ok),
             &OvertimeDurationRule::default(),
+            demo_context(),
         )
         .unwrap();
     draft.reason = "故障排查与修复".into();
@@ -352,6 +362,7 @@ async fn forecast_self_select_and_mock_create_instance_state_machine() {
             &classic,
             Some(&forecast_ok),
             &OvertimeDurationRule::default(),
+            demo_context(),
         )
         .unwrap();
     let confirmed = machine.begin_submit().unwrap();
@@ -368,10 +379,14 @@ async fn forecast_self_select_and_mock_create_instance_state_machine() {
     });
     let service = OvertimeService::new(runner);
     let created = service
-        .submit_confirmed(&account, "PROC-DEMO-OT-CLASSIC", "900101", &confirmed)
+        .submit_confirmed(&account, "PROC-DEMO-OT-CLASSIC", "900101", &confirmed, false)
         .await
         .unwrap();
     assert_eq!(created.as_deref(), Some("INST-MOCK-888"));
+    assert!(service
+        .submit_confirmed(&account, "PROC-DEMO-OT-CLASSIC", "900101", &confirmed, false)
+        .await
+        .is_err());
     machine.mark_succeeded(created);
     assert_eq!(
         machine.state(),
@@ -406,7 +421,7 @@ async fn dedup_extraction_external_url_security_and_candidates() {
 
     // Non-blocking dedup failure
     let (timeout_runner, _) = MockRunner::new(|_| Err(DingTalkError::Timeout));
-    let (by_day, warning) = OvertimeService::new(timeout_runner)
+    let history = OvertimeService::new(timeout_runner)
         .fetch_applied_records(
             &account,
             "PROC-DEMO-OT-CLASSIC",
@@ -414,8 +429,8 @@ async fn dedup_extraction_external_url_security_and_candidates() {
             "2026-06-30T23:59:59+08:00",
         )
         .await;
-    assert!(by_day.is_empty());
-    assert!(warning.is_some());
+    assert!(history.records.is_empty());
+    assert!(!history.complete());
 
     // AppLink and external URL scheme validation
     let link = overtime::build_app_link("corp_demo", "PROC-DEMO-OT-CLASSIC").unwrap();
@@ -424,7 +439,10 @@ async fn dedup_extraction_external_url_security_and_candidates() {
         "https://applink.dingtalk.com/approval/create?corpId=corp_demo&processCode=PROC-DEMO-OT-CLASSIC"
     );
     assert!(overtime::validate_external_url(&link).is_ok());
-    assert!(overtime::validate_external_url("dingtalk://dingtalkclient/page/link?url=https%3A%2F%2Fexample.com").is_ok());
+    assert!(overtime::validate_external_url(
+        "dingtalk://dingtalkclient/page/link?url=https%3A%2F%2Fexample.com"
+    )
+    .is_ok());
     assert!(overtime::validate_external_url("http://insecure.example.com").is_err());
     assert!(overtime::validate_external_url("file:///C:/Windows/System32/cmd.exe").is_err());
     assert!(overtime::validate_external_url("javascript:alert(1)").is_err());
@@ -531,7 +549,8 @@ fn forecast_multi_approver_allowed_multi_is_not_self_select() {
           }
         ]
       }
-    }"#.as_bytes();
+    }"#
+    .as_bytes();
     let fc = overtime::parse_forecast(payload).unwrap();
     assert!(fc.success);
     assert!(!fc.has_required_self_select);
@@ -589,6 +608,10 @@ async fn dedup_skips_text_fields_and_submit_lock_and_placeholder_guards() {
     let (runner, cmds) = MockRunner::new(|_| Ok(b"{}".to_vec()));
     let service = OvertimeService::new(runner);
     let bad_confirm = OvertimeSubmissionConfirmation {
+        context: demo_context(),
+        schema: classic_schema(),
+        forecast: good_preview(),
+        draft: demo_draft(),
         day: "2026-06-10".into(),
         start_text: "2026-06-10 18:05".into(),
         end_text: "2026-06-10 19:45".into(),
@@ -598,7 +621,7 @@ async fn dedup_skips_text_fields_and_submit_lock_and_placeholder_guards() {
         summary_text: String::new(),
     };
     assert!(service
-        .submit_confirmed(&account, "PROC-DEMO-OT-CLASSIC", "900101", &bad_confirm)
+        .submit_confirmed(&account, "PROC-DEMO-OT-CLASSIC", "900101", &bad_confirm, false)
         .await
         .is_err());
     assert!(cmds.lock().unwrap().is_empty());
@@ -608,8 +631,222 @@ async fn dedup_skips_text_fields_and_submit_lock_and_placeholder_guards() {
         ..bad_confirm
     };
     assert!(service
-        .submit_confirmed(&account, "PROC-DEMO-OT-CLASSIC", "900101", &empty_reason_in_json)
+        .submit_confirmed(
+            &account,
+            "PROC-DEMO-OT-CLASSIC",
+            "900101",
+            &empty_reason_in_json,
+            false
+        )
         .await
         .is_err());
+    assert!(cmds.lock().unwrap().is_empty());
+}
+
+fn demo_context() -> overtime::SubmissionContext {
+    overtime::SubmissionContext {
+        account_id: demo_account().id,
+        corp_id: "corp_demo".into(),
+        dept_id: "900101".into(),
+        month: "2026-06".into(),
+        generation: 1,
+        history: overtime::OvertimeHistory {
+            state: overtime::HistoryState::VerifiedEmpty,
+            ..Default::default()
+        },
+    }
+}
+fn classic_schema() -> overtime::OvertimeFormSchema {
+    overtime::parse_form_schema(&load_fixture("schema-classic.json"), "demo", "demo").unwrap()
+}
+fn good_preview() -> overtime::OvertimeForecast {
+    overtime::parse_forecast(&load_fixture("forecast-ok.json")).unwrap()
+}
+fn demo_draft() -> OvertimeDraft {
+    OvertimeDraft {
+        day: "2026-06-10".into(),
+        start_text: "2026-06-10 18:05".into(),
+        end_text: "2026-06-10 19:45".into(),
+        select_values: classic_schema().default_select_values(&Default::default(), false),
+        extra_text_values: BTreeMap::new(),
+        reason: "正常理由".into(),
+    }
+}
+fn confirmation() -> overtime::OvertimeSubmissionConfirmation {
+    OvertimeSubmissionStateMachine::default()
+        .request_confirmation(
+            &demo_draft(),
+            &classic_schema(),
+            Some(&good_preview()),
+            &Default::default(),
+            demo_context(),
+        )
+        .unwrap()
+}
+#[tokio::test]
+async fn pages_intervals_and_truncation() {
+    for truncated in [false, true] {
+        let (runner, cmds) = MockRunner::new(move |args| {
+            if args.iter().any(|a| a == "detail") {
+                return Ok(load_fixture(if args.iter().any(|a| a == "INST-DEMO-001") {
+                    "detail-applied.json"
+                } else {
+                    "detail-multiple.json"
+                }));
+            }
+            Ok(load_fixture(if truncated || args.iter().any(|a| a == "0") {
+                "list-initiated.json"
+            } else {
+                "list-last.json"
+            }))
+        });
+        let history = OvertimeService::new(runner)
+            .fetch_applied_records(
+                &demo_account(),
+                "demo",
+                "2026-06-01T00:00:00+08:00",
+                "2026-06-30T23:59:59+08:00",
+            )
+            .await;
+        assert_eq!(history.history_truncated, truncated);
+        assert_eq!(history.records.len(), 3);
+        assert!(history.records.iter().all(|r| r.day == "2026-06-10"));
+        assert_eq!(cmds.lock().unwrap().len(), if truncated { 7 } else { 4 });
+        let mut draft = demo_draft();
+        assert!(history.records.iter().any(|r| r.overlaps(&draft)));
+        draft.start_text = "2026-06-10 19:45".into();
+        draft.end_text = "2026-06-10 20:05".into();
+        assert!(!history.records.iter().any(|r| r.overlaps(&draft)));
+    }
+    assert!(overtime::history_page(b"{").is_none());
+    assert!(
+        overtime::history_detail(&load_fixture("detail-malformed.json"), "demo", "RUNNING")
+            .unwrap()
+            .1
+    );
+}
+#[tokio::test]
+async fn reject_tampering_and_lock_unconfirmed_result() {
+    let (runner, cmds) = MockRunner::new(|args| {
+        if args.iter().any(|a| a == "list-initiated") {
+            Ok(br#"{"result":{"processInstanceList":[],"hasMore":false}}"#.to_vec())
+        } else {
+            Err(DingTalkError::Timeout)
+        }
+    });
+    let svc = OvertimeService::new(runner);
+    let mut snap = confirmation();
+    let acct = demo_account();
+    let code = classic_schema().process_code;
+    for bad in [
+        "null",
+        "{}",
+        r#"{"加班原因":null}"#,
+        r#"{"加班原因":"正常理由","明细":"[[]]"}"#,
+    ] {
+        snap.form_values_json = bad.into();
+        assert!(svc
+            .submit_confirmed(&acct, &code, "900101", &snap, false)
+            .await
+            .is_err());
+    }
+    assert!(cmds.lock().unwrap().is_empty());
+    let snap = confirmation();
+    assert_eq!(
+        svc.submit_confirmed(&acct, &code, "900101", &snap, false)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(svc
+        .submit_confirmed(&acct, &code, "900101", &snap, false)
+        .await
+        .is_err());
+    for verify in [false, true] {
+        let h = svc
+            .history(
+                &acct,
+                &code,
+                "2026-06-01T00:00:00+08:00",
+                "2026-06-30T23:59:59+08:00",
+                verify,
+            )
+            .await;
+        assert_eq!(h.records.is_empty(), verify);
+    }
+}
+#[test]
+fn strict_schema_preview_and_time() {
+    let mut draft = demo_draft();
+    draft.end_text = "2026-06-10 18:05:59".into();
+    assert!(draft.parsed_interval().is_none());
+    assert!(
+        !overtime::parse_forecast(br#"{"result":{"workflowActivityRuleVOs":[{}]}}"#)
+            .unwrap()
+            .success
+    );
+    let schema = classic_schema();
+    assert!(OvertimeSubmissionStateMachine::default()
+        .request_confirmation(&demo_draft(), &schema, None, &Default::default(), demo_context())
+        .is_err());
+    for component in ["TextField", "DDDateRangeField"] {
+        let obj = serde_json::json!({"items":[{"componentName":"DDDateRangeField","props":{"label":["开始","结束"]}},{"componentName":component,"props":{"label":"备注","required":true}}]});
+        assert!(
+            !overtime::parse_form_schema(&serde_json::to_vec(&obj).unwrap(), "demo", "demo")
+                .unwrap()
+                .is_full_support
+        );
+    }
+    let mut draft = demo_draft();
+    draft.reason = "a\"b\\c".into();
+    let payload = overtime::serialize_form_values(&draft, &schema, false).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&payload).unwrap()["加班原因"],
+        draft.reason
+    );
+    draft.select_values.insert("是否法定假日".into(), "无效".into());
+    assert!(overtime::serialize_form_values(&draft, &schema, false).is_err());
+}
+
+#[test]
+fn boundary_and_detail_status() {
+    let raw = String::from_utf8(load_fixture("detail-applied.json")).unwrap();
+    for flag in ["TERMINATED", "CANCELED", "REVOKED", "REFUSED"] {
+        assert!(overtime::parse_applied_days_from_detail(
+            raw.replace("RUNNING", flag).as_bytes(),
+            "demo",
+            "RUNNING"
+        )
+        .is_empty());
+    }
+    let mut h = demo_context().history;
+    h.boundary_records = overtime::parse_applied_days_from_detail(raw.as_bytes(), "demo", "RUNNING");
+    assert!(h.overlaps(&demo_draft()));
+    assert!(!h.needs_confirmation(&demo_draft().day));
+    assert!(overtime::parse_created_instance_id(br#"{"id":"request-only"}"#).is_none());
+    assert!(overtime::parse_forecast(
+        br#"{"result":{"forecastSuccess":true,"workflowActivityRuleVOs":[null]}}"#
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn mismatched_context_and_missing_ack_never_reach_runner() {
+    let (runner, cmds) = MockRunner::new(|_| Err(DingTalkError::Timeout));
+    let svc = OvertimeService::new(runner);
+    let mut snap = confirmation();
+    let account = demo_account();
+    let code = snap.schema.process_code.clone();
+    assert!(svc
+        .submit_confirmed(&account, "other", "900101", &snap, false)
+        .await
+        .is_err());
+    for state in [overtime::HistoryState::Partial, overtime::HistoryState::Unknown] {
+        snap.context.history.state = state;
+        assert!(svc
+            .submit_confirmed(&account, &code, "900101", &snap, false)
+            .await
+            .is_err());
+    }
     assert!(cmds.lock().unwrap().is_empty());
 }

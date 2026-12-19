@@ -1,6 +1,63 @@
 import Foundation
 
+private actor SubmissionLedger {
+    struct Entry {
+        let record: AppliedOvertimeRecord
+        let since: Date
+    }
+    var entries: [String: [Entry]] = [:]
+
+    func reserve(_ key: String, _ confirmation: OvertimeSubmissionConfirmation) throws -> Entry {
+        guard let interval = confirmation.draft.parsedInterval else { throw OvertimeValidationError.invalidTimeRange }
+        if let existing = entries[key]?.first(where: { $0.record.overlaps(confirmation.draft) }) {
+            throw OvertimeValidationError.blocked("与在途或已受理时段重叠：" + existing.record.label)
+        }
+        let entry = Entry(
+            record: AppliedOvertimeRecord(
+                start: interval.start, end: interval.end,
+                instanceID: UUID().uuidString, status: "SENDING"), since: Date())
+        entries[key, default: []].append(entry)
+        return entry
+    }
+
+    func finish(_ key: String, _ entry: Entry, id: String?) {
+        entries[key]?.removeAll { $0.record == entry.record }
+        let record = AppliedOvertimeRecord(
+            start: entry.record.start, end: entry.record.end,
+            instanceID: id ?? entry.record.instanceID, status: id == nil ? "PENDING" : "SUBMITTED")
+        entries[key, default: []].append(Entry(record: record, since: entry.since))
+    }
+
+    func pending(_ key: String, month: String) -> [Entry] {
+        (entries[key] ?? []).filter { $0.record.status == "PENDING" && $0.record.day.hasPrefix(month) }
+    }
+
+    func merge(_ key: String, history: OvertimeHistory, verified: [Entry]) -> OvertimeHistory {
+        var result = history
+        // A verified match remains protected even if the next list response lags.
+        for entry in verified {
+            guard entries[key]?.contains(where: { $0.record == entry.record }) == true else { continue }
+            entries[key]?.removeAll { $0.record == entry.record }
+            if let match = history.records.first(where: { $0.start == entry.record.start && $0.end == entry.record.end }
+            ) {
+                let accepted = AppliedOvertimeRecord(
+                    start: match.start, end: match.end, instanceID: match.instanceID, status: "SUBMITTED")
+                entries[key, default: []].append(Entry(record: accepted, since: entry.since))
+            }
+        }
+        for entry in entries[key] ?? [] {
+            result.records.removeAll {
+                $0.instanceID == entry.record.instanceID && $0.start == entry.record.start && $0.end == entry.record.end
+            }
+            result.records.insert(entry.record, at: 0)
+        }
+        if result.state == .verifiedEmpty && !result.records.isEmpty { result.state = .verifiedWithRecords }
+        return result
+    }
+}
+
 public struct OvertimeService: Sendable {
+    private let ledger = SubmissionLedger()
     private let runner: any DingTalkCommandRunner
 
     public init(runner: any DingTalkCommandRunner = DingTalk()) {
@@ -31,7 +88,7 @@ public struct OvertimeService: Sendable {
            let dept = OvertimeResponse.deptID(data) {
             return dept
         }
-        return "-1"
+        return ""
     }
 
     public func discoverTemplates(for account: Account) async throws -> [OvertimeTemplate] {
@@ -71,52 +128,77 @@ public struct OvertimeService: Sendable {
         for account: Account,
         processCode: String,
         monthStartISO: String,
-        monthEndISO: String
-    ) async -> (records: [String: AppliedOvertimeRecord], warning: String?) {
-        do {
-            let listData = try await runProfile(
-                [
-                    "oa", "approval", "list-initiated",
-                    "--process-code", processCode,
-                    "--start", monthStartISO,
-                    "--end", monthEndISO,
-                    "--cursor", "0",
-                    "--limit", "20",
-                ],
-                account: account,
-                timeout: 15
-            )
-            let instances = OvertimeResponse.initiatedInstances(listData)
-            guard !instances.isEmpty else { return ([:], nil) }
-
-            var byDay: [String: AppliedOvertimeRecord] = [:]
-            var detailFailures = 0
-            for item in instances {
-                do {
-                    let detailData = try await runProfile(
-                        ["oa", "approval", "detail", "--instance-id", item.instanceID],
-                        account: account,
-                        timeout: 12
-                    )
-                    let records = OvertimeResponse.appliedDaysFromDetail(
-                        detailData,
-                        fallbackInstanceID: item.instanceID,
-                        fallbackStatus: item.status
-                    )
-                    for record in records where byDay[record.day] == nil {
-                        byDay[record.day] = record
-                    }
-                } catch {
-                    detailFailures += 1
-                }
-            }
-            let warning = detailFailures > 0
-                ? "部分历史加班单详情未能读取，防重标记可能不完整。"
-                : nil
-            return (byDay, warning)
-        } catch {
-            return ([:], "本月已提交单据防重检查暂不可用（不影响填写）。")
+        monthEndISO: String,
+        verifyPending: Bool = false
+    ) async -> OvertimeHistory {
+        let key = account.id + "|" + processCode
+        let month = String(monthStartISO.prefix(7))
+        let pending = verifyPending ? await ledger.pending(key, month: month) : []
+        guard let start = WorkClock.parseAbsolute(monthStartISO), let end = WorkClock.parseAbsolute(monthEndISO) else {
+            return await ledger.merge(key, history: .init(), verified: [])
         }
+        let tomorrow = Date().addingTimeInterval(86400)
+        let through = min(tomorrow, end.addingTimeInterval(35 * 86400))
+        var windows = [(start, through)]
+        // A late submission can be created long after the overtime month.
+        if let since = pending.map(\.since).min(), through < Date() {
+            windows.append((max(through, since.addingTimeInterval(-86400)), tomorrow))
+        }
+        var records = [AppliedOvertimeRecord]()
+        var failed = false, truncated = false, listed = false
+        var seen = Set<String>()
+        let iso = ISO8601DateFormatter()
+        iso.timeZone = WorkClock.calendar.timeZone
+        for (lower, upper) in windows {
+            var from = lower
+            while from < upper && !truncated && !Task.isCancelled {
+                let to = min(upper, from.addingTimeInterval(119 * 86400))
+                var cursor = "0"
+                for index in 0..<5 {
+                    do {
+                        let data = try await runProfile(
+                            [
+                                "oa", "approval", "list-initiated", "--process-code", processCode,
+                                "--start", iso.string(from: from), "--end", iso.string(from: to), "--cursor", cursor,
+                                "--limit", "20",
+                            ],
+                            account: account, timeout: 15)
+                        guard let page = OvertimeResponse.page(data) else { failed = true; break }
+                        listed = true
+                        failed = failed || page.incomplete
+                        for item in page.items where seen.insert(item.instanceID).inserted {
+                            if Task.isCancelled { failed = true; break }
+                            guard
+                                let raw = try? await runProfile(
+                                    ["oa", "approval", "detail", "--instance-id", item.instanceID],
+                                    account: account, timeout: 12),
+                                let detail = OvertimeResponse.detail(raw, id: item.instanceID, status: item.status)
+                            else { failed = true; continue }
+                            failed = failed || detail.incomplete
+                            records += detail.records
+                        }
+                        if !page.more { break }
+                        if index == 4 { truncated = true }
+                        cursor = page.cursor ?? String((index + 1) * 20)
+                    } catch { failed = true; break }
+                }
+                from = to
+            }
+        }
+        let matching = records.filter { $0.day.hasPrefix(month) }
+        let state: OvertimeHistory.State
+        if truncated {
+            state = .partial
+        } else if !listed || Task.isCancelled || (failed && records.isEmpty) {
+            state = .unknown
+        } else if failed {
+            state = .partial
+        } else {
+            state = matching.isEmpty ? .verifiedEmpty : .verifiedWithRecords
+        }
+        var history = OvertimeHistory(state: state, records: matching, historyTruncated: truncated)
+        history.boundaryRecords = records.filter { !$0.day.hasPrefix(month) && $0.end > start }
+        return await ledger.merge(key, history: history, verified: history.warning == nil ? pending : [])
     }
 
     public func forecastProcess(
@@ -149,38 +231,35 @@ public struct OvertimeService: Sendable {
         for account: Account,
         processCode: String,
         deptID: String,
-        confirmation: OvertimeSubmissionConfirmation
+        confirmation: OvertimeSubmissionConfirmation, warningsAcknowledged: Bool = false
     ) async throws -> String? {
-        let trimmedReason = confirmation.reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedReason.isEmpty,
-              !trimmedReason.contains(OvertimeSerializer.forecastPlaceholderReason) else {
-            throw OvertimeValidationError.emptyReason
+        guard confirmation.accountID == account.id, confirmation.corpID == account.corpID,
+            confirmation.processCode == processCode, !processCode.isEmpty,
+            confirmation.deptID == deptID, !deptID.isEmpty, deptID != "-1",
+            confirmation.forecast.success, !confirmation.forecast.hasRequiredSelfSelect,
+            confirmation.draft.reason.trimmingCharacters(in: .whitespacesAndNewlines) == confirmation.reason,
+            confirmation.draft.day == confirmation.day,
+            confirmation.draft.startText == confirmation.startText, confirmation.draft.endText == confirmation.endText
+        else { throw OvertimeValidationError.confirmationRequired }
+        if let conflict = confirmation.history.conflict(confirmation.draft) {
+            throw OvertimeValidationError.blocked(conflict)
         }
-        guard let payloadData = confirmation.formValuesJSON.data(using: .utf8),
-              let payloadMap = try? JSONSerialization.jsonObject(with: payloadData) as? [String: String] else {
-            throw OvertimeValidationError.serializationFailed
+        guard warningsAcknowledged || confirmation.history.notice(confirmation.draft) == nil else {
+            throw OvertimeValidationError.confirmationRequired
         }
-        for (key, value) in payloadMap {
-            let trimmedVal = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmedVal.contains(OvertimeSerializer.forecastPlaceholderReason) {
-                throw OvertimeValidationError.emptyReason
-            }
-            if (key.contains("原因") || key.contains("事由")) && trimmedVal.isEmpty {
-                throw OvertimeValidationError.emptyReason
-            }
-        }
-        let data = try await runProfile(
+        let rebuilt = try OvertimeSerializer.serializeFormValues(
+            draft: confirmation.draft, schema: confirmation.schema, forForecast: false)
+        guard rebuilt == confirmation.formValuesJSON else { throw OvertimeValidationError.serializationFailed }
+        let key = account.id + "|" + processCode
+        let entry = try await ledger.reserve(key, confirmation)
+        let data = try? await runProfile(
             [
-                "oa", "approval", "create-instance",
-                "--process-code", processCode,
-                "--dept-id", deptID,
-                "--form-values", confirmation.formValuesJSON,
-                "--yes",
-            ],
-            account: account,
-            timeout: 30
-        )
-        return OvertimeResponse.createdInstanceID(data)
+                "oa", "approval", "create-instance", "--process-code", processCode,
+                "--dept-id", deptID, "--form-values", rebuilt, "--yes",
+            ], account: account, timeout: 30)
+        let id = data.flatMap(OvertimeResponse.createdInstanceID)
+        await ledger.finish(key, entry, id: id)
+        return id
     }
 
     private func runProfile(

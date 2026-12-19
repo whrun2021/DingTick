@@ -1,5 +1,7 @@
 import type {
   OvertimeCandidate,
+  OvertimeHistory,
+  SubmissionContext,
   OvertimeDraft,
   OvertimeDurationBreakdown,
   OvertimeDurationRule,
@@ -30,11 +32,7 @@ export function parseBeijingDateTime(raw: string): number | null {
   }
   const utcMs = Date.UTC(year, month - 1, day, hour, minute, second) - BEIJING_OFFSET_MS;
   const check = new Date(utcMs + BEIJING_OFFSET_MS);
-  if (
-    check.getUTCFullYear() !== year ||
-    check.getUTCMonth() + 1 !== month ||
-    check.getUTCDate() !== day
-  ) {
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() + 1 !== month || check.getUTCDate() !== day) {
     return null;
   }
   return Math.floor(utcMs / 60_000) * 60_000;
@@ -68,7 +66,7 @@ export function calculateOvertimeDuration(
 ): OvertimeDurationBreakdown | null {
   const startMs = parseBeijingDateTime(startText);
   const endMs = parseBeijingDateTime(endText);
-  if (startMs === null || endMs === null || endMs <= startMs) {
+  if (startMs === null || endMs === null || endMs <= startMs || endMs - startMs > 31 * 86_400_000) {
     return null;
   }
 
@@ -80,8 +78,7 @@ export function calculateOvertimeDuration(
   const endMidnight = parseBeijingDateTime(`${beijingDay(endMs)} 00:00`);
   if (startMidnight !== null && endMidnight !== null) {
     let cursorMs = startMidnight - 86_400_000;
-    let steps = 0;
-    while (cursorMs <= endMidnight && steps < 10) {
+    while (cursorMs <= endMidnight) {
       const dayKey = beijingDay(cursorMs);
       for (const frame of rule.skipTimeByFrames) {
         const fs = parseBeijingDateTime(`${dayKey} ${frame.startTime}`);
@@ -93,7 +90,6 @@ export function calculateOvertimeDuration(
         }
       }
       cursorMs += 86_400_000;
-      steps += 1;
     }
   }
 
@@ -106,7 +102,9 @@ export function calculateOvertimeDuration(
     const ce = Math.min(endMs, item.end);
     if (ce > cs) {
       skippedMs += ce - cs;
-      if (!deductedFrames.some((f) => f.startTime === item.frame.startTime && f.endTime === item.frame.endTime)) {
+      if (
+        !deductedFrames.some((f) => f.startTime === item.frame.startTime && f.endTime === item.frame.endTime)
+      ) {
         deductedFrames.push(item.frame);
       }
     }
@@ -218,7 +216,7 @@ export function serializeOvertimeFormValues(
   }
   const startMs = parseBeijingDateTime(draft.startText);
   const endMs = parseBeijingDateTime(draft.endText);
-  if (startMs === null || endMs === null || endMs <= startMs) {
+  if (startMs === null || endMs === null || endMs <= startMs || endMs - startMs > 31 * 86_400_000) {
     return {
       ok: false,
       error: "请检查加班起止时间（格式 yyyy-MM-dd HH:mm，且结束时间须晚于开始时间）。",
@@ -244,12 +242,14 @@ export function serializeOvertimeFormValues(
         return { ok: false, error: `请填写必填项「${field.label}」。` };
       }
     } else {
+      if (!field.options.includes(val)) return { ok: false, error: "请选择有效的" + field.label };
       map[field.label] = val;
     }
   }
 
   const trimmedReason = draft.reason.trim();
-  const reasonLabel = schema.reasonField?.label ?? "加班原因";
+  if (!schema.reasonField) return { ok: false, error: "模板缺少明确的加班原因字段" };
+  const reasonLabel = schema.reasonField.label;
   if (!trimmedReason) {
     if (forForecast) {
       map[reasonLabel] = FORECAST_PLACEHOLDER_REASON;
@@ -271,6 +271,9 @@ export function serializeOvertimeFormValues(
     }
   }
 
+  if (!forForecast && Object.values(map).some((v) => v.includes(FORECAST_PLACEHOLDER_REASON))) {
+    return { ok: false, error: "请替换预演占位内容" };
+  }
   const sorted: Record<string, string> = {};
   for (const key of Object.keys(map).sort()) {
     sorted[key] = map[key];
@@ -285,10 +288,7 @@ export function buildDingTalkAppLink(corpId: string, processCode: string): strin
   return `https://applink.dingtalk.com/approval/create?corpId=${encodeURIComponent(corp)}&processCode=${encodeURIComponent(code)}`;
 }
 
-export function resolveOpenDingTalkUrl(
-  accountId: string,
-  template: OvertimeTemplate | null
-): string | null {
+export function resolveOpenDingTalkUrl(accountId: string, template: OvertimeTemplate | null): string | null {
   const raw = template?.submitUrl?.trim();
   if (raw && (raw.toLowerCase().startsWith("https://") || raw.toLowerCase().startsWith("dingtalk://"))) {
     return raw;
@@ -306,7 +306,7 @@ export function formatOvertimeSummary(
 ): string {
   const lines: string[] = [];
   if (templateName) lines.push(`审批表单：${templateName}`);
-  lines.push(`加班日期：${draft.day}`);
+  lines.push(`加班日期：${syncDay(draft).day}`);
   lines.push(`加班时间：${draft.startText} 至 ${draft.endText}`);
   if (breakdown) {
     let detail = `原始 ${breakdown.rawMinutes} 分钟`;
@@ -320,9 +320,56 @@ export function formatOvertimeSummary(
       if (val) lines.push(`${field.label}：${val}`);
     }
   }
+  for (const [label, value] of Object.entries(draft.extraTextValues))
+    if (value.trim()) lines.push(label + "：" + value);
   const trimmed = draft.reason.trim();
   lines.push(`加班原因：${trimmed || "（待填写）"}`);
   return lines.join("\n");
+}
+
+export function syncDay(draft: OvertimeDraft, normalize = false): OvertimeDraft {
+  const a = parseBeijingDateTime(draft.startText),
+    b = parseBeijingDateTime(draft.endText);
+  return {
+    ...draft,
+    day: a === null ? "" : beijingDay(a),
+    startText: normalize && a !== null ? formatBeijingDateTime(a) : draft.startText,
+    endText: normalize && b !== null ? formatBeijingDateTime(b) : draft.endText,
+  };
+}
+
+export function draftRule(draft: OvertimeDraft, rule: OvertimeRule) {
+  return Object.entries(draft.selectValues).some(([k, v]) => k.includes("假日") && v === "是")
+    ? rule.holiday
+    : rule.workDay;
+}
+
+export function hasEdits(draft: OvertimeDraft) {
+  return !!draft.reason || Object.values(draft.extraTextValues).some(Boolean);
+}
+
+export function historyReview(history: OvertimeHistory, draft: OvertimeDraft) {
+  const start = parseBeijingDateTime(draft.startText),
+    end = parseBeijingDateTime(draft.endText);
+  const overlap = history.records
+    .concat(history.boundaryRecords ?? [])
+    .filter((r) => start !== null && end !== null && start < r.endMs && r.startMs < end);
+  const same = history.records.filter((r) => r.day === draft.day);
+  const periods = (rows: OvertimeHistory["records"]) =>
+    rows.map((r) => formatBeijingDateTime(r.startMs) + " – " + formatBeijingDateTime(r.endMs)).join("、");
+  const incomplete = ["partial", "unknown"].includes(history.state);
+  return {
+    conflict: overlap.length ? "与已有时段重叠：" + periods(overlap) : "",
+    warning: [
+      incomplete
+        ? (history.historyTruncated ? "历史列表已截断。" : "") + "未能完整核验历史申请，请自行确认勿重复提交"
+        : "",
+      same.length ? "同日已有申请，请确认分段提交：" + periods(same) : "",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+    incomplete,
+  };
 }
 
 export type SubmissionState =
@@ -337,17 +384,25 @@ export function requestSubmissionConfirmation(
   draft: OvertimeDraft,
   schema: OvertimeFormSchema,
   forecast: OvertimeForecast | null,
-  rule: OvertimeDurationRule
+  rule: OvertimeDurationRule,
+  context: SubmissionContext
 ): { ok: true; next: SubmissionState } | { ok: false; error: string } {
   if (current.kind === "submitting") {
     return { ok: false, error: "正在提交加班申请，请勿重复操作。" };
   }
-  if (forecast?.hasRequiredSelfSelect) {
+  if (current.kind === "succeeded") return { ok: false, error: "已提交" };
+  if (forecast?.success !== true) return { ok: false, error: "请先完成审批流预演" };
+  if (forecast.hasRequiredSelfSelect || forecast.nodes.some((n) => n.targetSelect && n.required)) {
     return {
       ok: false,
       error: "当前审批流包含必填自选审批人，暂不支持自动选人，请在钉钉中打开完成提交。",
     };
   }
+  draft = syncDay(draft, true);
+  if (!context?.deptId || context.deptId === "-1" || !draft.day.startsWith(context.month))
+    return { ok: false, error: "部门或月份待核验" };
+  const review = historyReview(context.history, draft);
+  if (review.conflict) return { ok: false, error: review.conflict };
   const serialized = serializeOvertimeFormValues(draft, schema, false);
   if (!serialized.ok) return serialized;
   const breakdown = calculateOvertimeDuration(draft.startText, draft.endText, rule);
@@ -359,7 +414,13 @@ export function requestSubmissionConfirmation(
   }
   const startMs = parseBeijingDateTime(draft.startText)!;
   const endMs = parseBeijingDateTime(draft.endText)!;
+  if (!breakdown.meetsThreshold || !breakdown.roundedHours)
+    return { ok: false, error: "不足起算门槛或折算时长为零" };
   const confirmation: OvertimeSubmissionConfirmation = {
+    context,
+    draft,
+    schema,
+    forecast,
     day: draft.day,
     startText: formatBeijingDateTime(startMs),
     endText: formatBeijingDateTime(endMs),
@@ -368,12 +429,14 @@ export function requestSubmissionConfirmation(
     formValuesJson: serialized.json,
     summaryText: formatOvertimeSummary(draft, schema, breakdown, schema.name),
   };
-  return { ok: true, next: { kind: "awaitingConfirmation", confirmation } };
+  return { ok: true, next: { kind: "awaitingConfirmation", confirmation: structuredClone(confirmation) } };
 }
 
 export function beginConfirmedSubmit(
   current: SubmissionState
-): { ok: true; confirmation: OvertimeSubmissionConfirmation; next: SubmissionState } | { ok: false; error: string } {
+):
+  | { ok: true; confirmation: OvertimeSubmissionConfirmation; next: SubmissionState }
+  | { ok: false; error: string } {
   if (current.kind === "submitting") {
     return { ok: false, error: "正在提交加班申请，请勿重复操作。" };
   }

@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 
 use crate::core::clock;
 use crate::core::overtime::{
-    self, AppliedOvertimeRecord, OvertimeCandidate, OvertimeDraft, OvertimeForecast,
+    self, OvertimeHistory, OvertimeCandidate, OvertimeDraft, OvertimeForecast,
     OvertimeFormSchema, OvertimeRule, OvertimeSubmissionConfirmation, OvertimeTemplate,
 };
 use crate::core::statistics::StatisticsDay;
@@ -36,6 +36,8 @@ struct RuntimeContext {
     pending_pill_pos: std::sync::Mutex<Option<(WindowPosition, i64)>>,
     last_panel_blur_ms: AtomicI64,
     overtime_submitting: Arc<AtomicBool>,
+    overtime_ledger: crate::dingtalk::overtime::SubmissionLedger,
+    overtime_session: Mutex<OvertimeSession>,
 }
 
 impl RuntimeContext {
@@ -647,18 +649,28 @@ struct OvertimeContextDto {
     selected_process_code: Option<String>,
     schema: Option<OvertimeFormSchema>,
     candidates: Vec<OvertimeCandidate>,
-    applied_by_day: std::collections::BTreeMap<String, AppliedOvertimeRecord>,
-    dedup_warning: Option<String>,
+    generation: u64,
+    history: OvertimeHistory,
+    attendance_errors: Vec<String>,
     load_error: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OvertimeTemplateDetailDto {
+#[derive(Default)]
+struct OvertimeSession {
+    generation: u64,
+    context: Option<overtime::SubmissionContext>,
     schema: Option<OvertimeFormSchema>,
-    applied_by_day: std::collections::BTreeMap<String, AppliedOvertimeRecord>,
-    dedup_warning: Option<String>,
-    load_error: Option<String>,
+    rule: Option<OvertimeRule>,
+    preview: Option<(OvertimeDraft, OvertimeForecast)>,
+    revision: u64,
+}
+
+impl OvertimeSession {
+    fn invalidate(&mut self) -> u64 {
+        self.revision += 1;
+        self.preview = None;
+        self.revision
+    }
 }
 
 fn month_bounds(month: &str) -> Result<(String, String, i64, i64), String> {
@@ -686,7 +698,15 @@ async fn overtime_load_context(
     ctx: State<'_, Arc<RuntimeContext>>,
     account_id: String,
     month: String,
+    process_code: Option<String>,
 ) -> Result<OvertimeContextDto, String> {
+    let generation = {
+        let mut s = ctx.overtime_session.lock().await;
+        s.invalidate();
+        s.context = None;
+        s.generation += 1;
+        s.generation
+    };
     let (account, cached, live_snapshot, now_ms, persisted_code) = {
         let st = ctx.state.lock().await;
         let account = st
@@ -709,7 +729,8 @@ async fn overtime_load_context(
         .unwrap_or(last_ms);
 
     let cli = ctx.cli();
-    let service = OvertimeService::new(cli.clone());
+    let service = OvertimeService::shared(cli.clone(), &ctx.overtime_ledger);
+    let mut attendance_errors = Vec::new();
     let (rule, dept_id, templates_res) = tokio::join!(
         service.fetch_rule(&account),
         service.fetch_dept_id(&account),
@@ -723,23 +744,29 @@ async fn overtime_load_context(
         let chunk_start = clock::day(cursor);
         let chunk_end_ms = (cursor + 6 * 86_400_000).min(end_ms);
         let chunk_end = clock::day(chunk_end_ms);
-        if let Ok(data) = cli.punch_history(&account, &chunk_start, &chunk_end).await {
-            let mut day_ms = cursor;
-            while day_ms <= chunk_end_ms {
-                let d = clock::day(day_ms);
-                if let Ok(result) = crate::core::response::punch_result(&data, &account.user_id, &d, &today) {
-                    let mut snap = cached
-                        .iter()
-                        .find(|s| s.day == d)
-                        .cloned()
-                        .unwrap_or_else(|| crate::core::model::Snapshot::new(&account_id, &d));
-                    snap.punches = result.punches;
-                    stats_by_day.insert(
-                        d,
-                        StatisticsDay::from_snapshot(&snap, &today, result.flags, result.planned_end),
-                    );
+        match cli.punch_history(&account, &chunk_start, &chunk_end).await {
+            Err(err) => attendance_errors.push(format!("{chunk_start} – {chunk_end}：{err}")),
+            Ok(data) => {
+                let mut day_ms = cursor;
+                while day_ms <= chunk_end_ms {
+                    let d = clock::day(day_ms);
+                    match crate::core::response::punch_result(&data, &account.user_id, &d, &today) {
+                        Err(err) => attendance_errors.push(format!("{d}：{err}")),
+                        Ok(result) => {
+                            let mut snap = cached
+                                .iter()
+                                .find(|s| s.day == d)
+                                .cloned()
+                                .unwrap_or_else(|| crate::core::model::Snapshot::new(&account_id, &d));
+                            snap.punches = result.punches;
+                            stats_by_day.insert(
+                                d,
+                                StatisticsDay::from_snapshot(&snap, &today, result.flags, result.planned_end),
+                            );
+                        }
+                    }
+                    day_ms += 86_400_000;
                 }
-                day_ms += 86_400_000;
             }
         }
         cursor += 7 * 86_400_000;
@@ -759,17 +786,25 @@ async fn overtime_load_context(
         }
     };
 
-    let selected_template = persisted_code
+    let selected_template = process_code
+        .clone()
+        .or(persisted_code)
         .as_deref()
         .and_then(|code| templates.iter().find(|t| t.process_code == code))
-        .or_else(|| templates.first())
+        .or_else(|| {
+            if process_code.is_none() {
+                templates.first()
+            } else {
+                None
+            }
+        })
         .cloned();
     let selected_process_code = selected_template.as_ref().map(|t| t.process_code.clone());
 
-    let (schema, applied_by_day, dedup_warning) = if let Some(ref tpl) = selected_template {
+    let (schema, history) = if let Some(ref tpl) = selected_template {
         let month_start_iso = format!("{first_day}T00:00:00+08:00");
         let month_end_iso = format!("{last_day}T23:59:59+08:00");
-        let (schema_res, (applied, warn)) = tokio::join!(
+        let (schema_res, applied) = tokio::join!(
             service.fetch_form_schema(&account, tpl),
             service.fetch_applied_records(&account, &tpl.process_code, &month_start_iso, &month_end_iso)
         );
@@ -782,9 +817,9 @@ async fn overtime_load_context(
                 None
             }
         };
-        (schema, applied, warn)
+        (schema, applied)
     } else {
-        (None, std::collections::BTreeMap::new(), None)
+        (None, OvertimeHistory::default())
     };
 
     let days_vec: Vec<StatisticsDay> = stats_by_day.into_values().collect();
@@ -793,6 +828,34 @@ async fn overtime_load_context(
     } else {
         None
     };
+    let mut session = ctx.overtime_session.lock().await;
+    if session.generation != generation {
+        return Err("加载已过期".into());
+    }
+    if let Some(code) = selected_process_code.as_ref() {
+        if process_code.is_some() {
+            ctx.state
+                .lock()
+                .await
+                .set_selected_overtime_process_code(&account_id, Some(code.clone()));
+        }
+        session.schema = schema.clone().filter(|s| s.process_code == *code);
+        session.rule = Some(rule.clone());
+        session.context = Some(overtime::SubmissionContext {
+            account_id: account_id.clone(),
+            corp_id: account_id.split(':').next().unwrap_or_default().into(),
+            dept_id: dept_id.clone(),
+            month: month.clone(),
+            generation,
+            history: history.clone(),
+        });
+    }
+    let applied_by_day = history
+        .records
+        .iter()
+        .rev()
+        .map(|r| (r.day.clone(), r.clone()))
+        .collect();
     let candidates = overtime::collect_candidates(&days_vec, today_snap, now_ms, &rule, &applied_by_day);
 
     Ok(OvertimeContextDto {
@@ -802,52 +865,55 @@ async fn overtime_load_context(
         selected_process_code,
         schema,
         candidates,
-        applied_by_day,
-        dedup_warning,
+        generation,
+        history,
+        attendance_errors,
         load_error,
     })
 }
 
 #[tauri::command]
-async fn overtime_select_template(
+async fn overtime_history(
     ctx: State<'_, Arc<RuntimeContext>>,
     account_id: String,
-    template: OvertimeTemplate,
+    process_code: String,
+    generation: u64,
     month: String,
-) -> Result<OvertimeTemplateDetailDto, String> {
-    let account = {
-        let mut st = ctx.state.lock().await;
-        let account = st
-            .account()
-            .filter(|a| a.id == account_id)
-            .cloned()
-            .ok_or("账号已更换")?;
-        st.set_selected_overtime_process_code(&account_id, Some(template.process_code.clone()));
-        account
+    verify: bool,
+) -> Result<OvertimeHistory, String> {
+    let account = ctx
+        .state
+        .lock()
+        .await
+        .account()
+        .filter(|a| a.id == account_id)
+        .cloned()
+        .ok_or("账号已更换")?;
+    let (first, last, _, _) = month_bounds(&month)?;
+    let rev = {
+        let mut s = ctx.overtime_session.lock().await;
+        if s.generation != generation || !s.schema.as_ref().is_some_and(|v| v.process_code == process_code) {
+            return Err("模板已切换".into());
+        }
+        s.invalidate()
     };
-    let (first_day, last_day, _, _) = month_bounds(&month)?;
-    let month_start_iso = format!("{first_day}T00:00:00+08:00");
-    let month_end_iso = format!("{last_day}T23:59:59+08:00");
-    let service = OvertimeService::new(ctx.cli());
-    let (schema_res, (applied_by_day, dedup_warning)) = tokio::join!(
-        service.fetch_form_schema(&account, &template),
-        service.fetch_applied_records(
+    let history = OvertimeService::shared(ctx.cli(), &ctx.overtime_ledger)
+        .history(
             &account,
-            &template.process_code,
-            &month_start_iso,
-            &month_end_iso
+            &process_code,
+            &format!("{first}T00:00:00+08:00"),
+            &format!("{last}T23:59:59+08:00"),
+            verify,
         )
-    );
-    let (schema, load_error) = match schema_res {
-        Ok(s) => (Some(s), None),
-        Err(err) => (None, Some(err.to_string())),
-    };
-    Ok(OvertimeTemplateDetailDto {
-        schema,
-        applied_by_day,
-        dedup_warning,
-        load_error,
-    })
+        .await;
+    let mut s = ctx.overtime_session.lock().await;
+    if s.revision != rev {
+        return Err("核验已过期".into());
+    }
+    let context = s.context.as_mut().ok_or("上下文已过期")?;
+    context.month = month;
+    context.history = history.clone();
+    Ok(history)
 }
 
 #[tauri::command]
@@ -858,6 +924,7 @@ async fn overtime_forecast(
     dept_id: String,
     draft: OvertimeDraft,
     schema: OvertimeFormSchema,
+    generation: u64,
 ) -> Result<OvertimeForecast, String> {
     let account = {
         let st = ctx.state.lock().await;
@@ -866,10 +933,31 @@ async fn overtime_forecast(
             .cloned()
             .ok_or("账号已更换")?
     };
-    let service = OvertimeService::new(ctx.cli());
-    service
+    let rev = {
+        let mut s = ctx.overtime_session.lock().await;
+        let c = s.context.as_ref().ok_or("上下文已过期")?;
+        if c.generation != generation
+            || c.account_id != account_id
+            || c.dept_id != dept_id
+            || dept_id.is_empty()
+            || dept_id == "-1"
+            || !draft.day.starts_with(&c.month)
+            || s.schema.as_ref() != Some(&schema)
+            || schema.process_code != process_code
+        {
+            return Err("请重新加载模板及部门".into());
+        }
+        s.invalidate()
+    };
+    let forecast = OvertimeService::shared(ctx.cli(), &ctx.overtime_ledger)
         .forecast_process(&account, &process_code, &dept_id, &draft, &schema)
-        .await
+        .await?;
+    let mut s = ctx.overtime_session.lock().await;
+    if s.revision != rev {
+        return Err("预演已过期".into());
+    }
+    s.preview = Some((draft, forecast.clone()));
+    Ok(forecast)
 }
 
 #[tauri::command]
@@ -879,6 +967,7 @@ async fn overtime_submit_confirmed(
     process_code: String,
     dept_id: String,
     confirmation: OvertimeSubmissionConfirmation,
+    warnings_acknowledged: bool,
 ) -> Result<Option<String>, String> {
     let _submit_guard =
         overtime::SubmitLockGuard::try_acquire(&ctx.overtime_submitting).map_err(|e| e.to_string())?;
@@ -890,9 +979,41 @@ async fn overtime_submit_confirmed(
             .cloned()
             .ok_or("账号已更换")?
     };
-    let service = OvertimeService::new(ctx.cli());
+    {
+        let mut s = ctx.overtime_session.lock().await;
+        if s.context.as_ref() != Some(&confirmation.context)
+            || s.schema.as_ref() != Some(&confirmation.schema)
+            || s.preview.as_ref() != Some(&(confirmation.draft.clone(), confirmation.forecast.clone()))
+        {
+            return Err("上下文已变更，请重新预演".into());
+        }
+        let rules = s.rule.as_ref().ok_or("规则未加载")?;
+        let rule = if confirmation
+            .draft
+            .select_values
+            .iter()
+            .any(|(k, v)| k.contains("假日") && v == "是")
+        {
+            &rules.holiday
+        } else {
+            &rules.work_day
+        };
+        let (a, b) = confirmation.draft.parsed_interval().ok_or("时间无效")?;
+        let duration = overtime::calculate_duration(a, b, rule);
+        if !duration.meets_threshold || duration.rounded_hours <= 0.0 {
+            return Err("不足起算门槛或折算时长为零".into());
+        }
+        s.invalidate();
+    }
+    let service = OvertimeService::shared(ctx.cli(), &ctx.overtime_ledger);
     service
-        .submit_confirmed(&account, &process_code, &dept_id, &confirmation)
+        .submit_confirmed(
+            &account,
+            &process_code,
+            &dept_id,
+            &confirmation,
+            warnings_acknowledged,
+        )
         .await
 }
 
@@ -925,6 +1046,16 @@ async fn open_overtime(app: AppHandle, day: Option<String>) -> Result<(), String
             false,
         ),
     };
+    if !existed {
+        let submitting = app.state::<Arc<RuntimeContext>>().overtime_submitting.clone();
+        window.on_window_event(move |event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if submitting.load(Ordering::Acquire) {
+                    api.prevent_close();
+                }
+            }
+        });
+    }
     if window.is_minimized().map_err(|e| e.to_string())? {
         window.unminimize().map_err(|e| e.to_string())?;
     }
@@ -1068,6 +1199,8 @@ pub fn run() {
                 pending_pill_pos: std::sync::Mutex::new(None),
                 last_panel_blur_ms: AtomicI64::new(0),
                 overtime_submitting: Arc::new(AtomicBool::new(false)),
+                overtime_ledger: Default::default(),
+                overtime_session: Default::default(),
             });
             app.manage(ctx.clone());
 
@@ -1318,7 +1451,7 @@ pub fn run() {
             open_statistics,
             open_overtime,
             overtime_load_context,
-            overtime_select_template,
+            overtime_history,
             overtime_forecast,
             overtime_submit_confirmed,
             open_external_url,

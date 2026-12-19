@@ -17,7 +17,7 @@
    - 表单 Schema 判定为完整支持（非降级模式）；
    - 「加班原因」去除首尾空白后非空；
    - 所有必填动态控件已完成填写且起止时间合法（`start < end`）；
-   - 审批流预演未检测到必填自选审批人节点（`targetSelect == true && required == true`）；
+   - 当前草稿预演明确返回 `forecastSuccess=true` 且未检测到必填自选审批人节点（`targetSelect == true && required == true`）；
    - 用户点击「提交加班申请」并在二次确认弹窗/确认条再次显式点击确认；
    - 当前不处于提交中状态（提交中禁用按钮防重复提交）。
 3. **只读预演隔离**：若用户尚未填写「加班原因」，仅可在发送给只读 `forecast-process` 的临时请求中填充内部占位文本（`（预演占位）`），严禁写入 UI 输入框或正式提交 payload。
@@ -27,12 +27,14 @@
 | 能力 | 主命令 | 降级 / 兜底 |
 | --- | --- | --- |
 | 企业加班规则 | `dws --profile <id> attendance +get-complex-overtime-setting --users <userId> --format json` | 接口不可用或无权限时降级默认规则（`startTime=30m`、`roundType=floor`、`stepValue=0.5h`、`overtimeRedressBy=vacation`），UI 标注「企业规则」或「默认规则」 |
-| 部门 ID | `dws --profile <id> contact user get-self --format json`（取 `result[0].orgEmployeeModel.depts[0].deptId`，兼容数组/对象） | 回退 `contact user get --ids <userId> --format json`，再失败回退 `"-1"` |
+| 部门 ID | `dws --profile <id> contact user get-self --format json`（取 `result[0].orgEmployeeModel.depts[0].deptId`，兼容数组/对象） | 回退 `contact user get --ids <userId> --format json`，再失败标明部门未知，刷新核实后才能提交 |
 | 双路模板发现 | `dws --profile <id> attendance +get-approve-template --type overtime --format json` | 返回为空时回退 `dws --profile <id> oa +search-forms --query 加班 --format json`；多模板按 `profile` 持久化记住选择 |
 | 表单 Schema | `dws --profile <id> oa approval form-schema --process-code <code> --format json` | 遇 `DDBizSuite`、宜搭表单、必填附件/图片或不支持必填控件时进入降级模式，提供 `submitUrl` 或官方 AppLink |
-| 本月已提交防重 | `dws --profile <id> oa approval list-initiated --process-code <code> --start <monthStartISO> --end <monthEndISO> --cursor 0 --limit 20 --format json` + 对非终止/非拒绝单据调用 `oa approval detail --instance-id <id> --format json` | 只读非阻塞，失败或超时不阻断主流程 |
+| 本月已提交防重 | `dws --profile <id> oa approval list-initiated --process-code <code> --start <monthStartISO> --end <extendedEndISO> --cursor 0 --limit 20 --format json` + 对非终止/非拒绝单据调用 `oa approval detail --instance-id <id> --format json` | 核验失败、截断或缺少有效区间时提醒用户勾选确认 |
 | 审批流预演 | `dws --profile <id> oa approval forecast-process --process-code <code> --dept-id <deptId> --form-values '<json>' --format json` | 检测 `targetSelect && required` 时提示暂不支持自动选人并引导「在钉钉打开」 |
-| 用户确认提交 | `dws --profile <id> oa approval create-instance --process-code <code> --dept-id <deptId> --form-values '<json>' --yes --format json` | 失败时明确展示原因并高亮「复制摘要并在钉钉打开」 |
+| 用户确认提交 | `dws --profile <id> oa approval create-instance --process-code <code> --dept-id <deptId> --form-values '<json>' --yes --format json` | 无可靠回执时锁定区间，须主动核实完整历史 |
+
+`dws v1.0.73` 按发起时间查询，从月初查到月末后 35 天与明天二者中的较早时间，每段不超过 120 天。按 `result.hasMore` 翻页，每段最多 5 页，每页 20 条。按实例去重并复核详情状态，保留 `formValueVOS` 中时间控件的每行区间。以北京时间起日归月，按分钟判断半开区间重叠，重叠禁止提交，同日分段需显式确认。历史状态为 `verifiedEmpty`、`verifiedWithRecords`、`partial` 或 `unknown`。编辑后必须重新预演，正式提交时从快照重建并校验表单。单次区间最多 31 天。
 
 ### 2.3 候选筛选与时长计算
 
@@ -65,5 +67,6 @@
 - `templates-empty.json` / `templates-search.json`：双路模板发现主路空响应与回退检索响应。
 - `schema-classic.json` / `schema-degraded.json`：经典 OA 加班表单与降级表单 Schema。
 - `forecast-ok.json` / `forecast-self-select.json`：审批流预演正常与必填自选审批人响应。
-- `list-initiated.json` / `detail-applied.json`：本月已发起单据列表与详情防重提取响应。
+- `list-initiated.json` / `detail-applied.json`：合成的 `processInstanceList` 首页及 `TableField` 明细。
+- `list-last.json`、`detail-multiple.json`、`detail-malformed.json` 覆盖末页重复、跨午夜三元组、同日多行及损坏的内层 JSON。
 - `duration-cases.json`：起算门槛、晚餐扣除、跨午夜及步长取整跨平台用例集。

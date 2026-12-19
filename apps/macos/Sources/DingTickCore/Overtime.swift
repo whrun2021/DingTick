@@ -140,8 +140,20 @@ public struct AppliedOvertimeRecord: Codable, Equatable, Sendable {
     public let status: String
     public let title: String?
 
-    public init(day: String, instanceID: String, status: String, title: String? = nil) {
-        self.day = day
+    public let start: Date
+    public let end: Date
+    public var label: String {
+        OvertimeCalculator.formatDateTime(start) + " – " + OvertimeCalculator.formatDateTime(end)
+    }
+    public func overlaps(_ draft: OvertimeDraft) -> Bool {
+        guard let interval = draft.parsedInterval else { return false }
+        return interval.start < end && start < interval.end
+    }
+
+    public init(start: Date, end: Date, instanceID: String, status: String, title: String? = nil) {
+        self.start = OvertimeCalculator.truncateToMinute(start)
+        self.end = OvertimeCalculator.truncateToMinute(end)
+        self.day = WorkClock.day(start)
         self.instanceID = instanceID
         self.status = status
         self.title = title
@@ -202,7 +214,7 @@ public enum OvertimeCalculator {
 
     public static func parseDateTime(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard [16, 19].contains(trimmed.count) else { return nil }
         return WorkClock.parseAbsolute(trimmed)
     }
 
@@ -218,7 +230,7 @@ public enum OvertimeCalculator {
     ) -> OvertimeDurationBreakdown {
         let start = truncateToMinute(rawStart)
         let end = truncateToMinute(rawEnd)
-        guard end > start else {
+        guard end > start, end.timeIntervalSince(start) <= 31 * 86400 else {
             return OvertimeDurationBreakdown(
                 rawMinutes: 0,
                 skippedMinutes: 0,
@@ -238,8 +250,7 @@ public enum OvertimeCalculator {
         if let startMidnight = WorkClock.date("00:00", on: startDay),
            let endMidnight = WorkClock.date("00:00", on: endDay) {
             var cursorDay = WorkClock.calendar.date(byAdding: .day, value: -1, to: startMidnight) ?? startMidnight
-            var guardSteps = 0
-            while cursorDay <= endMidnight && guardSteps < 10 {
+            while cursorDay <= endMidnight {
                 let dayKey = WorkClock.day(cursorDay)
                 for frame in rule.skipTimeByFrames {
                     guard let frameStart = WorkClock.date(frame.startTime, on: dayKey),
@@ -259,7 +270,6 @@ public enum OvertimeCalculator {
                     break
                 }
                 cursorDay = next
-                guardSteps += 1
             }
         }
 
@@ -521,8 +531,14 @@ public struct OvertimeFormSchema: Equatable, Sendable {
 }
 
 public struct OvertimeDraft: Equatable, Sendable {
-    public var day: String
-    public var startText: String
+    public private(set) var day: String
+    public var startText: String {
+        didSet { day = OvertimeCalculator.parseDateTime(startText).map(WorkClock.day) ?? "" }
+    }
+    public var isDirty: Bool { !reason.isEmpty || extraTextValues.values.contains { !$0.isEmpty } }
+    public func durationRule(_ rule: OvertimeRule) -> OvertimeDurationRule {
+        selectValues.contains { $0.key.contains("假日") && $0.value == "是" } ? rule.holiday : rule.workDay
+    }
     public var endText: String
     public var selectValues: [String: String]
     public var extraTextValues: [String: String]
@@ -537,7 +553,7 @@ public struct OvertimeDraft: Equatable, Sendable {
         extraTextValues: [String: String] = [:],
         reason: String = ""
     ) {
-        self.day = day
+        self.day = OvertimeCalculator.parseDateTime(startText).map(WorkClock.day) ?? ""
         self.startText = startText
         self.endText = endText
         self.selectValues = selectValues
@@ -563,7 +579,10 @@ public struct OvertimeDraft: Equatable, Sendable {
     public var parsedInterval: (start: Date, end: Date)? {
         guard let start = OvertimeCalculator.parseDateTime(startText),
               let end = OvertimeCalculator.parseDateTime(endText),
-              end > start else {
+            OvertimeCalculator.truncateToMinute(end) > OvertimeCalculator.truncateToMinute(start),
+            OvertimeCalculator.truncateToMinute(end).timeIntervalSince(OvertimeCalculator.truncateToMinute(start)) <= 31
+                * 86400
+        else {
             return nil
         }
         return (OvertimeCalculator.truncateToMinute(start), OvertimeCalculator.truncateToMinute(end))
@@ -617,10 +636,10 @@ public struct OvertimeForecast: Equatable, Sendable {
     public let nodes: [OvertimeForecastNode]
     public let hasRequiredSelfSelect: Bool
 
-    public init(success: Bool, nodes: [OvertimeForecastNode]) {
+    public init(success: Bool, nodes: [OvertimeForecastNode], requiredSelfSelect: Bool = false) {
         self.success = success
         self.nodes = nodes
-        self.hasRequiredSelfSelect = nodes.contains(where: \.isRequiredSelfSelect)
+        self.hasRequiredSelfSelect = requiredSelfSelect || nodes.contains(where: \.isRequiredSelfSelect)
     }
 }
 
@@ -635,6 +654,7 @@ public enum OvertimeValidationError: Error, Equatable, Sendable {
     case requiredSelfSelectNotSupported
     case confirmationRequired
     case alreadySubmitting
+    case blocked(String)
     case serializationFailed
 
     public var message: String {
@@ -646,7 +666,7 @@ public enum OvertimeValidationError: Error, Equatable, Sendable {
         case .missingDateRange:
             return "审批模板缺少加班起止时间控件。"
         case .invalidTimeRange:
-            return "请检查加班起止时间（格式 yyyy-MM-dd HH:mm，且结束时间须晚于开始时间）。"
+            return "请检查加班起止时间（格式 yyyy-MM-dd HH:mm，结束须晚于开始，最长 31 天）。"
         case .emptyReason:
             return "请先由本人填写「加班原因」，系统不会自动代填。"
         case .missingRequiredField(let label):
@@ -657,6 +677,7 @@ public enum OvertimeValidationError: Error, Equatable, Sendable {
             return "请先在二次确认弹窗中确认加班信息后再提交。"
         case .alreadySubmitting:
             return "正在提交加班申请，请勿重复操作。"
+        case let .blocked(reason): return reason
         case .serializationFailed:
             return "表单数据序列化失败。"
         }
@@ -701,6 +722,7 @@ public enum OvertimeSerializer {
                     throw OvertimeValidationError.missingRequiredField(field.label)
                 }
             } else {
+                guard field.options.contains(value) else { throw OvertimeValidationError.missingRequiredField(field.label) }
                 map[field.label] = value
             }
         }
@@ -716,11 +738,7 @@ public enum OvertimeSerializer {
             } else {
                 map[reasonField.label] = trimmedReason
             }
-        } else if !forForecast && trimmedReason.isEmpty {
-            throw OvertimeValidationError.emptyReason
-        } else if !trimmedReason.isEmpty {
-            map["加班原因"] = trimmedReason
-        }
+        } else { throw OvertimeValidationError.missingRequiredField("加班原因") }
 
         for extra in schema.extraTextFields {
             let value = (draft.extraTextValues[extra.label] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -734,6 +752,9 @@ public enum OvertimeSerializer {
             }
         }
 
+        if !forForecast && map.values.contains(where: { $0.contains(forecastPlaceholderReason) }) {
+            throw OvertimeValidationError.emptyReason
+        }
         return try jsonString(map)
     }
 
@@ -791,6 +812,9 @@ public enum OvertimeSerializer {
                 }
             }
         }
+        for (key, value) in draft.extraTextValues.sorted(by: { $0.key < $1.key }) where !value.isEmpty {
+            lines.append("\(key)：\(value)")
+        }
         let trimmedReason = draft.reason.trimmingCharacters(in: .whitespacesAndNewlines)
         lines.append("加班原因：\(trimmedReason.isEmpty ? "（待填写）" : trimmedReason)")
         return lines.joined(separator: "\n")
@@ -811,7 +835,46 @@ public enum OvertimeSerializer {
 
 // MARK: - Submission Confirmation State Machine
 
+public struct OvertimeHistory: Equatable, Sendable {
+    public enum State: String, Sendable { case verifiedEmpty, verifiedWithRecords, partial, unknown }
+    public var state: State
+    public var records: [AppliedOvertimeRecord]
+    // Adjacent-month rows can overlap a draft without marking this month's candidate days.
+    public var boundaryRecords: [AppliedOvertimeRecord] = []
+    public var historyTruncated: Bool
+    public init(state: State = .unknown, records: [AppliedOvertimeRecord] = [], historyTruncated: Bool = false) {
+        self.state = state
+        self.records = records
+        self.historyTruncated = historyTruncated
+    }
+    public var warning: String? {
+        guard state == .unknown || state == .partial else { return nil }
+        return (historyTruncated ? "历史列表已截断。" : "") + "未能完整核验历史申请，请自行确认勿重复提交"
+    }
+    public func conflict(_ draft: OvertimeDraft) -> String? {
+        let matches = (records + boundaryRecords).filter { $0.overlaps(draft) }
+        return matches.isEmpty ? nil : "与已有时段重叠：" + matches.map(\.label).joined(separator: "、")
+    }
+    public func notice(_ draft: OvertimeDraft) -> String? {
+        let matches = records.filter { $0.day == draft.day }
+        let sameDay = matches.isEmpty ? nil : "同日已有申请，请确认分段提交：" + matches.map(\.label).joined(separator: "、")
+        let text = [warning, sameDay].compactMap { $0 }.joined(separator: "\n")
+        return text.isEmpty ? nil : text
+    }
+}
+
 public struct OvertimeSubmissionConfirmation: Equatable, Sendable {
+    public let accountID: String
+    public let corpID: String
+    public let deptID: String
+    public let month: String
+    public let generation: Int
+    public let draft: OvertimeDraft
+    public let schema: OvertimeFormSchema
+    public let forecast: OvertimeForecast
+    public let history: OvertimeHistory
+    public var processCode: String { schema.processCode }
+    public var formName: String { schema.name }
     public let day: String
     public let startText: String
     public let endText: String
@@ -843,12 +906,22 @@ public struct OvertimeSubmissionStateMachine: Equatable, Sendable {
         draft: OvertimeDraft,
         schema: OvertimeFormSchema,
         forecast: OvertimeForecast?,
-        rule: OvertimeDurationRule
+        rule: OvertimeDurationRule,
+        account: Account, deptID: String, month: String, generation: Int,
+        history: OvertimeHistory
     ) -> Result<OvertimeSubmissionConfirmation, OvertimeValidationError> {
         if case .submitting = state {
             return .failure(.alreadySubmitting)
         }
-        if let forecast, forecast.hasRequiredSelfSelect {
+        if case .succeeded = state { return .failure(.blocked("已提交")) }
+        state = .idle
+        guard let forecast, forecast.success else { return .failure(.blocked("请先完成审批流预演")) }
+        guard month.count == 7, draft.day.hasPrefix(month), !schema.processCode.isEmpty else {
+            return .failure(.confirmationRequired)
+        }
+        guard !deptID.isEmpty, deptID != "-1" else { return .failure(.blocked("部门未知，请刷新")) }
+        if let conflict = history.conflict(draft) { return .failure(.blocked(conflict)) }
+        if forecast.hasRequiredSelfSelect {
             return .failure(.requiredSelfSelectNotSupported)
         }
         do {
@@ -865,7 +938,15 @@ public struct OvertimeSubmissionStateMachine: Equatable, Sendable {
                 end: interval.end,
                 rule: rule
             )
+            guard breakdown.meetsThreshold, breakdown.roundedHours > 0 else {
+                return .failure(.blocked("不足起算门槛或折算时长为零"))
+            }
+            var draft = draft
+            draft.startText = OvertimeCalculator.formatDateTime(interval.start)
+            draft.endText = OvertimeCalculator.formatDateTime(interval.end)
             let confirmation = OvertimeSubmissionConfirmation(
+                accountID: account.id, corpID: account.corpID, deptID: deptID, month: month, generation: generation,
+                draft: draft, schema: schema, forecast: forecast, history: history,
                 day: draft.day,
                 startText: OvertimeCalculator.formatDateTime(interval.start),
                 endText: OvertimeCalculator.formatDateTime(interval.end),
@@ -1027,7 +1108,7 @@ public enum OvertimeResponse {
 
     private static func validDeptID(_ raw: Any?) -> String? {
         guard let value = stringValue(raw)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !value.isEmpty, value != "0" else {
+              !value.isEmpty, value != "0", value != "-1" else {
             return nil
         }
         return value
@@ -1103,6 +1184,7 @@ public enum OvertimeResponse {
         var reasonField: OvertimeTextFieldSpec?
         var textCandidates: [OvertimeTextFieldSpec] = []
 
+        var labels = Set<String>()
         for item in items {
             let component = stringValue(item["componentName"] ?? item["type"]) ?? ""
             let props = item["props"] as? Object ?? [:]
@@ -1110,6 +1192,13 @@ public enum OvertimeResponse {
             let id = stringValue(props["id"] ?? item["id"]) ?? label
             let required = boolValue(props["required"]) ?? false
 
+            if ["TableField", "DDSelectField", "RadioField", "TextField", "TextareaField", "DDDateRangeField"].contains(
+                component),
+                primaryLabel(props["label"]) == nil
+                    || !labels.insert(label.trimmingCharacters(in: .whitespaces)).inserted
+            {
+                degradedReasons.append("缺失或重复的字段标签")
+            }
             if component.localizedCaseInsensitiveContains("BizSuite")
                 || component.localizedCaseInsensitiveContains("Yida") {
                 degradedReasons.append("包含复杂套件/宜搭控件「\(label)」(\(component))")
@@ -1123,11 +1212,16 @@ public enum OvertimeResponse {
                 for child in children {
                     let childComp = stringValue(child["componentName"] ?? child["type"]) ?? ""
                     let childProps = child["props"] as? Object ?? [:]
+                    if childComp.isEmpty { degradedReasons.append("明细子控件缺少类型") }
                     let childRequired = boolValue(childProps["required"]) ?? false
                     let childLabel = primaryLabel(childProps["label"]) ?? childComp
                     if childComp == "DDDateRangeField" {
-                        let pair = pairLabels(childProps["label"])
+                        guard let pair = pairLabels(childProps["label"]) else {
+                            degradedReasons.append("明细时间标签无效")
+                            continue
+                        }
                         let format = stringValue(childProps["format"]) ?? "yyyy-MM-dd HH:mm"
+                        if tableRange != nil || dateRange != nil { degradedReasons.append("包含多个时间区间") }
                         let pushTag = stringValue((childProps["push"] as? Object)?["pushTag"])
                         let spec = OvertimeDateRangeSpec(
                             tableLabel: label,
@@ -1149,8 +1243,12 @@ public enum OvertimeResponse {
                 }
 
             case "DDDateRangeField":
+                if dateRange != nil { degradedReasons.append("包含多个时间区间") }
                 if dateRange == nil {
-                    let pair = pairLabels(props["label"])
+                    guard let pair = pairLabels(props["label"]) else {
+                        degradedReasons.append("时间标签无效")
+                        continue
+                    }
                     let format = stringValue(props["format"]) ?? "yyyy-MM-dd HH:mm"
                     dateRange = OvertimeDateRangeSpec(
                         tableLabel: nil,
@@ -1162,6 +1260,7 @@ public enum OvertimeResponse {
 
             case "DDSelectField", "RadioField":
                 let options = parseSelectOptions(props["options"])
+                if options.isEmpty { degradedReasons.append("缺少可选项") }
                 selectFields.append(OvertimeSelectField(
                     id: id,
                     label: label,
@@ -1183,6 +1282,7 @@ public enum OvertimeResponse {
                     || label.contains("事由")
                     || label.contains("原因")
                     || bizAlias.contains("reason")
+                if isReason && reasonField != nil { degradedReasons.append("多个原因字段") }
                 if isReason && reasonField == nil {
                     reasonField = OvertimeTextFieldSpec(
                         id: spec.id,
@@ -1210,17 +1310,14 @@ public enum OvertimeResponse {
             }
         }
 
-        if reasonField == nil, let idx = textCandidates.firstIndex(where: \.required) {
-            let picked = textCandidates.remove(at: idx)
-            reasonField = OvertimeTextFieldSpec(
-                id: picked.id,
-                label: picked.label,
-                placeholder: picked.placeholder,
-                required: true,
-                isMultiline: true
-            )
+        if let range = dateRange {
+            if range.tableLabel != nil && !labels.insert(range.startLabel).inserted
+                || !labels.insert(range.endLabel).inserted
+            {
+                degradedReasons.append("时间标签重复")
+            }
         }
-
+        if reasonField == nil { degradedReasons.append("缺少明确的加班原因字段") }
         if dateRange == nil {
             degradedReasons.append("未识别到加班起止时间控件")
         }
@@ -1240,125 +1337,110 @@ public enum OvertimeResponse {
         )
     }
 
-    public static func initiatedInstances(
-        _ data: Data
-    ) -> [(instanceID: String, status: String, title: String?)] {
-        guard let root = parseJSON(data) else { return [] }
-        var output: [(String, String, String?)] = []
-        var seen = Set<String>()
-
-        func visit(_ value: Any) {
-            if let array = value as? [Any] {
-                for item in array { visit(item) }
-                return
-            }
-            guard let obj = value as? Object else { return }
-            if let id = stringValue(obj["processInstanceId"] ?? obj["instanceId"] ?? obj["id"])?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               !id.isEmpty,
-               obj["status"] != nil || obj["processInstanceId"] != nil || obj["instanceId"] != nil {
-                let status = (stringValue(obj["status"]) ?? "RUNNING").uppercased()
-                let result = (stringValue(obj["result"] ?? obj["bizAction"]) ?? "").lowercased()
-                let title = stringValue(obj["title"])
-                let ignoredStatuses: Set<String> = ["TERMINATED", "CANCELED", "CANCELLED", "ABORTED", "DELETED"]
-                let ignoredResults: Set<String> = ["refuse", "refused", "rejected", "revoke", "revoked"]
-                if !ignoredStatuses.contains(status), !ignoredResults.contains(result), !seen.contains(id) {
-                    seen.insert(id)
-                    output.append((id, status, title))
-                }
-            }
-            for key in ["list", "instances", "items", "result", "data"] {
-                if let child = obj[key] { visit(child) }
-            }
-        }
-
-        visit(root)
-        return output
+    public struct Instance: Sendable {
+        public let instanceID: String
+        public let status: String
+        public let title: String?
+        public let createTime: String?
     }
 
-    public static func appliedDaysFromDetail(
-        _ data: Data,
-        fallbackInstanceID: String,
-        fallbackStatus: String
-    ) -> [AppliedOvertimeRecord] {
-        guard let root = parseJSON(data) else { return [] }
-        let container = (root as? Object)?["result"] as? Object
-            ?? (root as? Object)?["data"] as? Object
-            ?? (root as? Object)
-        let instanceID = stringValue(container?["processInstanceId"] ?? container?["instanceId"]) ?? fallbackInstanceID
-        let status = stringValue(container?["status"]) ?? fallbackStatus
-        let title = stringValue(container?["title"])
-
-        var days = Set<String>()
-
-        let skippedComponentTypes: Set<String> = [
-            "textfield", "textareafield", "ddselectfield", "ddmultiselectfield",
-            "radiofield", "textnote", "numberfield", "moneyfield",
-            "ddattachment", "ddphotofield", "imagefield", "attachmentfield",
+    private static func inactive(_ obj: Object, status: String) -> Bool {
+        let excluded = [
+            "TERMINATED", "CANCELED", "CANCELLED", "ABORTED", "DELETED", "REFUSE", "REFUSED", "REJECTED", "REVOKE",
+            "REVOKED",
         ]
-        let skippedFieldNameKeywords = ["原因", "事由", "备注", "说明", "假日", "核算", "多人"]
-
-        func isSkippedComponent(_ obj: Object) -> Bool {
-            if let rawType = stringValue(obj["componentType"] ?? obj["component_type"] ?? obj["componentName"])?
-                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               !rawType.isEmpty {
-                return skippedComponentTypes.contains(rawType)
-            }
-            if let fieldName = stringValue(obj["name"])?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !fieldName.isEmpty,
-               !fieldName.hasPrefix("[") {
-                return skippedFieldNameKeywords.contains(where: fieldName.contains)
-            }
-            return false
+        return [
+            status, stringValue(obj["status"]), stringValue(obj["processInstanceStatus"]),
+            stringValue(obj["processInstanceResult"]), stringValue(obj["result"]), stringValue(obj["bizAction"]),
+        ]
+        .compactMap { $0 }.contains {
+            excluded.contains($0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
         }
+    }
 
-        func extractDays(from value: Any) {
-            if let str = value as? String {
-                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-                if (trimmed.hasPrefix("[") || trimmed.hasPrefix("{")),
-                   let innerData = trimmed.data(using: .utf8),
-                   let parsed = try? JSONSerialization.jsonObject(with: innerData) {
-                    extractDays(from: parsed)
-                    return
-                }
-                if let day = extractLeadingDate(trimmed) {
-                    days.insert(day)
-                }
+    public static func initiatedInstances(_ data: Data) -> [Instance] { page(data)?.items ?? [] }
+
+    public static func page(_ data: Data) -> (items: [Instance], more: Bool, cursor: String?, incomplete: Bool)? {
+        guard let root = parseJSON(data) as? Object else { return nil }
+        let obj = root["result"] as? Object ?? root["data"] as? Object ?? root
+        guard let rows = (obj["processInstanceList"] ?? obj["list"] ?? obj["instances"] ?? obj["items"]) as? [Any],
+            obj["hasMore"] == nil || boolValue(obj["hasMore"]) != nil
+        else { return nil }
+        var seen = Set<String>(), items = [Instance]()
+        var incomplete = false
+        for row in rows {
+            guard let item = row as? Object,
+                let id = stringValue(item["processInstanceId"] ?? item["instanceId"] ?? item["id"]), !id.isEmpty,
+                let status = (stringValue(item["processInstanceStatus"]) ?? stringValue(item["status"]))?.uppercased(),
+                !status.isEmpty
+            else { incomplete = true; continue }
+            guard !inactive(item, status: status), seen.insert(id).inserted else { continue }
+            items.append(
+                Instance(
+                    instanceID: id, status: status,
+                    title: stringValue(item["processInstanceTitle"]) ?? stringValue(item["title"]),
+                    createTime: stringValue(item["processInstanceCreateTime"])))
+        }
+        return (
+            items, boolValue(obj["hasMore"]) ?? false, stringValue(obj["nextCursor"] ?? obj["nextToken"]), incomplete
+        )
+    }
+
+    public static func appliedDaysFromDetail(_ data: Data, fallbackInstanceID: String, fallbackStatus: String)
+        -> [AppliedOvertimeRecord]
+    {
+        detail(data, id: fallbackInstanceID, status: fallbackStatus)?.records ?? []
+    }
+
+    static func detail(_ data: Data, id: String, status fallback: String) -> (
+        records: [AppliedOvertimeRecord], incomplete: Bool
+    )? {
+        guard let root = parseJSON(data) as? Object else { return nil }
+        let obj = root["result"] as? Object ?? root["data"] as? Object ?? root
+        let status = (stringValue(obj["status"]) ?? stringValue(obj["processInstanceStatus"]) ?? fallback).uppercased()
+        if inactive(obj, status: fallback) { return ([], false) }
+        guard let fields = obj["formValueVOS"] ?? obj["formComponentValues"] ?? obj["form_component_values"] else {
+            return nil
+        }
+        var records = [AppliedOvertimeRecord]()
+        var bad = false
+        func decode(_ raw: Any?) -> Any? {
+            guard let text = raw as? String, text.utf8.count < 4_000_000 else { return raw }
+            return try? JSONSerialization.jsonObject(with: Data(text.utf8))
+        }
+        func visit(_ value: Any?, depth: Int) {
+            guard depth < 12 else { bad = true; return }
+            if let rows = value as? [Any] {
+                for row in rows { visit(row, depth: depth + 1) }
                 return
             }
-            if let array = value as? [Any] {
-                // Date range pair ["2026-06-18 18:30", "2026-06-19 00:10"] -> take start date only
-                if array.count == 2,
-                   let first = array[0] as? String,
-                   let second = array[1] as? String,
-                   let startDay = extractLeadingDate(first),
-                   extractLeadingDate(second) != nil {
-                    days.insert(startDay)
-                    return
-                }
-                for item in array { extractDays(from: item) }
-                return
-            }
-            if let obj = value as? Object {
-                if isSkippedComponent(obj) {
-                    return
-                }
-                if let val = obj["value"] {
-                    extractDays(from: val)
-                }
-                if let ext = obj["extValue"] {
-                    extractDays(from: ext)
-                }
-                for key in ["formComponentValues", "form_component_values", "result", "data", "rowValue"] {
-                    if let child = obj[key] { extractDays(from: child) }
-                }
+            guard let field = value as? Object else { bad = true; return }
+            let type =
+                stringValue(field["componentType"] ?? field["componentName"] ?? field["component_type"] ?? field["key"])
+                ?? ""
+            let name = stringValue(field["name"]) ?? ""
+            if type == "TableField" || (type.isEmpty && name == "明细") {
+                visit(decode(field["value"] ?? field["rowValue"]), depth: depth + 1)
+            } else if type.isEmpty, let rows = field["rowValue"] {
+                visit(decode(rows), depth: depth + 1)
+            } else if type == "DDDateRangeField" || type.hasPrefix("DDDateRangeField-")
+                || type.hasPrefix("DDDateRangeField_")
+                || (type.isEmpty && depth > 1 && decode(name) as? [String] == ["开始时间", "结束时间"])
+            {
+                guard let pair = decode(field["value"]) as? [Any],
+                    pair.count == 2 || (pair.count == 3 && pair[2] is NSNull),
+                    let a = pair[0] as? String, let b = pair[1] as? String, a.count >= 16, b.count >= 16,
+                    let start = WorkClock.parseAbsolute(a), let end = WorkClock.parseAbsolute(b),
+                    OvertimeCalculator.truncateToMinute(start) < OvertimeCalculator.truncateToMinute(end)
+                else { bad = true; return }
+                let record = AppliedOvertimeRecord(
+                    start: start, end: end, instanceID: stringValue(obj["processInstanceId"]) ?? id,
+                    status: status, title: stringValue(obj["processInstanceTitle"] ?? obj["title"]))
+                if !records.contains(record) { records.append(record) }
             }
         }
-
-        extractDays(from: root)
-        return days.sorted().map {
-            AppliedOvertimeRecord(day: $0, instanceID: instanceID, status: status, title: title)
-        }
+        visit(decode(fields), depth: 0)
+        return (records, bad || records.isEmpty)
     }
 
     public static func forecast(_ data: Data) throws -> OvertimeForecast {
@@ -1366,12 +1448,14 @@ public enum OvertimeResponse {
             throw DingTalkError.unexpectedResponse
         }
         let container = root["result"] as? Object ?? root["data"] as? Object ?? root
-        let rawNodes = (container["workflowActivityRuleVOs"] as? [Object])
-            ?? (container["workflow_activity_rule_vos"] as? [Object])
-            ?? (container["activityRules"] as? [Object])
-            ?? []
-        let explicitSuccess = boolValue(container["forecastSuccess"] ?? container["success"])
-        let success = explicitSuccess ?? !rawNodes.isEmpty
+        let nodeValue =
+            container["workflowActivityRuleVOs"] ?? container["workflow_activity_rule_vos"]
+            ?? container["activityRules"]
+        guard let rawNodes = (nodeValue ?? []) as? [Object] else { throw DingTalkError.unexpectedResponse }
+        let success =
+            (container["forecastSuccess"] as? NSNumber).map {
+                CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue
+            } ?? false
 
         let nodes: [OvertimeForecastNode] = rawNodes.enumerated().map { index, item in
             let id = stringValue(item["activityId"] ?? item["id"]) ?? "node_\(index)"
@@ -1405,11 +1489,14 @@ public enum OvertimeResponse {
                     selfSelectTokens.contains(where: value.contains)
                 }
             }()
-            let targetSelect = explicitTargetSelect ?? semanticSelfSelect
-            let required = boolValue(item["required"] ?? item["isRequired"])
-                ?? (targetSelect ? (boolValue(workflowActor?["required"]) ?? true) : false)
+            let targetSelect =
+                explicitTargetSelect == true || semanticSelfSelect || boolValue(workflowActor?["targetSelect"]) == true
+            let required =
+                (boolValue(item["required"] ?? item["isRequired"])
+                    ?? (targetSelect && workflowActor?["required"] == nil))
+                || (targetSelect && boolValue(workflowActor?["required"]) == true)
             var actors: [String] = []
-            for key in ["actors", "approvers", "users", "userList", "actorList"] {
+            for key in ["activityActioners", "actors", "approvers", "users", "userList", "actorList"] {
                 if let list = item[key] as? [Any] {
                     for entry in list {
                         if let name = entry as? String, !name.isEmpty {
@@ -1435,15 +1522,17 @@ public enum OvertimeResponse {
             )
         }
 
-        return OvertimeForecast(success: success, nodes: nodes)
+        let explicitBlock = boolValue(container["hasRequiredSelfSelect"]) == true
+        return OvertimeForecast(success: success, nodes: nodes, requiredSelfSelect: explicitBlock)
     }
 
     public static func createdInstanceID(_ data: Data) -> String? {
         guard let root = parseJSON(data) as? Object else { return nil }
         let containers = [root["result"] as? Object, root["data"] as? Object, root].compactMap { $0 }
         for obj in containers {
-            if let id = stringValue(obj["instanceId"] ?? obj["processInstanceId"] ?? obj["id"]),
-               !id.isEmpty {
+            if let id = (obj["instanceId"] ?? obj["processInstanceId"]) as? String,
+                !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
                 return id
             }
         }
@@ -1514,30 +1603,11 @@ public enum OvertimeResponse {
         return nil
     }
 
-    private static func pairLabels(_ raw: Any?) -> (String, String) {
-        if let arr = raw as? [Any] {
-            let strings = arr.compactMap(stringValue).filter { !$0.isEmpty }
-            if strings.count >= 2 { return (strings[0], strings[1]) }
-        }
-        if let str = raw as? String {
-            let parts = str.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            if parts.count >= 2 { return (parts[0], parts[1]) }
-        }
-        return ("开始时间", "结束时间")
-    }
-
-    private static func extractLeadingDate(_ text: String) -> String? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 10 else { return nil }
-        let prefix = String(trimmed.prefix(10))
-        let parts = prefix.split(separator: "-", omittingEmptySubsequences: false)
-        guard parts.count == 3,
-              parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
-              parts.allSatisfy({ $0.allSatisfy(\.isNumber) }),
-              WorkClock.date("00:00", on: prefix) != nil else {
-            return nil
-        }
-        return prefix
+    private static func pairLabels(_ raw: Any?) -> (String, String)? {
+        let values = (raw as? [String]) ?? (raw as? String)?.components(separatedBy: ",") ?? []
+        let parts = values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard parts.count == 2, !parts.contains(""), parts[0] != parts[1] else { return nil }
+        return (parts[0], parts[1])
     }
 
     private static func stringValue(_ value: Any?) -> String? {

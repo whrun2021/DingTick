@@ -6,6 +6,8 @@ import DingTickCore
 
 @Observable
 final class AppModel {
+    let overtimeService = OvertimeService()
+    var overtimeSubmitting = false
     private static let accountKey = "boundAccount"
     private static let daysKey = "attendanceDays"
     private static let skinKey = "selectedSkin"

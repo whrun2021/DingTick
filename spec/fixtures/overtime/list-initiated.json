@@ -1,30 +1,35 @@
 {
-  "ok": true,
+  "success": true,
   "result": {
-    "list": [
+    "hasMore": true,
+    "processInstanceList": [
       {
         "processInstanceId": "INST-DEMO-001",
-        "status": "RUNNING",
-        "result": "",
-        "title": "张示例提交的加班申请单"
+        "processInstanceTitle": "合成测试单",
+        "processInstanceResult": "",
+        "processInstanceStatus": "RUNNING",
+        "processInstanceCreateTime": 1781000000000
       },
       {
         "processInstanceId": "INST-DEMO-002",
-        "status": "TERMINATED",
-        "result": "",
-        "title": "已撤销加班单"
+        "processInstanceTitle": "合成测试单",
+        "processInstanceResult": "",
+        "processInstanceStatus": "TERMINATED",
+        "processInstanceCreateTime": 1781000000001
       },
       {
         "processInstanceId": "INST-DEMO-003",
-        "status": "COMPLETED",
-        "result": "refuse",
-        "title": "已拒绝加班单"
+        "processInstanceTitle": "合成测试单",
+        "processInstanceResult": "refuse",
+        "processInstanceStatus": "COMPLETED",
+        "processInstanceCreateTime": 1781000000002
       },
       {
         "processInstanceId": "INST-DEMO-004",
-        "status": "COMPLETED",
-        "result": "agree",
-        "title": "已通过加班单"
+        "processInstanceTitle": "合成测试单",
+        "processInstanceResult": "agree",
+        "processInstanceStatus": "COMPLETED",
+        "processInstanceCreateTime": 1781000000003
       }
     ]
   }

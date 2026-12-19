@@ -19,6 +19,7 @@ function readInitialDayFromQuery(): string | null {
 function OvertimeWindow() {
   const [state, setState] = useState<AppStateDto | null>(null);
   const [failed, setFailed] = useState(false);
+  const [navigation, setNavigation] = useState(0);
   const [initialDay, setInitialDay] = useState<string | null>(readInitialDayFromQuery);
 
   useEffect(() => {
@@ -48,11 +49,24 @@ function OvertimeWindow() {
         else unsubscribe = stop;
       })
       .catch(() => setFailed(true));
-    bridge.getState().then(receive).catch(() => setFailed(true));
+    bridge
+      .getState()
+      .then(receive)
+      .catch(() => setFailed(true));
 
+    function navigate(day: string) {
+      if (disposed || !day) return;
+      setInitialDay(day);
+      setNavigation((n) => n + 1);
+    }
+    function receiveNavigation(e: MessageEvent) {
+      if (e.origin === location.origin && typeof e.data?.overtimeDay === "string")
+        navigate(e.data.overtimeDay);
+    }
+    window.addEventListener("message", receiveNavigation);
     if (isTauriRuntime) {
       listen<string>("overtime://select-day", (event) => {
-        if (!disposed && event.payload) setInitialDay(event.payload);
+        navigate(event.payload);
       })
         .then((stop) => {
           if (disposed) stop();
@@ -65,17 +79,14 @@ function OvertimeWindow() {
       disposed = true;
       unsubscribe?.();
       unlistenDay?.();
+      window.removeEventListener("message", receiveNavigation);
     };
   }, []);
 
   if (failed || !state?.account) {
     return (
       <div className="grid place-items-center h-screen bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300 text-sm">
-        {failed
-          ? "读取失败，请重新打开加班申请窗口"
-          : state
-            ? "请先在托盘面板中连接钉钉"
-            : "正在读取考勤…"}
+        {failed ? "读取失败，请重新打开加班申请窗口" : state ? "请先在托盘面板中连接钉钉" : "正在读取考勤…"}
       </div>
     );
   }
@@ -87,6 +98,7 @@ function OvertimeWindow() {
       accountLabel={state.account.label}
       today={state.today}
       initialDay={initialDay}
+      navigation={navigation}
       onClose={() => {
         if (isTauriRuntime) {
           void getCurrentWindow().close();
