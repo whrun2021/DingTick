@@ -117,7 +117,7 @@ private struct WorkbenchView: View {
     }
 
     var body: some View {
-        let today = WorkClock.calendar.startOfDay(for: model.now)
+        let today = model.todayStart
 
         HStack(spacing: 0) {
             sidebar

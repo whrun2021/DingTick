@@ -24,7 +24,8 @@ final class AppModel {
     private(set) var account: Account?
     private(set) var snapshot: Snapshot?
     private(set) var accounts: [Account]?
-    private(set) var now = Date()
+    private(set) var now: Date
+    private(set) var todayStart: Date
     private(set) var syncing = false
     private(set) var connecting = false
     private(set) var issue: DingTalkError?
@@ -52,6 +53,9 @@ final class AppModel {
     private var systemInactive = false
 
     init() {
+        let initialNow = Date()
+        now = initialNow
+        todayStart = WorkClock.calendar.startOfDay(for: initialNow)
         Self.migrateLegacyDefaultsIfNeeded(into: defaults)
         skin = AppSkin.resolve(defaults.string(forKey: Self.skinKey))
         if defaults.object(forKey: Self.startReminderLeadMinutesKey) != nil {
@@ -424,6 +428,10 @@ final class AppModel {
     @discardableResult
     private func updateClock() -> Bool {
         now = Date()
+        let startOfDay = WorkClock.calendar.startOfDay(for: now)
+        if startOfDay != todayStart {
+            todayStart = startOfDay
+        }
         guard let snapshot, snapshot.day != WorkClock.day(now) else { return false }
         loadDay()
         return true

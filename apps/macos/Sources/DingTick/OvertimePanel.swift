@@ -39,6 +39,12 @@ struct OvertimePanel: View {
     @State private var reviewSelectFields: Set<String> = []
     @State private var receiptDate: Date?
     @State private var focusRevision = 0
+    @State private var candidatesAsOf = Date()
+    @State private var composingFields: Set<String> = []
+    @State private var draftResetToken = 0
+    @State private var reasonFocused = false
+    @State private var reasonFocusRequestToken = 0
+    private var isComposingText: Bool { !composingFields.isEmpty }
     private var draftMonth: String { draft.day.isEmpty ? currentMonthKey : String(draft.day.prefix(7)) }
     private var pending: [AppliedOvertimeRecord] {
         history.records.filter {
@@ -110,7 +116,7 @@ struct OvertimePanel: View {
         return OvertimeCalculator.candidates(
             days: monthDays,
             todaySnapshot: liveSnapshot,
-            now: model.now,
+            now: candidatesAsOf,
             rule: rule,
             appliedByDay: appliedByDay
         )
@@ -246,9 +252,12 @@ struct OvertimePanel: View {
             guard !loading, checkedMonth != draftMonth else { return }
             await refreshHistory()
         }
-        .task(id: previewRevision) { await runForecastDebounced() }
+        .task(id: "\(previewRevision)-\(isComposingText)") { await runForecastDebounced() }
         .onAppear { model.approveOvertimeWindowClose = { !confirming && mayDiscard() } }
         .onDisappear { model.approveOvertimeWindowClose = nil }
+        .onChange(of: model.snapshot) {
+            candidatesAsOf = Date()
+        }
         .onChange(of: confirmedEndForDraft) { _, confirmedEnd in
             guard let confirmedEnd, let selectedEstimateEnd, !submitted, !model.overtimeSubmitting else { return }
             if draft.endText == OvertimeCalculator.formatDateTime(selectedEstimateEnd) {
@@ -268,7 +277,13 @@ struct OvertimePanel: View {
         .onChange(of: confirming || model.overtimeSubmitting) { _, busy in
             guard !busy, let target = returnFocus else { return }
             returnFocus = nil
-            focusedField = disabledReason == nil ? target : .reason
+            let destination: PanelFocus = disabledReason == nil ? target : .reason
+            if destination == .reason {
+                focusedField = nil
+                reasonFocusRequestToken += 1
+            } else {
+                focusedField = destination
+            }
         }
         .onChange(of: model.overtimeSubmitting) { _, busy in
             if !busy, history.records.contains(where: { $0.status == "SENDING" }) {
@@ -692,9 +707,16 @@ struct OvertimePanel: View {
                 Spacer()
                 if let candidate = selectedCandidate {
                     Button(candidate.isLiveOngoing ? "使用最新暂估时间" : "恢复打卡时间") {
-                        guard updateStart(OvertimeCalculator.formatDateTime(candidate.start)) else { return }
-                        draft.endText = OvertimeCalculator.formatDateTime(candidate.end)
-                        selectedEstimateEnd = candidate.isLiveOngoing ? candidate.end : nil
+                        let resolved: OvertimeCandidate
+                        if candidate.isLiveOngoing {
+                            candidatesAsOf = Date()
+                            resolved = candidates.first { $0.day == candidate.day } ?? candidate
+                        } else {
+                            resolved = candidate
+                        }
+                        guard updateStart(OvertimeCalculator.formatDateTime(resolved.start)) else { return }
+                        draft.endText = OvertimeCalculator.formatDateTime(resolved.end)
+                        selectedEstimateEnd = resolved.isLiveOngoing ? resolved.end : nil
                         invalidate()
                         validationMessage = nil
                     }
@@ -721,7 +743,9 @@ struct OvertimePanel: View {
                             alignment: .leading,
                             monospaced: true,
                             width: nil,
-                            accessibilityLabel: schema?.dateRange?.startLabel ?? "开始时间"
+                            accessibilityLabel: schema?.dateRange?.startLabel ?? "开始时间",
+                            resetToken: draftResetToken,
+                            onComposingChange: { setComposing($0, field: "start") }
                         )
                         Button("−15") { adjustDraftTime(isStart: true, minutes: -15) }
                             .buttonStyle(TactileActionButtonStyle(variant: .secondary, compact: true))
@@ -748,7 +772,9 @@ struct OvertimePanel: View {
                             alignment: .leading,
                             monospaced: true,
                             width: nil,
-                            accessibilityLabel: schema?.dateRange?.endLabel ?? "结束时间"
+                            accessibilityLabel: schema?.dateRange?.endLabel ?? "结束时间",
+                            resetToken: draftResetToken,
+                            onComposingChange: { setComposing($0, field: "end") }
                         )
                         Button("−15") { adjustDraftTime(isStart: false, minutes: -15) }
                             .buttonStyle(TactileActionButtonStyle(variant: .secondary, compact: true))
@@ -910,7 +936,9 @@ struct OvertimePanel: View {
                             ),
                             alignment: .trailing,
                             width: 204,
-                            accessibilityLabel: extra.label
+                            accessibilityLabel: extra.label,
+                            resetToken: draftResetToken,
+                            onComposingChange: { setComposing($0, field: "extra:\(extra.label)") }
                         )
                     }
                     .padding(.vertical, 6)
@@ -931,7 +959,7 @@ struct OvertimePanel: View {
 
     private var reasonCard: some View {
         let label = schema?.reasonField?.label ?? "加班原因"
-        let editorShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let placeholder = schema?.reasonField?.placeholder ?? "请由本人填写具体加班事由（必填）"
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text(label)
@@ -939,22 +967,27 @@ struct OvertimePanel: View {
                 Text("必填").font(.caption).foregroundStyle(.secondary)
                 Spacer()
             }
-            TextEditor(text: Binding(
-                get: { draft.reason },
-                set: {
-                    draft.reason = $0
-                    invalidate()
-                    validationMessage = nil
+            GlassTextEditor(
+                placeholder: placeholder,
+                text: Binding(
+                    get: { draft.reason },
+                    set: {
+                        draft.reason = $0
+                        invalidate()
+                        validationMessage = nil
+                    }
+                ),
+                accessibilityLabel: label,
+                resetToken: draftResetToken,
+                focusRequestToken: reasonFocusRequestToken,
+                isComposing: composingFields.contains("reason"),
+                onComposingChange: { setComposing($0, field: "reason") },
+                onFocusChange: {
+                    reasonFocused = $0
+                    if $0 { focusedField = .reason }
+                    else if focusedField == .reason { focusedField = nil }
                 }
-            ))
-            .font(.system(size: 13))
-            .scrollContentBackground(.hidden)
-            .accessibilityLabel(label)
-            .focused($focusedField, equals: .reason)
-            .frame(height: 76)
-            .padding(6)
-            .background { editorShape.fill(palette.pillFill) }
-            .overlay { editorShape.strokeBorder(palette.pillBorder, lineWidth: 0.75) }
+            )
         }
         .padding(13)
         .bentoCard(cornerRadius: 15)
@@ -1021,6 +1054,10 @@ struct OvertimePanel: View {
                 }
             } else if let forecastError {
                 Text("审批流预演暂不可用：\(forecastError)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if draft.parsedInterval != nil && !loading && checkedMonth == draftMonth && !deptID.isEmpty && deptID != "-1" && schema?.supportLevel.isFull == true {
+                Text("输入完成后将自动预演审批流…")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -1288,9 +1325,19 @@ struct OvertimePanel: View {
         previewRevision += 1
     }
 
+    private func setComposing(_ active: Bool, field: String) {
+        if active {
+            composingFields.insert(field)
+        } else {
+            composingFields.remove(field)
+        }
+    }
+
     private func installDraft(_ value: OvertimeDraft) {
         initialDraft = value
         draft = value
+        composingFields.removeAll()
+        draftResetToken += 1
         editedSelectFields = []
         reviewSelectFields = []
         selectedEstimateEnd = nil
@@ -1406,7 +1453,7 @@ struct OvertimePanel: View {
         guard disabledReason == nil, let schema else { return }
         acknowledge = false
         validationMessage = nil
-        let opener = focusedField ?? .submit
+        let opener: PanelFocus = reasonFocused ? .reason : (focusedField ?? .submit)
         let result = submission.requestConfirmation(
             draft: draft,
             schema: schema,
@@ -1555,6 +1602,7 @@ struct OvertimePanel: View {
 
         await loadTemplateDetails(generation: generation)
         guard !Task.isCancelled, generation == reloadToken else { return }
+        candidatesAsOf = Date()
         loading = false
         previewRevision += 1
     }
@@ -1654,24 +1702,31 @@ struct OvertimePanel: View {
     }
 
     private func runForecastDebounced() async {
-        guard !submitted, !loading, checkedMonth == draftMonth, !deptID.isEmpty, deptID != "-1",
+        guard !isComposingText, forecast == nil, forecastError == nil,
+            !submitted, !loading, checkedMonth == draftMonth, !deptID.isEmpty, deptID != "-1",
             let template = selectedTemplate, let schema, schema.supportLevel.isFull, draft.parsedInterval != nil
         else { return }
         let revision = previewRevision
-        forecasting = true
         do {
-            try await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled, revision == previewRevision else { return }
+            try await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, revision == previewRevision, !isComposingText else { return }
+            forecasting = true
+            defer {
+                if revision == previewRevision {
+                    forecasting = false
+                }
+            }
             let result = try await model.overtimeService.forecastProcess(
                 for: account, processCode: template.processCode,
                 deptID: deptID, draft: draft, schema: schema)
             guard !Task.isCancelled, revision == previewRevision else { return }
             forecast = result
+        } catch is CancellationError {
+            return
         } catch {
             guard !Task.isCancelled, revision == previewRevision else { return }
             forecastError = (error as? DingTalkError)?.message ?? "审批流预演失败"
         }
-        forecasting = false
     }
 }
 
@@ -1735,6 +1790,398 @@ private struct GlassSelectControl: View {
     }
 }
 
+private final class IMEAwareTextView: NSTextView {
+    var onMarkedTextChange: ((Bool) -> Void)?
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        onMarkedTextChange?(hasMarkedText())
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        onMarkedTextChange?(hasMarkedText())
+    }
+
+    override func insertText(_ string: Any, replacementRange: NSRange) {
+        super.insertText(string, replacementRange: replacementRange)
+        onMarkedTextChange?(hasMarkedText())
+    }
+}
+
+private struct GlassTextEditor: View {
+    let placeholder: String
+    @Binding var text: String
+    var accessibilityLabel: String
+    var resetToken: Int = 0
+    var focusRequestToken: Int = 0
+    var isComposing: Bool = false
+    var onComposingChange: ((Bool) -> Void)? = nil
+    var onFocusChange: ((Bool) -> Void)? = nil
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isFocused = false
+    @State private var hovered = false
+
+    var body: some View {
+        let palette = SkinPalette(skin: .standard, colorScheme: colorScheme)
+        let editorShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+
+        ZStack(alignment: .topLeading) {
+            if text.isEmpty && !isComposing {
+                Text(placeholder)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary.opacity(0.65))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .allowsHitTesting(false)
+            }
+            AppKitTextEditor(
+                text: $text,
+                accessibilityLabel: accessibilityLabel,
+                resetToken: resetToken,
+                focusRequestToken: focusRequestToken,
+                onComposingChange: onComposingChange,
+                onFocusChange: { focused in
+                    isFocused = focused
+                    onFocusChange?(focused)
+                }
+            )
+            .frame(height: 88)
+        }
+        .background { editorShape.fill(palette.pillFill) }
+        .overlay {
+            editorShape.strokeBorder(
+                isFocused
+                    ? palette.brandPrimary.opacity(0.85)
+                    : (hovered ? palette.buttonSecondaryBorder : palette.pillBorder),
+                lineWidth: isFocused ? 1.25 : 0.75
+            )
+        }
+        .contentShape(editorShape)
+        .onHover { hovered = $0 }
+    }
+}
+
+private struct AppKitTextEditor: NSViewRepresentable {
+    @Binding var text: String
+    let accessibilityLabel: String
+    let resetToken: Int
+    let focusRequestToken: Int
+    let onComposingChange: ((Bool) -> Void)?
+    let onFocusChange: ((Bool) -> Void)?
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+
+        let textView = IMEAwareTextView()
+        textView.delegate = context.coordinator
+        textView.drawsBackground = false
+        textView.backgroundColor = .clear
+        textView.font = .systemFont(ofSize: 13)
+        textView.textColor = .labelColor
+        textView.insertionPointColor = .controlAccentColor
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainerInset = NSSize(width: 6, height: 8)
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.lineFragmentPadding = 4
+        textView.isEditable = isEnabled
+        textView.isSelectable = true
+        textView.setAccessibilityLabel(accessibilityLabel)
+        textView.string = text
+        textView.onMarkedTextChange = { [weak coordinator = context.coordinator, weak textView] _ in
+            guard let textView else { return }
+            coordinator?.syncIfUnmarked(textView)
+        }
+
+        scrollView.documentView = textView
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let textView = scrollView.documentView as? IMEAwareTextView else { return }
+
+        if textView.isEditable != isEnabled {
+            textView.isEditable = isEnabled
+        }
+        if textView.accessibilityLabel() != accessibilityLabel {
+            textView.setAccessibilityLabel(accessibilityLabel)
+        }
+        if focusRequestToken != context.coordinator.lastFocusRequestToken {
+            context.coordinator.lastFocusRequestToken = focusRequestToken
+            if let window = textView.window {
+                window.makeFirstResponder(textView)
+            }
+        }
+        if resetToken != context.coordinator.lastResetToken {
+            context.coordinator.lastResetToken = resetToken
+            if textView.hasMarkedText() {
+                textView.unmarkText()
+            }
+            if textView.string != text {
+                textView.string = text
+            }
+            context.coordinator.lastCommittedText = text
+            context.coordinator.reportComposing(false)
+            return
+        }
+        if !context.coordinator.isUpdatingFromAppKit,
+           !textView.hasMarkedText(),
+           text != context.coordinator.lastCommittedText {
+            if textView.string != text {
+                let maxLength = (text as NSString).length
+                let clampedRanges = textView.selectedRanges.compactMap { value -> NSValue? in
+                    let range = value.rangeValue
+                    let location = min(range.location, maxLength)
+                    let length = min(range.length, maxLength - location)
+                    return NSValue(range: NSRange(location: location, length: length))
+                }
+                textView.string = text
+                if !clampedRanges.isEmpty {
+                    textView.selectedRanges = clampedRanges
+                }
+            }
+            context.coordinator.lastCommittedText = text
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: AppKitTextEditor
+        var lastCommittedText: String
+        var lastResetToken: Int
+        var lastFocusRequestToken: Int
+        var lastComposing = false
+        var isUpdatingFromAppKit = false
+
+        init(_ parent: AppKitTextEditor) {
+            self.parent = parent
+            self.lastCommittedText = parent.text
+            self.lastResetToken = parent.resetToken
+            self.lastFocusRequestToken = parent.focusRequestToken
+        }
+
+        func reportComposing(_ active: Bool) {
+            guard active != lastComposing else { return }
+            lastComposing = active
+            parent.onComposingChange?(active)
+        }
+
+        func syncIfUnmarked(_ textView: NSTextView, forceEndComposing: Bool = false) {
+            let composing = forceEndComposing ? false : textView.hasMarkedText()
+            reportComposing(composing)
+            guard !composing else { return }
+            let current = textView.string
+            guard current != lastCommittedText else { return }
+            lastCommittedText = current
+            isUpdatingFromAppKit = true
+            parent.text = current
+            isUpdatingFromAppKit = false
+        }
+
+        func textDidBeginEditing(_ notification: Notification) {
+            parent.onFocusChange?(true)
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            syncIfUnmarked(textView)
+        }
+
+        func textDidEndEditing(_ notification: Notification) {
+            parent.onFocusChange?(false)
+            guard let textView = notification.object as? NSTextView else {
+                reportComposing(false)
+                return
+            }
+            syncIfUnmarked(textView, forceEndComposing: true)
+        }
+    }
+}
+
+private final class FocusableTextFieldContainer: NSView {
+    let textField = NSTextField()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        textField.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(textField)
+        NSLayoutConstraint.activate([
+            textField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            textField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            textField.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if textField.isEditable, let window {
+            window.makeFirstResponder(textField)
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+}
+
+private struct AppKitTextField: NSViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    let alignment: TextAlignment
+    let monospaced: Bool
+    let accessibilityLabel: String
+    let resetToken: Int
+    let onComposingChange: ((Bool) -> Void)?
+    let onFocusChange: ((Bool) -> Void)?
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> FocusableTextFieldContainer {
+        let container = FocusableTextFieldContainer()
+        let field = container.textField
+        field.delegate = context.coordinator
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.cell?.wraps = false
+        field.lineBreakMode = .byTruncatingTail
+        field.textColor = .labelColor
+        field.placeholderString = placeholder
+        field.alignment = alignment == .trailing ? .right : (alignment == .center ? .center : .left)
+        field.font = monospaced
+            ? .monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
+            : .systemFont(ofSize: 12.5)
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.setContentHuggingPriority(.required, for: .vertical)
+        field.isEditable = isEnabled
+        field.isSelectable = true
+        field.setAccessibilityLabel(accessibilityLabel)
+        field.stringValue = text
+        return container
+    }
+
+    func updateNSView(_ container: FocusableTextFieldContainer, context: Context) {
+        context.coordinator.parent = self
+        let field = container.textField
+        if field.isEditable != isEnabled {
+            field.isEditable = isEnabled
+        }
+        if field.placeholderString != placeholder {
+            field.placeholderString = placeholder
+        }
+        if field.accessibilityLabel() != accessibilityLabel {
+            field.setAccessibilityLabel(accessibilityLabel)
+        }
+        let targetAlignment: NSTextAlignment = alignment == .trailing ? .right : (alignment == .center ? .center : .left)
+        if field.alignment != targetAlignment {
+            field.alignment = targetAlignment
+        }
+
+        let editor = field.currentEditor() as? NSTextView
+        let hasMarked = editor?.hasMarkedText() ?? false
+
+        if resetToken != context.coordinator.lastResetToken {
+            context.coordinator.lastResetToken = resetToken
+            if hasMarked {
+                editor?.unmarkText()
+            }
+            if field.stringValue != text {
+                field.stringValue = text
+            }
+            context.coordinator.lastCommittedText = text
+            context.coordinator.reportComposing(false)
+            return
+        }
+        if !context.coordinator.isUpdatingFromAppKit,
+           !hasMarked,
+           text != context.coordinator.lastCommittedText {
+            if field.stringValue != text {
+                field.stringValue = text
+            }
+            context.coordinator.lastCommittedText = text
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: AppKitTextField
+        var lastCommittedText: String
+        var lastResetToken: Int
+        var lastComposing = false
+        var isUpdatingFromAppKit = false
+
+        init(_ parent: AppKitTextField) {
+            self.parent = parent
+            self.lastCommittedText = parent.text
+            self.lastResetToken = parent.resetToken
+        }
+
+        func reportComposing(_ active: Bool) {
+            guard active != lastComposing else { return }
+            lastComposing = active
+            parent.onComposingChange?(active)
+        }
+
+        private func syncIfUnmarked(_ field: NSTextField, forceEndComposing: Bool = false) {
+            let hasMarked = forceEndComposing ? false : ((field.currentEditor() as? NSTextView)?.hasMarkedText() ?? false)
+            reportComposing(hasMarked)
+            guard !hasMarked else { return }
+            let current = field.stringValue
+            guard current != lastCommittedText else { return }
+            lastCommittedText = current
+            isUpdatingFromAppKit = true
+            parent.text = current
+            isUpdatingFromAppKit = false
+        }
+
+        func controlTextDidBeginEditing(_ notification: Notification) {
+            parent.onFocusChange?(true)
+        }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField else { return }
+            syncIfUnmarked(field)
+        }
+
+        func controlTextDidEndEditing(_ notification: Notification) {
+            parent.onFocusChange?(false)
+            guard let field = notification.object as? NSTextField else {
+                reportComposing(false)
+                return
+            }
+            syncIfUnmarked(field, forceEndComposing: true)
+        }
+    }
+}
+
 private struct GlassTextField: View {
     let placeholder: String
     @Binding var text: String
@@ -1742,30 +2189,27 @@ private struct GlassTextField: View {
     var monospaced: Bool = false
     var width: CGFloat? = 204
     var accessibilityLabel: String? = nil
+    var resetToken: Int = 0
+    var onComposingChange: ((Bool) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
-    @FocusState private var isFocused: Bool
+    @State private var isFocused = false
     @State private var hovered = false
 
     var body: some View {
         let palette = SkinPalette(skin: .standard, colorScheme: colorScheme)
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
 
-        let field = TextField(placeholder, text: $text)
-            .textFieldStyle(.plain)
-            .font(.system(size: 12.5))
-            .multilineTextAlignment(alignment)
-            .focused($isFocused)
-            .accessibilityLabel(accessibilityLabel ?? placeholder)
-
-        Group {
-            if monospaced {
-                field.monospacedDigit()
-            } else {
-                field
-            }
-        }
-        .padding(.horizontal, 10)
+        AppKitTextField(
+            placeholder: placeholder,
+            text: $text,
+            alignment: alignment,
+            monospaced: monospaced,
+            accessibilityLabel: accessibilityLabel ?? placeholder,
+            resetToken: resetToken,
+            onComposingChange: onComposingChange,
+            onFocusChange: { isFocused = $0 }
+        )
         .frame(width: width, height: 30)
         .frame(maxWidth: width == nil ? .infinity : nil)
         .background { shape.fill(palette.pillFill) }

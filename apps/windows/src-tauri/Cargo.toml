@@ -1,6 +1,6 @@
 [package]
 name = "dingtick-windows"
-version = "0.7.0"
+version = "0.8.0"
 description = "叮刻 (DingTick) Windows 桌面考勤计时与钉钉打卡面板"
 authors = ["WorkTerminal Contributors"]
 edition = "2021"

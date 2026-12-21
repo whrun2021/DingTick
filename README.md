@@ -1,7 +1,7 @@
 <div align="center">
   <img src="apps/windows/src-tauri/icons/128x128@2x.png" width="88" height="88" alt="叮刻 DingTick 图标" />
   <h1>叮刻 (DingTick)</h1>
-  <p><strong>原生轻量级的跨平台钉钉考勤倒计时、全屏防漏打卡提醒与工时统计桌面助手</strong></p>
+  <p><strong>原生轻量级的跨平台钉钉考勤倒计时、全屏防漏打卡提醒、工时统计、加班申请与在线更新桌面助手</strong></p>
   <p>
     支持 <strong>macOS</strong>（菜单栏常驻 · Swift 6 + SwiftUI + AppKit）与 <strong>Windows</strong>（系统托盘 &amp; 桌面悬浮胶囊 · Tauri v2 + React + Rust）
   </p>
@@ -17,7 +17,7 @@
 
 ---
 
-**叮刻 (DingTick)** 通过钉钉官方开源 CLI [`dingtalk-workspace-cli (dws)`](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli) 自动同步你的个人钉钉排班、班次午休时段与实时打卡记录，将其转化为清晰直观的桌面考勤面板、多显示器全屏防漏打卡提醒以及月度工时统计日历，助你精准把握上下班节点、告别忘记打卡。
+**叮刻 (DingTick)** 通过钉钉官方开源 CLI [`dingtalk-workspace-cli (dws)`](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli) 自动同步你的个人钉钉排班、班次午休时段与实时打卡记录，提供清晰的桌面考勤面板、多显示器全屏防漏打卡提醒，并在统一工作台中集成月度工时统计日历、加班申请自动填充与确认提交以及应用内在线更新，助你精准把握上下班节点、告别忘记打卡。
 
 ---
 
@@ -37,21 +37,31 @@
 - **下班 10 秒倒计时圆环与绿光提醒**：确认卡点进入最后 10 秒时，屏幕中央弹出圆形倒计时表盘（最后 3 秒高亮提示）；到点切换为翡翠绿全屏呼吸光晕与「请打下班卡」提示胶囊，可在面板点击「停止绿色提醒」停止。
 - **系统通知与休眠/锁屏感知**：暂估参考下班点到点时发送系统核对通知；锁屏或系统休眠时自动隐藏浮层，唤醒或解锁后立即重新同步最新状态。设置页提供独立的「预览上班提醒」与「预览下班提醒」（下班预览含 3 秒倒计时），可随时安全试看效果。
 
-### 3. 工作台
-- **多维工时汇总**：顶部三联卡片展示 `本周工时` / `所选周工时`、`本月工时`（含出勤天数与日均工时）及 `本月加班`（含加班天数）。
+### 3. 统一工作台与考勤统计
+- **侧栏一体化工作台**：将 **考勤统计**、**加班申请** 与 **软件更新** 整合进统一独立窗口（macOS 原生毛玻璃材质、Windows 深色玻璃界面并支持窗口自适应缩放），左侧常驻当前组织与账号信息，切换页面互不干扰。
+- **多维工时汇总**：顶部三联卡片展示 `本周工时` / `所选周工时`、`本月工时`（含完整打卡天数与日均工时）及 `本月打卡加班估算`（工作日按确认卡点或计划下班时间计算，已知休息日按完整打卡时段计算）。
 - **月历视图与状态图例**：按周一至周日排列，直观标识「完整」（绿色）、「在岗」（靛蓝）与「异常」（橙色）状态，支持跨月切换与一键回到「今天」。
 - **单日精准明细**：精确到秒显示上班、下班打卡时间与工作/加班时长；自动扣除已知班次休息时段（无当日排班缓存的历史日期会明确标注），跨午夜下班打卡自动显示「次日」标签。
 - **缺卡与异常清单**：自动汇总当月 `迟到`、`早退`、`缺上班卡`、`缺下班卡`、`全天缺卡`、`旷工` 与 `时间异常`，点击条目即可定位到对应日期查看详情。
 - **本地 30 天快照缓存**：本地持久化保存最近 30 天每日考勤快照，打开考勤统计时优先展示缓存，并按周（3 路并发、优先当前选中周）同步最新记录。
-- **加班申请与软件更新**：在工作台侧栏切换到「加班申请」或「软件更新」。软件更新页支持查看当前版本和手动检查最新正式版。
 
-### 4. 三套主题皮肤
+### 4. 加班申请（自动填充与确认提交）
+- **候选加班日汇总与规则核算**：自动查询企业加班规则（无权限或不可用时回退默认规则并明确标注来源），按起算门槛、晚餐/休息扣除时段（支持跨午夜展开）与步长取整规则自动生成本月候选加班日；支持选择今日进行中的暂估时段，也支持 `±15` 分钟快捷微调或手动填写最长 31 天的任意区间。
+- **双路模板发现与降级兜底**：优先调用 `attendance +get-approve-template` 发现加班审批模板，为空时自动回退 `oa +search-forms --query 加班`，并按账号记住上次选择的模板。动态渲染经典 OA 表单的假日/核算方式下拉项与附加文本字段；遇宜搭表单、必填附件或不支持的必填控件时自动进入降级模式，提供一键 **复制摘要并在钉钉打开**（官方 AppLink）。
+- **历史核验与防重复保护**：拉取本月已发起申请及明细并维护本地防重提交账本，标明 `未申请`、`已申请`、`已提交` 与 `核验未知` 状态；区间重叠时硬拦截提交，同日分段申请需显式勾选确认，超时或中断后持续保护原时段避免重复提单。
+- **只读预演与严格确认门禁**：编辑表单后自动调用只读 `forecast-process` 预览审批人与抄送节点（支持中文输入法组合态保护，避免预演打断输入），检测必填自选审批人时引导至钉钉完成。**「加班原因」始终留空由本人填写**；正式调用 `oa approval create-instance` 前须在二次确认窗口核对完整快照并显式确认。
+
+### 5. 应用内在线更新
+- **版本检测与更新说明**：在 **工作台 → 软件更新** 展示当前版本号、处理器架构与 DWS 内置状态，随时手动检查 GitHub Releases 最新正式版（**未连接钉钉时同样可用**），并展示发布日期、安装包体积与格式化的更新说明。
+- **安全校验与一键重启**：点击 **更新并重启** 后自动匹配当前系统架构与 `with-dws` / `without-dws` 版本，实时展示下载与校验进度。macOS 会依次校验 DMG 的 SHA-256、Developer ID 签名、团队、应用标识、公证状态及版本，随后原子替换 `.app` 并重启（启动失败自动回滚）；Windows 通过 Tauri Updater 校验签名更新清单（`windows-x64-*.json`）后拉起安装程序。同时始终保留 **手动下载** 入口。
+
+### 6. 三套主题皮肤
 - 内置 **默认（原生静谧玻璃）**、**圣诞限定（飘雪圣诞树 · 礼物铃铛）** 与 **春节限定（大红喜庆 · 烟花鞭炮）** 三套皮肤（macOS 默认皮肤自动跟随系统浅色/深色模式）。
 - 可在主面板右上角一键切换，或在设置页直观预览选择。
 
-### 5. 自适应低扰轮询与本地隐私
+### 7. 自适应低扰轮询与本地隐私
 - **分时段动态同步**：上下班关键窗口期（上班前后 30/45 分钟每 5 分钟、下班前后 20/15 分钟每 2 分钟）保持高频感知；其余工作时段每 15–30 分钟同步；全屏提醒期间每 15 秒仅刷打卡结果；休息日或打完下班卡（且非暂估卡点）后停止高频后台轮询。断网或超时采用 `15s → 30s → 60s → 120s → 300s` 指数退避重试。
-- **纯本地直连**：所有数据直接通过本机调用钉钉官方 CLI `dws` 获取，不经过任何第三方中转服务器；绑定账号与 30 天考勤快照均仅保存在本地应用配置中。
+- **纯本地直连**：所有考勤与审批数据均直接通过本机调用钉钉官方 CLI `dws` 获取，不经过任何第三方中转服务器；绑定账号、30 天考勤快照、加班模板偏好与防重提交账本均仅保存在本地应用配置中。
 
 ---
 
@@ -78,11 +88,11 @@
   </tr>
 </table>
 
-### 考勤统计独立窗口
+### 统一工作台 · 考勤统计视图
 
 <p align="center">
-  <img src="docs/images/statistics.png" alt="考勤统计窗口" width="820" /><br />
-  <sub><strong>考勤统计窗口</strong>：周/月工时与加班汇总、月历视图、单日精确明细（含午休扣除）与缺卡/异常快速定位</sub>
+  <img src="docs/images/statistics.png" alt="统一工作台中的考勤统计视图" width="820" /><br />
+  <sub><strong>统一工作台（考勤统计视图）</strong>：侧栏整合「考勤统计」「加班申请」「软件更新」；主区展示周/月工时与打卡加班估算、月历视图、单日精确明细（含午休扣除）与缺卡/异常快速定位</sub>
 </p>
 
 ### 全屏防漏打卡提醒浮层（多显示器穿透）
@@ -135,12 +145,14 @@
 | 特性 / 平台 | macOS (`apps/macos`) | Windows (`apps/windows`) |
 | :--- | :--- | :--- |
 | **技术栈** | Swift 6 · SwiftUI · AppKit | Tauri v2 · React 19 · TypeScript · Rust · Win32 |
-| **常驻入口** | 顶部菜单栏图标 + 实时计时文字（含自定义绘制线性状态图标） | 系统托盘菜单 + 可拖拽桌面悬浮迷你计时胶囊（自动记忆坐标） |
+| **常驻入口** | 顶部菜单栏图标 + 实时计时文字（自定义线性状态图标与等宽计时融合绘制） | 系统托盘菜单 + 可拖拽桌面悬浮迷你计时胶囊（自动记忆坐标） |
+| **工作台** | 原生毛玻璃一体化窗口（考勤统计 / 加班申请 / 软件更新） | 深色玻璃自适应缩放窗口（考勤统计 / 加班申请 / 软件更新） |
 | **主题质感** | 原生毛玻璃（`.regularMaterial`），默认皮肤自动跟随系统浅/深色 | 半透明圆角悬浮面板 + Canvas 动态节日特效 |
 | **全屏提醒** | AppKit `.screenSaver` 层级多屏透明 `NSWindow` | Win32 `UpdateLayeredWindow` 多屏分层顶层窗口 |
+| **在线更新** | DMG SHA-256 + Developer ID / 团队 / 公证校验，原子替换并重启 | Tauri Updater 签名清单（`windows-x64-*.json`）校验并启动安装 |
 | **开机自启** | `SMAppService.mainApp` 系统登录项 | `tauri-plugin-autostart` 开机自动启动（静默驻留） |
 | **系统通知** | `UNUserNotificationCenter` | `tauri-plugin-notification` |
-| **分发格式** | `DingTick-*-macos-arm64.dmg` / `x86_64.dmg` | NSIS 安装包 (`.exe`) & 绿色便携压缩包 (`portable.zip`) |
+| **分发格式** | 已签名公证 DMG（`arm64` / `x86_64`，`with-dws` &amp; `without-dws`） | x64 NSIS 安装包（`with-dws` &amp; `without-dws`）与签名更新清单（`.json`） |
 
 ---
 
@@ -171,6 +183,7 @@
    - 遇到正在闪屏提醒时，可点击面板顶部的 **关闭红色预警** 或 **停止绿色提醒** 提前结束当前浮层。
 4. **打开工作台与设置**
    - 点击面板右上角 **工作台**，或从 Windows 托盘菜单打开。侧栏可切换「考勤统计」「加班申请」和「软件更新」。
+   - 在 **工作台 → 加班申请** 选择左侧候选加班日（或手动调整起止时间与 `±15` 分钟微调），核对核算选项并由本人填写 **加班原因**；待右侧 **审批流预览** 通过后点击 **提交加班申请** 并在二次确认中提交。若模板进入降级模式或包含必填自选审批人，可点击 **复制摘要并在钉钉打开**。
    - 在 **工作台 → 软件更新** 点击 **检查更新** 查询最新正式版。点击 **更新并重启** 后，叮刻会匹配处理器架构和当前 DWS 版本类型，下载并校验安装包。macOS 会替换应用并重新打开，Windows 会启动安装程序。也可点击 **手动下载** 前往 GitHub 发布页。未连接钉钉时也可以更新。
    - macOS 需要从可写目录运行已安装的应用。Windows 在线更新需要当前应用内置更新公钥且新版提供对应的签名清单。缺少匹配的更新包时可使用手动下载。
    - 在底部 **设置** 管理账号、提醒、皮肤和开机自启。Windows 的「外观」还可开关桌面悬浮胶囊。
@@ -202,7 +215,7 @@
 <details>
 <summary><strong>2. 提示「组织未授予此考勤接口的访问权限」或「权限不足」？</strong></summary>
 
-- 叮刻通过 `dws` 查询当前组织的 `attendance schedule`、`attendance +check-result` 与 `attendance class` 接口。若所在企业限制了开放平台/工作台考勤权限，需联系企业钉钉管理员为你或对应应用授予考勤只读权限。
+- 考勤面板与统计通过 `dws` 查询 `attendance schedule`、`attendance +check-result` 与 `attendance class`；加班申请另会调用 `attendance +get-complex-overtime-setting`、`attendance +get-approve-template`、`contact user get-self` / `contact user get`、`oa +search-forms` 及 `oa approval` 子命令。若所在企业限制了开放平台/工作台相关权限，需联系企业钉钉管理员授予对应只读或发起审批权限；加班申请也可直接使用 **复制摘要并在钉钉打开** 兜底。
 
 </details>
 
@@ -227,6 +240,15 @@
 
 </details>
 
+<details>
+<summary><strong>6. 应用内「软件更新」无法直接自动安装怎么办？</strong></summary>
+
+- **macOS**：请确保叮刻位于可写的「应用程序」（`/Applications`）等目录运行（避免在只读 DMG 或系统 App Translocation 临时路径中直接打开）。
+- **Windows**：在线更新需要当前安装的版本已内置更新公钥，且目标 Release 上传了对应的 `windows-x64-*.json` 签名清单。
+- 若网络受限、版本未启用签名或找不到匹配的架构/`dws` 安装包，可随时点击 **手动下载** 前往 GitHub Releases 页面下载更新。
+
+</details>
+
 ---
 
 ## 从源码构建与开发
@@ -238,8 +260,12 @@ DingTick/
 ├── apps/
 │   ├── macos/               # macOS 原生客户端（Swift 6 / SwiftUI / AppKit / DingTickCore）
 │   └── windows/             # Windows 客户端（Tauri v2 / React 19 / TypeScript / Rust）
+├── scripts/
+│   └── release.py           # 双端发布自动化脚本（macOS 签名公证 + Windows CI 校验发布）
 ├── spec/
-│   └── fixtures/            # 双端共用的排班、打卡、统计与计时器规格测试夹具
+│   ├── README.md            # 跨平台行为契约说明（含加班申请安全边界与协议）
+│   └── fixtures/            # 双端共用的排班、打卡、统计、计时器与加班审批脱敏夹具
+│       └── overtime/        # 加班规则、模板、Schema、预演、历史与回执夹具
 ├── docs/
 │   └── images/              # README 页面预览图片
 ├── .github/workflows/       # macOS / Windows CI 与 Windows 发布打包
@@ -272,12 +298,12 @@ swift test
 cd apps/windows
 npm ci
 
-# 2. 启动前端浏览器调试工作台（内置 14 种模拟考勤状态、悬浮胶囊与统计页预览，macOS/Windows 均可运行）
+# 2. 启动前端浏览器调试工作台（内置 14 种模拟考勤状态、悬浮胶囊与工作台预览，macOS/Windows 均可运行）
 npm run dev
-# 访问 http://localhost:1420/ （主面板与胶囊）或 http://localhost:1420/statistics.html （考勤统计）
+# 访问 http://localhost:1420/ （主面板与胶囊）或 http://localhost:1420/statistics.html （统一工作台）
 
-# 3. 类型检查与构建前端产物
-npm run typecheck && npm run build
+# 3. 类型检查、前端单元测试与构建产物
+npm run typecheck && npm test && npm run build
 
 # 4. 运行 Rust 核心状态机与规格夹具测试
 cd src-tauri
@@ -303,7 +329,7 @@ npm run tauri -- build --bundles nsis
 在 macOS 上运行 Python 3、最新版 GitHub CLI 和 Xcode。先用 `gh auth login` 登录有仓库发布权限的账号，并在 Xcode 中登录工程签名团队的 Apple Developer 账号。将 macOS 的 Info.plist 与 Xcode 工程版本、Windows 的 Tauri 和包版本更新一致，再提交并推送到 GitHub。
 
 ```bash
-./scripts/release.py v0.7.1
+./scripts/release.py v0.8.0
 ```
 
 脚本在本机运行 Swift 测试，用 Xcode 自动签名并公证四个 macOS 应用，再将应用封装成 DMG。同时，GitHub Actions 测试并构建两个 Windows x64 安装包。校验六个安装包后，脚本上传 `SHA256SUMS.txt` 并发布 GitHub Release。运行产物和日志在 `dist/release/<版本>/automation/`。
@@ -314,7 +340,7 @@ npm run tauri -- build --bundles nsis
 
 ### 跨平台规格一致性
 
-[spec/fixtures/](spec/fixtures/) 中存放了排班、休息时段、混合打卡记录、统计结果、全屏浮层及计时器阶段测试夹具，由 macOS 侧 `SpecFixtureTests.swift` 与 Windows 侧 `spec_fixtures.rs` 共同验证，确保双端在时区处理、弹性计算、状态流转与异常识别上保持一致行为。
+[spec/fixtures/](spec/fixtures/) 中存放了排班、休息时段、混合打卡记录、统计结果、全屏浮层、计时器阶段及 [加班审批](spec/fixtures/overtime/)（规则、模板、Schema、预演、历史与创建回执）脱敏测试夹具，详见 [spec/README.md](spec/README.md)。由 macOS 侧 `SpecFixtureTests.swift` / `OvertimeTests.swift` 与 Windows 侧 `spec_fixtures.rs` / `overtime_tests.rs` / `overtime.test.ts` 共同验证，确保双端在时区处理、弹性计算、状态流转、异常识别与加班审批安全边界上保持一致行为。
 
 ---
 

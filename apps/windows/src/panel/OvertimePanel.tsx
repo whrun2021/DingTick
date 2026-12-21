@@ -174,6 +174,8 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
   const requestedCode = useRef<string | undefined>(undefined);
   const dialog = useRef<HTMLDialogElement>(null);
   const previewRevision = useRef(0);
+  const forecastDoneVersionRef = useRef<number | null>(null);
+  const [composing, setComposing] = useState(false);
   const draftVersion = useRef(0);
   const versionSync = useRef<Promise<boolean>>(Promise.resolve(false));
   const advanceVersion = (generation: number) => {
@@ -241,6 +243,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
   const invalidate = () => {
     advanceVersion(generation);
     ++previewRevision.current;
+    forecastDoneVersionRef.current = null;
     setForecast(null);
     setForecastError(null);
     setForecasting(false);
@@ -301,6 +304,8 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
     installDraft({ day: "", startText: "", endText: "", reason: "", selectValues: {}, extraTextValues: {} });
     setCheckedMonth("");
     setHistory({ records: [], state: "unknown", historyTruncated: false });
+    forecastDoneVersionRef.current = null;
+    setComposing(false);
     preferredDayRef.current = preferred;
     requestedCode.current = code;
     verifying.current = false;
@@ -449,19 +454,22 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
 
   useEffect(() => {
     if (
+      composing ||
       loading ||
       !ready ||
       !schema?.isFullSupport ||
       succeeded || !ledgerAvailable || !currentBreakdown?.meetsThreshold || !currentBreakdown.roundedHours || review.conflict ||
       !deptId ||
       deptId === "-1" ||
-      submittingRef.current
+      submittingRef.current ||
+      forecastDoneVersionRef.current === draftVersion.current
     )
       return;
     const rev = ++previewRevision.current;
     const version = draftVersion.current;
-    setForecasting(true);
     const timer = window.setTimeout(async () => {
+      if (rev !== previewRevision.current || version !== draftVersion.current) return;
+      setForecasting(true);
       try {
         if (!(await versionSync.current)) throw new Error("无法同步草稿，请刷新");
         if (rev !== previewRevision.current || version !== draftVersion.current) return;
@@ -474,18 +482,24 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
           generation,
           version
         );
-        if (rev === previewRevision.current) setForecast(result);
+        if (rev === previewRevision.current) {
+          forecastDoneVersionRef.current = version;
+          setForecast(result);
+        }
       } catch (err) {
-        if (rev === previewRevision.current) setForecastError(String(err));
+        if (rev === previewRevision.current) {
+          forecastDoneVersionRef.current = version;
+          setForecastError(String(err));
+        }
       } finally {
         if (rev === previewRevision.current) setForecasting(false);
       }
-    }, 350);
+    }, 500);
     return () => {
       ++previewRevision.current;
       window.clearTimeout(timer);
     };
-  }, [accountId, selectedProcessCode, generation, deptId, draft, schema, ready, loading, succeeded, ledgerAvailable, review.conflict]);
+  }, [composing, accountId, selectedProcessCode, generation, deptId, draft, schema, ready, loading, succeeded, ledgerAvailable, review.conflict]);
 
   const disabledReason = (() => {
     if (submittingLock) return "提交中，请勿重复操作";
@@ -1077,6 +1091,8 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
                         id="overtime-start"
                         value={draft.startText}
                         placeholder="yyyy-MM-dd HH:mm"
+                        onCompositionStart={() => setComposing(true)}
+                        onCompositionEnd={() => setComposing(false)}
                         onChange={(e) => updateDraft((p) => ({ ...p, startText: e.target.value }))}
                         className={INPUT_CLASS + " flex-1 min-w-0 h-[30px] px-2.5 text-xs font-medium"}
                       />
@@ -1106,6 +1122,8 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
                         id="overtime-end"
                         value={draft.endText}
                         placeholder="yyyy-MM-dd HH:mm"
+                        onCompositionStart={() => setComposing(true)}
+                        onCompositionEnd={() => setComposing(false)}
                         onChange={(e) => updateDraft((p) => ({ ...p, endText: e.target.value }))}
                         className={INPUT_CLASS + " flex-1 min-w-0 h-[30px] px-2.5 text-xs font-medium"}
                       />
@@ -1196,6 +1214,8 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
                           aria-label={extra.label}
                           placeholder={extra.placeholder ?? (extra.required ? "请填写" : "留空则不提交")}
                           value={draft.extraTextValues[extra.label] ?? ""}
+                          onCompositionStart={() => setComposing(true)}
+                          onCompositionEnd={() => setComposing(false)}
                           onChange={(e) =>
                             updateDraft((p) => ({
                               ...p,
@@ -1226,6 +1246,8 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
                 <textarea
                   rows={3}
                   value={draft.reason}
+                  onCompositionStart={() => setComposing(true)}
+                  onCompositionEnd={() => setComposing(false)}
                   onChange={(e) => updateDraft((p) => ({ ...p, reason: e.target.value }))}
                   placeholder={schema?.reasonField?.placeholder ?? "请由本人填写具体加班事由（必填）"}
                   aria-label={schema?.reasonField?.label ?? "加班原因"}
@@ -1355,6 +1377,8 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
                   </>
                 ) : forecastError ? (
                   <div className="text-xs text-slate-400">审批流预演暂不可用：{forecastError}</div>
+                ) : currentBreakdown?.meetsThreshold && currentBreakdown.roundedHours > 0 && ready && schema?.isFullSupport && !review.conflict ? (
+                  <div className="text-xs text-slate-400">输入完成后将自动预演审批流…</div>
                 ) : (
                   <div className="text-xs text-slate-400">选择候选加班日后自动预演审批人与抄送节点。</div>
                 )}
