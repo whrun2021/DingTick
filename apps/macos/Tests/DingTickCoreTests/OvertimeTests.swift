@@ -900,4 +900,16 @@ private func exampleConfirmation() throws -> OvertimeSubmissionConfirmation {
     let args = ["oa", "approval", "create-instance"]
     let invalid = Data(#"{"code":"InvalidParameter"}"#.utf8)
     #expect(try DingTalk.commandOutput(args, success: false, stdout: Data(), stderr: invalid) == invalid)
+
+    for payload in [
+        #"{"success":true,"result":{"instance_id":"INST-SNAKE-1"}}"#,
+        #"{"ok":true,"data":{"process_instance_id":"INST-SNAKE-2"}}"#,
+        #"{"success":true,"result":[{"instanceId":"INST-ARRAY-1"}]}"#,
+        #"{"success":true,"result":{"data":{"processInstanceId":"INST-NESTED-1"}}}"#,
+        #"{"ok":true,"data":{"result":{"instance_id":"INST-NESTED-2"}}}"#,
+        #"{"ok":true,"data":[{"process_instance_id":"INST-ARRAY-2"}]}"#,
+    ] {
+        #expect(OvertimeResponse.createdInstanceID(Data(payload.utf8)) != nil)
+    }
+    #expect(OvertimeResponse.createdInstanceID(Data(#"{"success":true,"result":{"id":"bare-id"}}"#.utf8)) == nil)
 }

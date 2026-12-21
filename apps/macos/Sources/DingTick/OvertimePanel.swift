@@ -38,6 +38,7 @@ struct OvertimePanel: View {
     @State private var editedSelectFields: Set<String> = []
     @State private var reviewSelectFields: Set<String> = []
     @State private var receiptDate: Date?
+    @State private var submittedReceiptInterval = ""
     @State private var focusRevision = 0
     @State private var candidatesAsOf = Date()
     @State private var composingFields: Set<String> = []
@@ -1079,7 +1080,7 @@ struct OvertimePanel: View {
                 Label("加班申请已提交到钉钉", systemImage: "checkmark.circle.fill")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(palette.success)
-                Text("申请时段：\(draft.startText) – \(draft.endText)")
+                Text("申请时段：\(submittedReceiptInterval.isEmpty ? "\(draft.startText) – \(draft.endText)" : submittedReceiptInterval)")
                 if let receiptDate { Text("提交时间：\(OvertimeCalculator.formatDateTime(receiptDate))（北京时间）") }
                 if let instanceID, !instanceID.isEmpty {
                     Text("审批实例编号：\(instanceID)")
@@ -1357,6 +1358,7 @@ struct OvertimePanel: View {
         guard mayDiscard() else { return }
         submission = .init()
         receiptDate = nil
+        submittedReceiptInterval = ""
         invalidate()
         loading = true
         if let month { activeMonth = StatisticsMonth(containing: month).first }
@@ -1487,11 +1489,18 @@ struct OvertimePanel: View {
                 processCode: snapshot.processCode, deptID: snapshot.deptID, confirmation: snapshot,
                 warningsAcknowledged: acknowledge)
             guard model.account?.id == snapshot.accountID, let interval = snapshot.draft.parsedInterval else { return }
+            var cleaned = draft
+            cleaned.reason = ""
+            cleaned.extraTextValues = [:]
+            installDraft(cleaned)
+            forecast = nil
+            forecasting = false
+            forecastError = nil
+            previewRevision += 1
             if let id {
                 receiptDate = Date()
+                submittedReceiptInterval = "\(snapshot.startText) – \(snapshot.endText)"
                 submission.markSucceeded(instanceID: id)
-                forecast = nil
-                previewRevision += 1
             } else { submission = .init() }
             let record = AppliedOvertimeRecord(
                 start: interval.start, end: interval.end,
@@ -1942,7 +1951,7 @@ private struct AppKitTextEditor: NSViewRepresentable {
                 textView.string = text
             }
             context.coordinator.lastCommittedText = text
-            context.coordinator.reportComposing(false)
+            context.coordinator.lastComposing = false
             return
         }
         if !context.coordinator.isUpdatingFromAppKit,
@@ -2114,11 +2123,14 @@ private struct AppKitTextField: NSViewRepresentable {
             if hasMarked {
                 editor?.unmarkText()
             }
+            if let editor, editor.string != text {
+                editor.string = text
+            }
             if field.stringValue != text {
                 field.stringValue = text
             }
             context.coordinator.lastCommittedText = text
-            context.coordinator.reportComposing(false)
+            context.coordinator.lastComposing = false
             return
         }
         if !context.coordinator.isUpdatingFromAppKit,

@@ -660,8 +660,15 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
         return;
       }
       const id = outcome.status === "submitted" ? outcome.instanceId : null;
+      installDraft({ ...draft, reason: "", extraTextValues: {} });
       setSubmission(id ? { kind: "succeeded", instanceId: id } : { kind: "idle" });
-      if (!id) setCheckedMonth("");
+      if (!id) {
+        advanceVersion(generation);
+        forecastDoneVersionRef.current = null;
+        setForecastError(null);
+        setForecasting(false);
+        setCheckedMonth("");
+      }
       setHistory((prev) => ({
         ...prev,
         records: [

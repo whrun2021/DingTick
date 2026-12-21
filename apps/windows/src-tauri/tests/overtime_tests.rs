@@ -1179,6 +1179,21 @@ async fn structured_receipt_controls_reservation_and_retry() {
             );
         }
     }
+    for (payload, expected_id) in [
+        (r#"{"success":true,"result":{"instance_id":"INST-SNAKE-1"}}"#, Some("INST-SNAKE-1")),
+        (r#"{"ok":true,"data":{"process_instance_id":"INST-SNAKE-2"}}"#, Some("INST-SNAKE-2")),
+        (r#"{"success":true,"result":[{"instanceId":"INST-ARRAY-1"}]}"#, Some("INST-ARRAY-1")),
+        (r#"{"success":true,"result":{"data":{"processInstanceId":"INST-NESTED-1"}}}"#, Some("INST-NESTED-1")),
+        (r#"{"ok":true,"data":{"result":{"instance_id":"INST-NESTED-2"}}}"#, Some("INST-NESTED-2")),
+        (r#"{"ok":true,"data":[{"process_instance_id":"INST-ARRAY-2"}]}"#, Some("INST-ARRAY-2")),
+        (r#"{"success":true,"result":{"id":"bare-id"}}"#, None),
+    ] {
+        assert_eq!(
+            overtime::parse_created_instance_id(payload.as_bytes()).as_deref(),
+            expected_id,
+            "{payload}"
+        );
+    }
 }
 
 #[tokio::test]

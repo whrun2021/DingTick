@@ -2090,9 +2090,25 @@ pub(crate) fn creation_receipt(data: &[u8]) -> Result<Option<String>, DingTalkEr
     let Ok(Value::Object(root)) = serde_json::from_slice(data) else {
         return Ok(None);
     };
+    let result_obj = root.get("result").and_then(Value::as_object);
+    let data_obj = root.get("data").and_then(Value::as_object);
     let containers = [
-        root.get("result").and_then(Value::as_object),
-        root.get("data").and_then(Value::as_object),
+        result_obj,
+        result_obj
+            .and_then(|o| o.get("data"))
+            .and_then(Value::as_object),
+        root.get("result")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .and_then(Value::as_object),
+        data_obj,
+        data_obj
+            .and_then(|o| o.get("result"))
+            .and_then(Value::as_object),
+        root.get("data")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .and_then(Value::as_object),
         Some(&root),
     ];
     let mut errors = Vec::new();
@@ -2100,7 +2116,12 @@ pub(crate) fn creation_receipt(data: &[u8]) -> Result<Option<String>, DingTalkEr
     let mut id = None;
     for obj in containers.into_iter().flatten() {
         if id.is_none() {
-            id = ["instanceId", "processInstanceId"]
+            id = [
+                "instanceId",
+                "processInstanceId",
+                "instance_id",
+                "process_instance_id",
+            ]
                 .iter()
                 .filter_map(|key| obj.get(*key)?.as_str())
                 .map(str::trim)

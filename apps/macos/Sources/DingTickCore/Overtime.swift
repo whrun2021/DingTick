@@ -1554,13 +1554,23 @@ public enum OvertimeResponse {
     /// an instance ID is still pending, regardless of any text in the form.
     static func creationReceipt(_ data: Data) throws -> String? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? Object else { return nil }
-        let containers = [root["result"] as? Object, root["data"] as? Object, root].compactMap { $0 }
+        let resultObj = root["result"] as? Object
+        let dataObj = root["data"] as? Object
+        let containers = [
+            resultObj,
+            resultObj?["data"] as? Object,
+            (root["result"] as? [Object])?.first,
+            dataObj,
+            dataObj?["result"] as? Object,
+            (root["data"] as? [Object])?.first,
+            root,
+        ].compactMap { $0 }
         var errors = [String]()
         var hasRejection = false
         var serverFailure = false
         var instanceID: String?
         for obj in containers {
-            for key in ["instanceId", "processInstanceId"] where instanceID == nil {
+            for key in ["instanceId", "processInstanceId", "instance_id", "process_instance_id"] where instanceID == nil {
                 if let id = (obj[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
                     instanceID = id
                 }
