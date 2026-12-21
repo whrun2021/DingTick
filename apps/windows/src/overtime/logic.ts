@@ -1,4 +1,5 @@
 import type {
+  AttendanceHint,
   OvertimeCandidate,
   OvertimeHistory,
   SubmissionContext,
@@ -169,15 +170,12 @@ export function defaultSelectValues(
       const keywords =
         redress.includes("money") || redress.includes("salary")
           ? ["加班费", "工资", "薪资"]
-          : ["调休", "补休", "休假"];
+          : /vacation|rest/.test(redress) ? ["调休", "补休", "休假"] : [];
       const matched = field.options.find((opt) => keywords.some((kw) => opt.includes(kw)));
       if (matched) {
         values[label] = matched;
         continue;
       }
-    }
-    if (field.required) {
-      values[label] = field.options[0];
     }
   }
   return values;
@@ -186,13 +184,14 @@ export function defaultSelectValues(
 export function buildPrefilledDraft(
   candidate: OvertimeCandidate,
   schema: OvertimeFormSchema | null,
-  rule: OvertimeRule
+  rule: OvertimeRule,
+  restDays: string[] = []
 ): OvertimeDraft {
   return {
     day: candidate.day,
     startText: candidate.startText,
     endText: candidate.endText,
-    selectValues: schema ? defaultSelectValues(schema, rule.workDay, false) : {},
+    selectValues: schema ? defaultSelectValues(schema, restDays.includes(candidate.day) ? rule.restDay : rule.workDay) : {},
     extraTextValues: {},
     // Reason MUST always start empty so the user types it themselves.
     reason: "",
@@ -339,10 +338,55 @@ export function syncDay(draft: OvertimeDraft, normalize = false): OvertimeDraft 
   };
 }
 
-export function draftRule(draft: OvertimeDraft, rule: OvertimeRule) {
+export function draftRule(draft: OvertimeDraft, rule: OvertimeRule, restDays: string[] = []) {
   return Object.entries(draft.selectValues).some(([k, v]) => k.includes("假日") && v === "是")
     ? rule.holiday
-    : rule.workDay;
+    : restDays.includes(draft.day) ? rule.restDay : rule.workDay;
+}
+
+export function updateRuleDefaults(
+  draft: OvertimeDraft,
+  schema: OvertimeFormSchema,
+  activeRule: OvertimeDurationRule,
+  edited: Set<string>
+) {
+  const selectValues = { ...draft.selectValues };
+  const defaults = defaultSelectValues(schema, activeRule);
+  let needsReview = false;
+  for (const { label } of schema.selectFields) {
+    if (!/核算|补偿|结算|折算/.test(label)) continue;
+    if (!edited.has(label)) selectValues[label] = defaults[label] ?? "";
+    else if (selectValues[label] !== defaults[label]) needsReview = true;
+  }
+  return { selectValues, needsReview };
+}
+
+// Preserve the requested date even when there is no eligible candidate.
+export function manualDraft(
+  day: string,
+  hint: AttendanceHint | undefined,
+  schema: OvertimeFormSchema | null,
+  rule: OvertimeDurationRule
+): { draft: OvertimeDraft; message: string } {
+  const start = hint?.overtimeStartMs;
+  const end = hint?.endMs;
+  const arrival = hint?.startMs;
+  const usable = arrival != null && start != null && end != null && end > arrival && end > start;
+  const draft = {
+    day,
+    startText: usable ? formatBeijingDateTime(Math.max(start, arrival)) : day ? day + " " : "",
+    endText: usable ? formatBeijingDateTime(end) : day ? day + " " : "",
+    selectValues: schema ? defaultSelectValues(schema, rule) : {},
+    reason: "",
+    extraTextValues: {},
+  };
+  const duration = calculateOvertimeDuration(draft.startText, draft.endText, rule);
+  const message = !day ? "" : !duration
+    ? day + " " + (hint?.status ?? "未取得考勤") + "，缺少有效的打卡或计划时间，请核实后手动填写"
+    : !duration.meetsThreshold ? day + " 仅 " + duration.rawMinutes + " 分钟，未达到起算门槛 " + rule.startTime + " 分钟"
+    : !duration.roundedHours ? day + " 扣除休息或取整后为零，无法按原时段申请"
+    : day + " 请核实考勤后手动调整";
+  return { draft, message };
 }
 
 export function hasEdits(draft: OvertimeDraft, initial: OvertimeDraft) {
@@ -361,6 +405,15 @@ export function hasEnteredText(draft: OvertimeDraft) {
   return !!draft.reason || Object.values(draft.extraTextValues).some(Boolean);
 }
 
+export function pendingReservations(history: OvertimeHistory, draft: OvertimeDraft, month: string) {
+  const start = parseBeijingDateTime(draft.startText);
+  const end = parseBeijingDateTime(draft.endText);
+  return history.records.concat(history.boundaryRecords ?? []).filter(
+    r => ["PENDING", "SENDING"].includes(r.status) && (r.day.startsWith(month) ||
+      (start !== null && end !== null && start < r.endMs && r.startMs < end))
+  );
+}
+
 export function historyReview(history: OvertimeHistory, draft: OvertimeDraft) {
   const start = parseBeijingDateTime(draft.startText),
     end = parseBeijingDateTime(draft.endText);
@@ -373,7 +426,7 @@ export function historyReview(history: OvertimeHistory, draft: OvertimeDraft) {
   const incomplete = ["partial", "unknown"].includes(history.state);
   return {
     conflict: overlap.length ? "与已有时段重叠：" + periods(overlap) : "",
-    warning: [
+    warning: overlap.length ? "" : [
       incomplete
         ? (history.historyTruncated ? "历史列表已截断。" : "") + "未能完整核验历史申请，请自行确认勿重复提交"
         : "",
@@ -397,9 +450,11 @@ export async function submissionResult(request: Promise<OvertimeSubmitOutcome>) 
     const outcome = await request;
     if (outcome.status === "pending_verification") return outcome;
     if (outcome.status === "submitted" && outcome.instanceId.trim()) return outcome;
-    throw new Error("提交回执格式异常，请刷新历史核实");
+    return { status: "pending_verification" as const };
   } catch (error) {
-    return { status: "failed" as const, message: String(error) };
+    // Native Result::Err strings describe a preflight failure or a definite rejection.
+    if (typeof error !== "string") return { status: "pending_verification" as const };
+    return { status: "failed" as const, message: error };
   }
 }
 

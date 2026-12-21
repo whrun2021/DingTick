@@ -4,11 +4,13 @@ import Foundation
 
 public enum OvertimeRuleSource: String, Codable, Equatable, Sendable {
     case enterprise
+    case partial
     case `default`
 
     public var label: String {
         switch self {
         case .enterprise: "企业规则"
+        case .partial: "企业规则 · 部分使用默认值"
         case .default: "默认规则"
         }
     }
@@ -326,41 +328,36 @@ public enum OvertimeCalculator {
         rule: OvertimeRule,
         appliedByDay: [String: AppliedOvertimeRecord] = [:]
     ) -> [OvertimeCandidate] {
-        let workRule = rule.workDay
-        var byDay: [String: OvertimeCandidate] = [:]
+        let live = todaySnapshot.flatMap { $0.day == WorkClock.day(now) ? $0 : nil }
+        var candidates: [OvertimeCandidate] = []
 
-        for item in days {
-            guard let otStart = item.overtimeStart, let actualEnd = item.end else { continue }
-            let breakdown = calculate(start: otStart, end: actualEnd, rule: workRule)
-            guard breakdown.meetsThreshold else { continue }
-            byDay[item.day] = OvertimeCandidate(
-                day: item.day,
-                start: truncateToMinute(otStart),
-                end: truncateToMinute(actualEnd),
-                isLiveOngoing: false,
-                breakdown: breakdown,
-                appliedRecord: appliedByDay[item.day]
-            )
+        func add(day: String, start: Date, end: Date, isLive: Bool, isRest: Bool) {
+            let start = truncateToMinute(start), end = truncateToMinute(end)
+            let breakdown = calculate(start: start, end: end, rule: isRest ? rule.restDay : rule.workDay)
+            guard breakdown.meetsThreshold, breakdown.roundedHours > 0 else { return }
+            candidates.append(OvertimeCandidate(
+                day: day, start: start, end: end, isLiveOngoing: isLive,
+                breakdown: breakdown, appliedRecord: appliedByDay[day]))
         }
 
-        if let snapshot = todaySnapshot, snapshot.day == WorkClock.day(now),
-           let target = snapshot.target, target.source != .reference {
-            let actualEnd = snapshot.punches[.end] ?? now
-            let isLive = snapshot.punches[.end] == nil
-            let breakdown = calculate(start: target.time, end: actualEnd, rule: workRule)
-            if breakdown.meetsThreshold {
-                byDay[snapshot.day] = OvertimeCandidate(
-                    day: snapshot.day,
-                    start: truncateToMinute(target.time),
-                    end: truncateToMinute(actualEnd),
-                    isLiveOngoing: isLive,
-                    breakdown: breakdown,
-                    appliedRecord: appliedByDay[snapshot.day]
-                )
+        for item in days where item.day != live?.day {
+            guard let start = item.observedOvertimeStart, let end = item.end else { continue }
+            add(day: item.day, start: start, end: end, isLive: false, isRest: item.isRestDay == true)
+        }
+
+        if let live {
+            let fetched = days.first { $0.day == live.day }
+            let confirmedTarget = live.target.flatMap { $0.source == .reference ? nil : $0.time }
+            let isRest = live.schedule == .pending ? fetched?.isRestDay == true : live.schedule == .rest
+            let arrival = [live.punches[.start], fetched?.start].compactMap { $0 }.max()
+            let actualEnd = [live.punches[.end], fetched?.end].compactMap { $0 }.max()
+            if let arrival, let baseline = isRest ? arrival : (confirmedTarget ?? fetched?.overtimeStart) {
+                add(day: live.day, start: max(arrival, baseline), end: actualEnd ?? now,
+                    isLive: actualEnd == nil, isRest: isRest)
             }
         }
 
-        return byDay.values.sorted { $0.day > $1.day }
+        return candidates.sorted { $0.day > $1.day }
     }
 }
 
@@ -512,18 +509,18 @@ public struct OvertimeFormSchema: Equatable, Sendable {
             }
             if label.contains("核算") || label.contains("补偿") || label.contains("结算") || label.contains("折算") {
                 let redress = rule.overtimeRedressBy.lowercased()
-                let preferredKeywords = redress.contains("money") || redress.contains("salary")
-                    ? ["加班费", "工资", "薪资"]
-                    : ["调休", "补休", "休假"]
+                let preferredKeywords: [String]
+                if redress.contains("money") || redress.contains("salary") {
+                    preferredKeywords = ["加班费", "工资", "薪资"]
+                } else if redress.contains("vacation") || redress.contains("rest") {
+                    preferredKeywords = ["调休", "补休", "休假"]
+                } else { continue }
                 if let match = field.options.first(where: { opt in
                     preferredKeywords.contains(where: opt.contains)
                 }) {
                     values[field.label] = match
                     continue
                 }
-            }
-            if field.required, let first = field.options.first {
-                values[field.label] = first
             }
         }
         return values
@@ -542,8 +539,9 @@ public struct OvertimeDraft: Equatable, Sendable {
     }
 
     public var hasEnteredText: Bool { !reason.isEmpty || extraTextValues.values.contains { !$0.isEmpty } }
-    public func durationRule(_ rule: OvertimeRule) -> OvertimeDurationRule {
-        selectValues.contains { $0.key.contains("假日") && $0.value == "是" } ? rule.holiday : rule.workDay
+    public func durationRule(_ rule: OvertimeRule, isRestDay: Bool = false) -> OvertimeDurationRule {
+        if selectValues.contains(where: { $0.key.contains("假日") && $0.value == "是" }) { return rule.holiday }
+        return isRestDay ? rule.restDay : rule.workDay
     }
     public var endText: String
     public var selectValues: [String: String]
@@ -862,6 +860,7 @@ public struct OvertimeHistory: Equatable, Sendable {
         return matches.isEmpty ? nil : "与已有时段重叠：" + matches.map(\.label).joined(separator: "、")
     }
     public func notice(_ draft: OvertimeDraft) -> String? {
+        guard conflict(draft) == nil else { return nil }
         let matches = records.filter { $0.day == draft.day }
         let sameDay = matches.isEmpty ? nil : "同日已有申请，请确认分段提交：" + matches.map(\.label).joined(separator: "、")
         let text = [warning, sameDay].compactMap { $0 }.joined(separator: "\n")
@@ -1021,11 +1020,21 @@ public enum OvertimeResponse {
         guard let durationSettings = findObject(named: "durationSettings", in: root) else {
             return nil
         }
-        let workDay = parseDurationRule(durationSettings["workDay"] as? Object) ?? .fallback
-        let restDay = parseDurationRule(durationSettings["restDay"] as? Object) ?? workDay
-        let holiday = parseDurationRule(durationSettings["holiday"] as? Object) ?? restDay
+        let work = durationSettings["workDay"] as? Object
+        let rest = durationSettings["restDay"] as? Object
+        let statutory = durationSettings["holiday"] as? Object
+        let workDay = parseDurationRule(work) ?? .fallback
+        let restDay = parseDurationRule(rest) ?? workDay
+        let holiday = parseDurationRule(statutory) ?? restDay
+        let full = [work, rest, statutory].allSatisfy { day in
+            guard let day else { return false }
+            return intValue(day["startTime"]).map { $0 >= 0 } == true
+                && doubleValue(day["stepValue"]).map { $0 > 0 } == true
+                && stringValue(day["roundType"]) != nil
+                && stringValue(day["overtimeRedressBy"]).map { !$0.isEmpty } == true
+        }
         return OvertimeRule(
-            source: .enterprise,
+            source: full ? .enterprise : .partial,
             workDay: workDay,
             restDay: restDay,
             holiday: holiday
@@ -1366,7 +1375,7 @@ public enum OvertimeResponse {
 
     public static func initiatedInstances(_ data: Data) -> [Instance] { page(data)?.items ?? [] }
 
-    public static func page(_ data: Data) -> (items: [Instance], more: Bool, cursor: String?, incomplete: Bool)? {
+    public static func page(_ data: Data) -> (items: [Instance], more: Bool, cursor: String?, incomplete: Bool, inactiveIDs: Set<String>)? {
         guard let root = parseJSON(data) as? Object else { return nil }
         let obj = root["result"] as? Object ?? root["data"] as? Object ?? root
         guard let rows = (obj["processInstanceList"] ?? obj["list"] ?? obj["instances"] ?? obj["items"]) as? [Any],
@@ -1374,13 +1383,15 @@ public enum OvertimeResponse {
         else { return nil }
         var seen = Set<String>(), items = [Instance]()
         var incomplete = false
+        var inactiveIDs = Set<String>()
         for row in rows {
             guard let item = row as? Object,
                 let id = stringValue(item["processInstanceId"] ?? item["instanceId"] ?? item["id"]), !id.isEmpty,
                 let status = (stringValue(item["processInstanceStatus"]) ?? stringValue(item["status"]))?.uppercased(),
                 !status.isEmpty
             else { incomplete = true; continue }
-            guard !inactive(item, status: status), seen.insert(id).inserted else { continue }
+            if inactive(item, status: status) { inactiveIDs.insert(id); continue }
+            guard seen.insert(id).inserted else { continue }
             items.append(
                 Instance(
                     instanceID: id, status: status,
@@ -1388,7 +1399,7 @@ public enum OvertimeResponse {
                     createTime: stringValue(item["processInstanceCreateTime"])))
         }
         return (
-            items, boolValue(obj["hasMore"]) ?? false, stringValue(obj["nextCursor"] ?? obj["nextToken"]), incomplete
+            items, boolValue(obj["hasMore"]) ?? false, stringValue(obj["nextCursor"] ?? obj["nextToken"]), incomplete, inactiveIDs
         )
     }
 
@@ -1399,12 +1410,15 @@ public enum OvertimeResponse {
     }
 
     static func detail(_ data: Data, id: String, status fallback: String) -> (
-        records: [AppliedOvertimeRecord], incomplete: Bool
+        records: [AppliedOvertimeRecord], incomplete: Bool, inactive: Bool
     )? {
         guard let root = parseJSON(data) as? Object else { return nil }
         let obj = root["result"] as? Object ?? root["data"] as? Object ?? root
         let status = (stringValue(obj["status"]) ?? stringValue(obj["processInstanceStatus"]) ?? fallback).uppercased()
-        if inactive(obj, status: fallback) { return ([], false) }
+        if inactive(obj, status: fallback) {
+            if let returnedID = stringValue(obj["processInstanceId"] ?? obj["instanceId"]), returnedID != id { return nil }
+            return ([], false, true)
+        }
         guard let fields = obj["formValueVOS"] ?? obj["formComponentValues"] ?? obj["form_component_values"] else {
             return nil
         }
@@ -1446,7 +1460,7 @@ public enum OvertimeResponse {
             }
         }
         visit(decode(fields), depth: 0)
-        return (records, bad || records.isEmpty)
+        return (records, bad || records.isEmpty, false)
     }
 
     public static func forecast(_ data: Data) throws -> OvertimeForecast {
@@ -1543,6 +1557,7 @@ public enum OvertimeResponse {
         let containers = [root["result"] as? Object, root["data"] as? Object, root].compactMap { $0 }
         var errors = [String]()
         var hasRejection = false
+        var serverFailure = false
         var instanceID: String?
         for obj in containers {
             for key in ["instanceId", "processInstanceId"] where instanceID == nil {
@@ -1563,6 +1578,7 @@ public enum OvertimeResponse {
                         case "unauthenticated", "loginrequired": throw DingTalkError.authentication
                         default: break
                         }
+                        serverFailure = serverFailure || Int(code).map { (500...599).contains($0) } == true
                         rejected = true
                         errors.append(code)
                     }
@@ -1582,7 +1598,8 @@ public enum OvertimeResponse {
         }
         guard hasRejection else { return instanceID }
         let detail = errors.joined(separator: "\n").lowercased().filter { !" -_".contains($0) }
-        if ["timeout", "timedout", "deadlineexceeded", "network", "offline", "transport",
+        if serverFailure || ["internalerror", "internalservererror", "serviceunavailable", "badgateway", "gatewayerror",
+            "timeout", "timedout", "deadlineexceeded", "network", "offline", "transport",
             "connectionreset", "connectionrefused", "connectionclosed", "econn", "ioerror", "i/o", "eof",
             "connectionaborted", "interrupted", "disconnected", "socket", "epipe",
             "nosuchhost", "dialtcp", "brokenpipe", "超时", "网络", "连接中断"].contains(where: detail.contains) {

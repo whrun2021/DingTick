@@ -6,8 +6,11 @@ import DingTickCore
 
 @Observable
 final class AppModel {
-    let overtimeService = OvertimeService()
+    let overtimeService = OvertimeService(ledgerURL: URL.applicationSupportDirectory
+        .appending(path: "com.dingtick.macos/overtime-submissions.json"))
+    var approveOvertimeWindowClose: (() -> Bool)?
     var overtimeSubmitting = false
+    var installingUpdate = false
     private static let accountKey = "boundAccount"
     private static let daysKey = "attendanceDays"
     private static let skinKey = "selectedSkin"

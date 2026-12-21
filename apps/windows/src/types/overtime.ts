@@ -1,4 +1,4 @@
-export type OvertimeRuleSource = "enterprise" | "default";
+export type OvertimeRuleSource = "enterprise" | "default" | "partial";
 export type OvertimeRoundType = "floor" | "ceil" | "round" | "none";
 export type OvertimeTemplateSource = "attendance" | "oaSearch";
 export type OvertimeNodeKind = "approval" | "cc" | "other";
@@ -153,7 +153,19 @@ export interface OvertimeSubmissionConfirmation {
   summaryText: string;
 }
 
+export interface AttendanceHint {
+  day: string;
+  startMs: number | null;
+  endMs: number | null;
+  overtimeStartMs: number | null;
+  status: string;
+}
+
 export interface OvertimeContextDto {
+  ledgerAvailable: boolean;
+  attendanceDays: AttendanceHint[];
+  restDays: string[];
+  workDays: string[];
   rule: OvertimeRule;
   deptId: string;
   templates: OvertimeTemplate[];

@@ -1,3 +1,4 @@
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AlertTriangle,
   CalendarClock,
@@ -5,6 +6,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  ChevronsUpDown,
   Copy,
   ExternalLink,
   Info,
@@ -13,8 +15,23 @@ import {
   ShieldCheck,
   XCircle,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from "react";
 import {
+  BRAND_ICON_STYLE,
+  BTN_PROMINENT,
+  BTN_SECONDARY,
+  BTN_TINTED_BLUE,
+  BTN_WARNING,
+  DESKTOP_COLORS,
+  DESKTOP_PALETTE,
+  INPUT_CLASS,
+  OPTION_CLASS,
+  SELECTED_PILL_STYLE,
+  glassCardStyle,
+  statusPillStyle,
+} from "../skins/desktopTheme";
+import {
+  isTauriRuntime,
   loadOvertimeContext,
   openExternalUrl,
   overtimeForecast,
@@ -32,10 +49,12 @@ import {
   syncDay,
   draftRule,
   historyReview,
+  pendingReservations,
   hasEdits,
   hasEnteredText,
   submissionResult,
-  defaultSelectValues,
+  manualDraft,
+  updateRuleDefaults,
   serializeOvertimeFormValues,
   parseBeijingDateTime,
   requestSubmissionConfirmation,
@@ -56,9 +75,10 @@ interface Props {
   accountId: string;
   accountLabel: string;
   today: string;
-  navigation: number;
-  initialDay?: string | null;
-  onClose?: () => void;
+  initialDay: string;
+  actualEndMs?: number | null;
+  canLeaveRef: Ref<() => boolean>;
+  onClose: () => void;
 }
 
 const FALLBACK_RULE: OvertimeRule = {
@@ -123,11 +143,17 @@ function roundTypeLabel(rt: OvertimeRule["workDay"]["roundType"]): string {
   }
 }
 
-export function OvertimePanel({ accountId, accountLabel, today, initialDay, navigation, onClose }: Props) {
+export function OvertimePanel({ accountId, accountLabel, today, initialDay, actualEndMs, canLeaveRef, onClose }: Props) {
   const todayMonth = today.slice(0, 7);
   const [activeMonth, setActiveMonth] = useState(
     initialDay && initialDay.length >= 7 ? initialDay.slice(0, 7) : todayMonth
   );
+  const [ledgerAvailable, setLedgerAvailable] = useState(true);
+  const [restDays, setRestDays] = useState<string[]>([]);
+  const [workDays, setWorkDays] = useState<string[]>([]);
+  const editedSelects = useRef(new Set<string>());
+  const [needsReview, setNeedsReview] = useState(false);
+  const [historyError, setHistoryError] = useState("");
   const [rule, setRule] = useState<OvertimeRule>(FALLBACK_RULE);
   const [deptId, setDeptId] = useState("");
   const [templates, setTemplates] = useState<OvertimeTemplate[]>([]);
@@ -173,6 +199,8 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
   });
   const initialDraft = useRef(draft);
   const installDraft = (value: OvertimeDraft) => {
+    editedSelects.current.clear();
+    setNeedsReview(false);
     initialDraft.current = structuredClone(value);
     setDraft(value);
   };
@@ -196,17 +224,19 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
     appliedRecord: history.records.find((r) => r.day === c.day) ?? null,
   }));
   const selectedCandidate = candidates.find((c) => c.day === selectedDay);
-  const activeRule = draftRule(draft, rule);
+  const activeRule = draftRule(draft, rule, restDays);
+  const dayKind = activeRule === rule.holiday ? "法定假日" : activeRule === rule.restDay ? "排班休息日"
+    : workDays.includes(draft.day) ? "工作日" : "排班未知，按工作日暂算";
+  const succeeded = submission.kind === "succeeded";
   const currentBreakdown = useMemo(
     () => calculateOvertimeDuration(draft.startText, draft.endText, activeRule),
     [draft, activeRule]
   );
   const review = historyReview(history, draft);
-  const dedupWarning = ready ? review.conflict || review.warning : "正在核验历史申请…";
-  const unresolved = history.records.filter(
-    (r) => ["PENDING", "SENDING"].includes(r.status) && r.day.startsWith(month)
-  );
+  const checkingHistory = !ready && !historyError && !!schema;
+  const unresolved = pendingReservations(history, draft, month);
   const pending = unresolved.length > 0;
+  const pendingConflict = pending && !!historyReview({ ...history, records: unresolved, boundaryRecords: [] }, draft).conflict;
   const context = { accountId, corpId: accountId.split(":")[0], deptId, month, generation, history };
   const invalidate = () => {
     advanceVersion(generation);
@@ -224,6 +254,36 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
     (!hasEdits(draft, initialDraft.current) ||
       submission.kind === "succeeded" ||
       window.confirm("当前加班申请的所有修改将丢失，是否继续？"));
+  const dirty = useRef(false);
+  dirty.current = !succeeded && hasEdits(draft, initialDraft.current);
+  const closeGuard = useRef<() => boolean>(() => true);
+  closeGuard.current = () => submission.kind !== "awaitingConfirmation" && mayDiscard();
+  useEffect(() => {
+    if (!isTauriRuntime) {
+      const beforeUnload = (event: BeforeUnloadEvent) => {
+        if (submittingRef.current || dirty.current) {
+          event.preventDefault();
+          event.returnValue = true;
+        }
+      };
+      window.addEventListener("beforeunload", beforeUnload);
+      return () => window.removeEventListener("beforeunload", beforeUnload);
+    }
+    const listener = getCurrentWindow().onCloseRequested(event => {
+      if (!closeGuard.current()) event.preventDefault();
+    });
+    return () => { void listener.then(unlisten => unlisten()); };
+  }, []);
+  const lastToday = useRef(today);
+  useEffect(() => {
+    if (today === lastToday.current || submittingLock || loading || succeeded) return;
+    lastToday.current = today;
+    invalidate();
+    setCheckedMonth("");
+    setRecheck(value => value + 1);
+    setValidationError("已跨日，已保留原申请日期和内容，请核对时段");
+  }, [today, submittingLock, loading, succeeded]);
+  useImperativeHandle(canLeaveRef, () => () => closeGuard.current(), []);
   const reload = (target = activeMonth, preferred: string | null = null, code?: string) => {
     if (!mayDiscard()) return;
     ++templateReqSeqRef.current;
@@ -237,6 +297,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
     setSelectedDay(null);
     setErrors([]);
     setLoadError(null);
+    setHistoryError("");
     installDraft({ day: "", startText: "", endText: "", reason: "", selectValues: {}, extraTextValues: {} });
     setCheckedMonth("");
     setHistory({ records: [], state: "unknown", historyTruncated: false });
@@ -249,11 +310,11 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
   const selectCandidate = (c: OvertimeCandidate) => {
     if (submittingRef.current) return;
     document.getElementById("candidate-" + c.day)?.focus();
-    if (c.day === selectedDay || !mayDiscard()) return;
+    if ((c.day === selectedDay && c.day === draft.day) || !mayDiscard()) return;
     lastValidDay.current = c.day;
     invalidate();
     setSelectedDay(c.day);
-    installDraft(buildPrefilledDraft(c, schema, rule));
+    installDraft(buildPrefilledDraft(c, schema, rule, restDays));
   };
   const updateDraft = (update: (prev: OvertimeDraft) => OvertimeDraft) => {
     if (submittingRef.current) return;
@@ -264,16 +325,14 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
       next.extraTextValues = {};
     }
     if (next.day) lastValidDay.current = next.day;
+    if (schema && next.day) {
+      const defaults = updateRuleDefaults(next, schema, draftRule(next, rule, restDays), editedSelects.current);
+      next.selectValues = defaults.selectValues;
+      setNeedsReview(defaults.needsReview);
+    }
     invalidate();
     setDraft(next);
   };
-
-  useEffect(() => {
-    if (!navigation || !initialDay || submittingRef.current) return;
-    const match = candidates.find((c) => c.day === initialDay);
-    if (match) selectCandidate(match);
-    else reload(initialDay.slice(0, 7), initialDay.length === 10 ? initialDay : null);
-  }, [navigation]);
 
   useEffect(() => {
     const seq = ++templateReqSeqRef.current;
@@ -282,6 +341,9 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
         if (seq !== templateReqSeqRef.current) return;
         advanceVersion(ctx.generation);
         setGeneration(ctx.generation);
+        setLedgerAvailable(ctx.ledgerAvailable);
+        setRestDays(ctx.restDays);
+        setWorkDays(ctx.workDays);
         setRule(ctx.rule);
         setDeptId(ctx.deptId);
         setTemplates(ctx.templates);
@@ -295,24 +357,18 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
         const target = preferredDayRef.current;
         const pick = target
           ? ctx.candidates.find((c) => c.day === target)
-          : (ctx.candidates.find((c) => !ctx.history.records.some((r) => r.day === c.day)) ??
-            ctx.candidates[0]);
-        lastValidDay.current = pick?.day ?? "";
+          : ctx.candidates.find(c => !c.isLiveOngoing && !ctx.history.records.some(r => r.day === c.day));
+        lastValidDay.current = pick?.day ?? target ?? "";
         setSelectedDay(pick?.day ?? null);
-        installDraft(
-          pick
-            ? buildPrefilledDraft(pick, ctx.schema, ctx.rule)
-            : {
-                day: "",
-                startText: "",
-                endText: "",
-                reason: "",
-                extraTextValues: {},
-                selectValues: ctx.schema ? defaultSelectValues(ctx.schema, ctx.rule.workDay) : {},
-              }
-        );
-        if (target && !pick) setValidationError(target + " 无候选记录，请核对考勤或手动填写");
-        if (pick) requestAnimationFrame(() => document.getElementById("candidate-" + pick.day)?.focus());
+        if (pick) {
+          installDraft(buildPrefilledDraft(pick, ctx.schema, ctx.rule, ctx.restDays));
+        } else {
+          const fallback = manualDraft(target ?? "", ctx.attendanceDays.find(d => d.day === target), ctx.schema,
+            target && ctx.restDays.includes(target) ? ctx.rule.restDay : ctx.rule.workDay);
+          installDraft(fallback.draft);
+          setValidationError(fallback.message || (ctx.candidates.some(c => c.isLiveOngoing)
+            ? "今天尚未打下班卡，可在左侧候选加班日列表选择暂估时段" : null));
+        }
       })
       .catch((err) => {
         if (seq === templateReqSeqRef.current) setLoadError(String(err));
@@ -325,6 +381,27 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
     };
   }, [accountId, activeMonth, reloadToken]);
 
+  // A verified punch may arrive while the user edits an estimate or reviews a confirmation.
+  useEffect(() => {
+    if (loading || submittingLock || succeeded || !actualEndMs) return;
+    const live = candidates.find(c => c.day === today && c.isLiveOngoing);
+    if (!live) return;
+    const endText = formatBeijingDateTime(actualEndMs);
+    const breakdown = calculateOvertimeDuration(live.startText, endText, rule.workDay);
+    const eligible = breakdown?.meetsThreshold && breakdown.roundedHours > 0;
+    setCandidates(candidates.flatMap(c => c !== live ? [c] : !eligible ? [] : [{
+      ...c, endText, endMs: actualEndMs, breakdown, isLiveOngoing: false, isOvernight: !endText.startsWith(today),
+    }]));
+    if (selectedDay !== today || draft.day !== today) return;
+    invalidate();
+    const untouched = draft.endText === live.endText;
+    if (untouched) {
+      initialDraft.current = { ...initialDraft.current, endText };
+      setDraft({ ...draft, endText });
+    }
+    setValidationError("已收到下班打卡 " + endText + (untouched ? "，已更新暂估时间，请核对" : "，已保留手动结束时间，请核对"));
+  }, [actualEndMs, today, candidates, loading, submittingLock, succeeded]);
+
   const verifyHistory = () => {
     if (submittingRef.current) return;
     invalidate();
@@ -333,18 +410,19 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
     setRecheck((v) => v + 1);
   };
   useEffect(() => {
-    if (loading || !schema || ready) return;
+    if (loading || succeeded || !schema || ready) return;
     const seq = templateReqSeqRef.current;
     let cancelled = false;
+    setHistoryError("");
     const verify = verifying.current;
     verifying.current = false;
     setCheckedMonth("");
     overtimeHistory(accountId, selectedProcessCode, generation, month, verify)
       .then((result) => {
         if (cancelled || seq !== templateReqSeqRef.current) return;
-        if (verify && (result.state === "partial" || result.state === "unknown")) {
+        if (unresolved.length) {
           const retained = unresolved.filter(
-            (r) => !result.records.some((other) => other.startMs === r.startMs && other.endMs === r.endMs)
+            (r) => !result.records.concat(result.boundaryRecords ?? []).some((other) => other.startMs === r.startMs && other.endMs === r.endMs)
           );
           if (retained.length) {
             setValidationError("历史尚未完整核实，请稍后再次核实");
@@ -356,25 +434,25 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
         setCheckedMonth(month);
         if (verify)
           setValidationError(
-            result.records.some((r) => ["SENDING", "PENDING"].includes(r.status) && r.day.startsWith(month))
+            pendingReservations(result, draft, month).length
               ? "结果待核实，请稍后再次核实"
               : "历史已更新，请核对时段"
           );
       })
       .catch((err) => {
-        if (!cancelled && seq === templateReqSeqRef.current) setValidationError(String(err));
+        if (!cancelled && seq === templateReqSeqRef.current) setHistoryError(String(err));
       });
     return () => {
       cancelled = true;
     };
-  }, [accountId, month, generation, schema, loading, ready, recheck]);
+  }, [accountId, month, generation, schema, loading, ready, recheck, succeeded]);
 
   useEffect(() => {
     if (
       loading ||
       !ready ||
       !schema?.isFullSupport ||
-      !currentBreakdown ||
+      succeeded || !ledgerAvailable || !currentBreakdown?.meetsThreshold || !currentBreakdown.roundedHours || review.conflict ||
       !deptId ||
       deptId === "-1" ||
       submittingRef.current
@@ -407,7 +485,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
       ++previewRevision.current;
       window.clearTimeout(timer);
     };
-  }, [accountId, selectedProcessCode, generation, deptId, draft, schema, ready, loading]);
+  }, [accountId, selectedProcessCode, generation, deptId, draft, schema, ready, loading, succeeded, ledgerAvailable, review.conflict]);
 
   const disabledReason = (() => {
     if (submittingLock) return "提交中，请勿重复操作";
@@ -415,8 +493,9 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
     if (loading) return "正在加载模板与考勤";
     if (!schema?.isFullSupport || schema.processCode !== selectedProcessCode) return "需在钉钉中打开";
     if (!deptId || deptId === "-1") return "部门未知，请刷新核实";
-    if (!ready) return "正在核验历史申请";
-    if (pending) return "结果待核实，暂不可重提";
+    if (!ledgerAvailable) return "防重记录不可用，暂不可提交";
+    if (!ready) return historyError ? "历史核验失败" : "正在核验历史申请";
+    if (pendingConflict) return "结果待核实，暂不可重提";
     if (!currentBreakdown) return "请填写有效起止时间，最长 31 天";
     if (review.conflict) return review.conflict;
     if (!currentBreakdown.meetsThreshold) return "未达到起算门槛 " + activeRule.startTime + " 分钟";
@@ -498,7 +577,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
   const handleOpenDingTalk = async (copied = false) => {
     const rev = previewRevision.current;
     const prefix = copied ? "已复制摘要 · " : "";
-    if (!openUrl || pending || review.conflict || submittingRef.current) return;
+    if (!openUrl || !ledgerAvailable || pendingConflict || review.conflict || submittingRef.current) return;
     try {
       await openExternalUrl(openUrl);
       if (rev === previewRevision.current) setValidationError(prefix + "已请求打开钉钉");
@@ -568,6 +647,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
       }
       const id = outcome.status === "submitted" ? outcome.instanceId : null;
       setSubmission(id ? { kind: "succeeded", instanceId: id } : { kind: "idle" });
+      if (!id) setCheckedMonth("");
       setHistory((prev) => ({
         ...prev,
         records: [
@@ -582,93 +662,172 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
           ...prev.records,
         ],
       }));
-      if (id) setCheckedMonth("");
+
     } finally {
       submittingRef.current = false;
       setSubmittingLock(false);
     }
   };
 
+  if (submission.kind === "succeeded") {
+    const next = enrichedCandidates.find(c => !c.isLiveOngoing && !c.appliedRecord && c.day !== draft.day);
+    return (
+      <section className="h-full overflow-auto p-8 text-[#F8FAFC]">
+        <div
+          role="status"
+          className="mx-auto mt-10 max-w-lg rounded-2xl p-6"
+          style={glassCardStyle(DESKTOP_PALETTE.success)}
+        >
+          <h1 className="flex items-center gap-2 text-lg font-semibold text-[#34D399]">
+            <CheckCircle2 size={20} /> 加班申请已提交到钉钉
+          </h1>
+          <div className="mt-4 space-y-2 text-sm text-[#F8FAFC] select-text break-words">
+            <p>{accountLabel} · {selectedTemplate?.name}</p>
+            <p>{draft.startText} 至 {draft.endText}</p>
+            <p>审批实例编号：{submission.instanceId}</p>
+            <p className="text-slate-400">请在钉钉“我发起的”中查看审批进度。</p>
+          </div>
+          <div className="mt-6 flex gap-3 text-sm">
+            <button
+              type="button"
+              autoFocus
+              className={BTN_PROMINENT + " rounded-[9px] px-4 py-2"}
+              onClick={onClose}
+            >
+              返回考勤统计
+            </button>
+            <button
+              type="button"
+              className={BTN_SECONDARY + " rounded-[9px] px-4 py-2"}
+              onClick={() => reload(activeMonth, next?.day ?? null)}
+            >
+              {next ? "继续申请 " + shortDate(next.day) : "返回候选列表"}
+            </button>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
   const framesText = activeRule.skipTimeByFrames.length
     ? activeRule.skipTimeByFrames.map((f) => `${f.startTime}–${f.endTime}`).join("、")
     : "无扣除时段";
+  const historyVerified = ready && !review.incomplete && month === activeMonth;
+  const unappliedCount = historyVerified
+    ? enrichedCandidates.filter((c) => !c.appliedRecord).length
+    : 0;
 
   return (
-    <div className="h-screen w-screen overflow-hidden bg-[#f3f5fa] dark:bg-slate-950 text-slate-800 dark:text-slate-100 flex flex-col p-4 gap-3 text-[13px] tabular-nums">
-      <fieldset disabled={submittingLock || loading} className="contents">
+    <div className="h-full w-full overflow-hidden flex flex-col text-[13px] tabular-nums text-[#F8FAFC]">
+      <div className="flex-1 min-h-0 flex flex-col px-3.5 pt-2.5 pb-3 gap-2.5">
         {/* Header */}
-        <header className="flex items-center gap-3 shrink-0">
-          <span className="w-9 h-9 rounded-xl bg-linear-to-br from-amber-400 to-orange-500 text-white grid place-items-center shrink-0">
-            <MoonStar size={18} />
+        <header className="flex items-center gap-2.5 shrink-0">
+          <span
+            className="grid h-[28px] w-[28px] shrink-0 place-items-center rounded-[8px] text-white"
+            style={BRAND_ICON_STYLE}
+          >
+            <MoonStar size={14} aria-hidden="true" />
           </span>
-          <div className="min-w-0 flex-1">
-            <h1 className="text-[19px] font-bold leading-tight">加班申请</h1>
-            <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              {accountLabel} · 自动填充数据，原因由本人填写，二次确认后提交
-            </p>
-          </div>
-          {loading && <span className="text-xs text-slate-500 dark:text-slate-400">读取中…</span>}
+          <h1 className="min-w-0 flex-1 truncate text-[17px] font-bold leading-tight text-[#F8FAFC]">
+            加班申请
+          </h1>
+          {loading && <span className="text-xs text-slate-400">读取中…</span>}
           <button
             type="button"
-            disabled={loading || submission.kind === "submitting"}
+            disabled={loading || submittingLock || submission.kind === "awaitingConfirmation"}
             onClick={() => reload(activeMonth, selectedDay)}
-            className="px-3 py-1.5 rounded-lg bg-slate-200/80 dark:bg-slate-800 hover:brightness-95 disabled:opacity-40 cursor-pointer flex items-center gap-1.5 font-medium"
+            className={BTN_SECONDARY + " px-2.5 py-1 rounded-[8px] text-xs flex items-center gap-1.5"}
           >
             <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
             刷新
           </button>
         </header>
 
-        {loadError && (
-          <div className="shrink-0 flex items-center gap-2 px-3 py-2 rounded-xl bg-orange-500/10 border border-orange-500/25 text-orange-600 dark:text-orange-400 text-xs">
-            <AlertTriangle size={14} className="shrink-0" />
-            <span>{loadError}</span>
-          </div>
-        )}
+        <fieldset disabled={submittingLock || loading} className="contents">
+          {loadError && (
+            <div
+              className="shrink-0 flex items-center gap-2 px-3 py-2 rounded-xl text-[#FBBF24] text-xs"
+              style={glassCardStyle(DESKTOP_PALETTE.warning)}
+            >
+              <AlertTriangle size={14} className="shrink-0" />
+              <span>{loadError}</span>
+            </div>
+          )}
 
-        {errors.length > 0 && (
-          <div className="text-xs text-orange-700 dark:text-orange-300 max-h-16 overflow-auto">
-            考勤缺段 · {errors.join("；")}{" "}
-            <button className="underline" onClick={() => reload(activeMonth, selectedDay)}>
-              重试缺段
-            </button>
-          </div>
-        )}
-        {/* Main Content */}
-        <div className="flex-1 min-h-0 grid grid-cols-[clamp(222px,29vw,264px)_minmax(0,1fr)] gap-3">
-          {/* Left column */}
-          <aside className="flex flex-col gap-2.5 min-h-0">
-            <div className="flex-1 min-h-0 flex flex-col gap-2.5 p-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800">
-              <div className="flex items-center justify-between">
+          {errors.length > 0 && (
+            <div
+              className="shrink-0 flex items-center gap-2 px-3 py-2 rounded-xl text-[#FBBF24] text-xs"
+              style={glassCardStyle(DESKTOP_PALETTE.warning)}
+            >
+              <AlertTriangle size={14} className="shrink-0" />
+              <div className="min-w-0 flex-1 max-h-14 overflow-auto">
+                考勤缺段 · {errors.join("；")}
+              </div>
+              <button
+                type="button"
+                className={BTN_WARNING + " rounded-[7px] px-2.5 py-1 text-[11.5px]"}
+                onClick={() => reload(activeMonth, selectedDay)}
+              >
+                重试缺段
+              </button>
+            </div>
+          )}
+          <div className="grid min-h-0 flex-1 grid-cols-[clamp(236px,24.5%,272px)_minmax(0,1fr)_clamp(284px,31%,360px)] gap-3">
+            {/* Column 1: Permanent Candidate Overtime List */}
+            <aside
+              aria-label="候选加班日"
+              className="min-h-0 min-w-0 flex flex-col rounded-[15px] p-3.5 gap-2.5"
+              style={glassCardStyle()}
+            >
+              <div className="flex items-center justify-between gap-2 shrink-0">
+                <strong className="font-semibold text-[13.5px] text-[#F8FAFC]">候选加班日</strong>
+                {unappliedCount > 0 ? (
+                  <span
+                    className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                    style={statusPillStyle(DESKTOP_COLORS.brandBright)}
+                  >
+                    待申请 {unappliedCount}/{enrichedCandidates.length}
+                  </span>
+                ) : (
+                  <span className="shrink-0 rounded-full border border-white/[0.12] bg-white/[0.06] px-2 py-0.5 text-[10.5px] font-semibold text-slate-300">
+                    {enrichedCandidates.length} 天
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between shrink-0">
                 <button
                   type="button"
                   disabled={loading}
                   onClick={() => reload(shiftMonth(activeMonth, -1))}
-                  className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-slate-800 grid place-items-center cursor-pointer disabled:opacity-40"
+                  className={BTN_SECONDARY + " w-7 h-7 rounded-[8px] grid place-items-center"}
                   aria-label="上个月"
                 >
                   <ChevronLeft size={14} />
                 </button>
-                <strong className="font-semibold text-sm">{monthTitle(activeMonth)}</strong>
+                <strong className="font-semibold text-[13.5px] text-[#F8FAFC]">{monthTitle(activeMonth)}</strong>
                 <button
                   type="button"
                   disabled={loading || activeMonth >= todayMonth}
                   onClick={() => reload(shiftMonth(activeMonth, 1))}
-                  className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-slate-800 grid place-items-center cursor-pointer disabled:opacity-40"
+                  className={BTN_SECONDARY + " w-7 h-7 rounded-[8px] grid place-items-center"}
                   aria-label="下个月"
                 >
                   <ChevronRight size={14} />
                 </button>
               </div>
 
-              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 pt-1 border-t border-slate-200/70 dark:border-slate-800">
-                <span className="font-semibold">候选加班日</span>
-                <span>{enrichedCandidates.length} 天</span>
-              </div>
+              <div className="border-t border-white/[0.08] shrink-0" />
+
+              {draft.day && draft.day !== selectedDay && (
+                <div className="shrink-0 rounded-[8px] border border-[#0A84FF]/25 bg-[#0A84FF]/14 px-2 py-1 text-[11px] font-medium text-[#60A5FA] truncate">
+                  手动时段 · {draft.day}
+                </div>
+              )}
 
               {enrichedCandidates.length === 0 ? (
-                <div className="flex-1 flex flex-col items-center justify-center text-center gap-2 text-xs text-slate-500 dark:text-slate-400 px-2">
-                  <CalendarClock size={22} />
+                <div className="flex-1 flex flex-col items-center justify-center text-center gap-2 text-xs text-slate-400 px-2">
+                  <CalendarClock size={24} />
                   <span>
                     {loading
                       ? "正在扫描本月打卡记录…"
@@ -678,44 +837,60 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
                   </span>
                 </div>
               ) : (
-                <div className="flex-1 min-h-0 overflow-y-auto dingtick-scroll flex flex-col gap-1.5">
+                <div className="flex-1 min-h-0 overflow-y-auto dingtick-scroll flex flex-col gap-1.5 pr-0.5">
                   {enrichedCandidates.map((c) => {
-                    const active = c.day === selectedDay;
+                    const active = c.day === selectedDay && c.day === draft.day;
+                    const statusLabel = c.appliedRecord?.status === "SUBMITTED"
+                      ? "已提交"
+                      : c.appliedRecord && ["PENDING", "SENDING"].includes(c.appliedRecord.status)
+                        ? "核验未知"
+                        : c.appliedRecord
+                          ? "已申请"
+                          : review.incomplete || !ready || month !== activeMonth
+                            ? "核验未知"
+                            : "未申请";
+                    const statusColor = statusLabel === "未申请"
+                      ? DESKTOP_COLORS.brandBright
+                      : statusLabel === "已提交" || statusLabel === "已申请"
+                        ? DESKTOP_PALETTE.success
+                        : DESKTOP_PALETTE.warning;
                     return (
                       <button
                         key={c.day}
                         id={"candidate-" + c.day}
+                        aria-pressed={active}
                         type="button"
                         onClick={() => selectCandidate(c)}
-                        className={`w-full text-left p-2.5 rounded-xl transition cursor-pointer ${
+                        className={`w-full text-left p-2.5 rounded-[10px] border transition cursor-pointer ${
                           active
-                            ? "bg-orange-500 text-white"
-                            : "bg-slate-100/80 dark:bg-slate-800/80 hover:bg-orange-500/12"
+                            ? "text-white"
+                            : "bg-white/[0.05] border-white/[0.09] text-[#F8FAFC] hover:bg-[#0A84FF]/15 hover:border-[#0A84FF]/28"
                         }`}
+                        style={active ? SELECTED_PILL_STYLE : undefined}
                       >
                         <div className="flex items-center gap-1.5">
                           <span className="font-semibold text-[13.5px]">{shortDate(c.day)}</span>
-                          <span className={active ? "text-white/80 text-xs" : "text-slate-500 text-xs"}>
+                          <span className={active ? "text-white/80 text-xs" : "text-slate-400 text-xs"}>
                             {weekdayLabel(c.day)}
                           </span>
                           <div className="ml-auto">
-                            <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded-full bg-current/10">
-                              {c.appliedRecord?.status === "SUBMITTED"
-                                ? "已提交"
-                                : c.appliedRecord && ["PENDING", "SENDING"].includes(c.appliedRecord.status)
-                                  ? "核验未知"
-                                  : c.appliedRecord
-                                    ? "已申请"
-                                    : review.incomplete || !ready || month !== activeMonth
-                                      ? "核验未知"
-                                      : "未申请"}
+                            <span
+                              className={`text-[10.5px] font-semibold px-1.5 py-0.5 rounded-full border ${
+                                active ? "bg-white/20 border-white/25 text-white" : ""
+                              }`}
+                              style={active ? undefined : statusPillStyle(statusColor)}
+                            >
+                              {statusLabel}
                             </span>
                           </div>
                         </div>
                         {history.records
                           .filter((r) => r.day === c.day)
                           .map((r) => (
-                            <div key={r.instanceId + r.startMs} className="text-[11px] mt-1">
+                            <div
+                              key={r.instanceId + r.startMs}
+                              className={`text-[11px] mt-1 ${active ? "text-white/85" : "text-slate-400"}`}
+                            >
                               审批时段 · {formatBeijingDateTime(r.startMs).slice(11)} –{" "}
                               {formatBeijingDateTime(r.endMs).slice(
                                 r.day === formatBeijingDateTime(r.endMs).slice(0, 10) ? 11 : 5
@@ -723,24 +898,38 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
                             </div>
                           ))}
                         <div
-                          className={`flex items-center justify-between text-xs mt-1 ${
-                            active ? "text-white/90" : "text-slate-500 dark:text-slate-400"
+                          className={`flex items-center justify-between gap-1 text-[11.5px] mt-1.5 ${
+                            active ? "text-white/90" : "text-slate-400"
                           }`}
                         >
-                          <span className="flex items-center gap-1">
+                          <span className="flex items-center gap-1 min-w-0 truncate">
                             {c.startText.slice(11)}–{c.endText.slice(11)}
                             {c.isOvernight && (
                               <span
-                                className={`text-[10px] px-1 rounded ${
-                                  active ? "bg-white/20" : "bg-indigo-500/15 text-indigo-500"
+                                className={`shrink-0 text-[9.5px] font-semibold px-1.5 py-0.5 rounded-full ${
+                                  active ? "bg-white/20 text-white" : "bg-[#0A84FF]/18 text-[#60A5FA]"
                                 }`}
                               >
                                 次日
                               </span>
                             )}
+                            {c.isLiveOngoing && (
+                              <span
+                                className={`shrink-0 text-[9.5px] font-semibold px-1.5 py-0.5 rounded-full ${
+                                  active ? "bg-white/20 text-white" : "bg-[#FBBF24]/18 text-[#FBBF24]"
+                                }`}
+                              >
+                                暂估
+                              </span>
+                            )}
                           </span>
-                          <span className="font-semibold">
-                            {c.breakdown.effectiveMinutes}m · {formatRoundedHours(c.breakdown.roundedHours)}
+                          <span className="shrink-0 whitespace-nowrap flex items-baseline gap-0.5">
+                            <span className={`font-bold text-[12.5px] ${active ? "text-white" : "text-[#F8FAFC]"}`}>
+                              {formatRoundedHours(c.breakdown.roundedHours)}
+                            </span>
+                            <span className={`text-[10.5px] ${active ? "text-white/75" : "text-slate-400"}`}>
+                              ({c.breakdown.effectiveMinutes}m)
+                            </span>
                           </span>
                         </div>
                       </button>
@@ -748,480 +937,559 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
                   })}
                 </div>
               )}
-            </div>
+            </aside>
 
-            {/* Rule summary */}
-            <div className="p-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 flex flex-col gap-1">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">加班计算规则</span>
-                <span
-                  className={`text-[10.5px] font-semibold px-2 py-0.5 rounded-full ${
-                    rule.source === "enterprise"
-                      ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400"
-                      : "bg-slate-500/15 text-slate-500 dark:text-slate-400"
-                  }`}
-                >
-                  {rule.source === "enterprise" ? "企业规则" : "默认规则"}
-                </span>
-              </div>
-              <div className="text-[11.5px] text-slate-500 dark:text-slate-400">
-                起算门槛：{activeRule.startTime} 分钟 · {roundTypeLabel(activeRule.roundType)}（步长{" "}
-                {activeRule.stepValue.toFixed(1)}h）
-              </div>
-              <div className="text-[11.5px] text-slate-500 dark:text-slate-400 truncate" title={framesText}>
-                扣除时段：{framesText}
-              </div>
-            </div>
-          </aside>
-
-          {/* Right column */}
-          <section className="min-h-0 overflow-y-auto dingtick-scroll flex flex-col gap-2.5 pr-0.5">
-            {/* Template card */}
-            <div className="p-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">审批模板</div>
-                {templates.length > 1 ? (
-                  <select
-                    aria-label="审批模板"
-                    value={selectedProcessCode}
-                    onChange={(e) => reload(activeMonth, selectedDay, e.target.value)}
-                    className="mt-1 rounded-lg px-2 py-1 text-xs font-semibold bg-slate-100 dark:bg-slate-800 border border-slate-300/70 dark:border-slate-700"
-                  >
-                    {templates.map((t) => (
-                      <option key={t.processCode} value={t.processCode}>
-                        {t.name}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <div className="font-semibold text-[13.5px] mt-0.5">
-                    {selectedTemplate?.name ?? (loading ? "正在发现加班审批模板…" : "未找到加班审批模板")}
-                  </div>
-                )}
-              </div>
-              {selectedTemplate && (
-                <span className="shrink-0 text-[11px] px-2 py-0.5 rounded-full bg-slate-500/10 text-slate-500 dark:text-slate-400">
-                  {selectedTemplate.source === "attendance" ? "考勤加班模板" : "OA 检索模板"}
-                </span>
-              )}
-            </div>
-
-            {dedupWarning && (
-              <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-orange-500/10 text-orange-700 dark:text-orange-300 text-xs whitespace-pre-wrap">
-                <Info size={13} className="shrink-0" />
-                <span>{dedupWarning}</span>
-              </div>
-            )}
-
-            {schema && !schema.isFullSupport && (
-              <div className="p-3 rounded-2xl bg-orange-500/10 border border-orange-500/30 flex flex-col gap-2">
-                <div className="flex items-center gap-1.5 text-orange-600 dark:text-orange-400 font-semibold">
-                  <AlertTriangle size={14} />
-                  当前模板需在钉钉客户端提交（已自动启用降级模式）
-                </div>
-                {schema.degradedReasons.map((r) => (
-                  <div key={r} className="text-xs text-slate-600 dark:text-slate-300">
-                    • {r}
-                  </div>
-                ))}
-                <div>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyAndOpen()}
-                    className="px-3 py-1.5 rounded-lg bg-orange-500 text-white text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
-                  >
-                    <ExternalLink size={13} />
-                    复制摘要并在钉钉打开
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Time & Duration card */}
-            <div className="p-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 flex flex-col gap-2.5">
-              <div className="flex items-center justify-between">
-                <strong className="font-semibold">自动填充 · 时间可微调</strong>
-                {selectedCandidate && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateDraft((prev) => ({
-                        ...prev,
-                        startText: selectedCandidate.startText,
-                        endText: selectedCandidate.endText,
-                      }))
-                    }
-                    className="text-xs text-orange-600 dark:text-orange-400 hover:underline cursor-pointer"
-                  >
-                    恢复打卡时间
-                  </button>
-                )}
-              </div>
-              <div className="grid grid-cols-[repeat(auto-fit,minmax(223px,1fr))] gap-3">
-                <div className="flex flex-col gap-1">
-                  <label className="text-xs text-slate-500 dark:text-slate-400">
-                    {schema?.dateRange?.startLabel ?? "开始时间"}
-                  </label>
-                  <div className="flex items-center gap-1">
-                    <input
-                      type="text"
-                      value={draft.startText}
-                      placeholder="yyyy-MM-dd HH:mm"
-                      onChange={(e) => updateDraft((p) => ({ ...p, startText: e.target.value }))}
-                      className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-300/70 dark:border-slate-700 text-xs font-medium"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => adjustTime(true, -15)}
-                      className="px-1.5 py-1 rounded-md bg-slate-200/80 dark:bg-slate-800 text-[11px] cursor-pointer"
+            {/* Column 2: Application Form */}
+            <section aria-label="填写加班申请" className="min-h-0 min-w-0 space-y-2.5 overflow-y-auto dingtick-scroll p-0.5">
+              {/* Template card */}
+              <div
+                className="p-3.5 rounded-[15px] flex items-center justify-between gap-3"
+                style={glassCardStyle()}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`text-xs font-semibold ${
+                        templates.length > 1 ? "text-[#F8FAFC]" : "text-slate-400"
+                      }`}
                     >
-                      −15
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => adjustTime(true, 15)}
-                      className="px-1.5 py-1 rounded-md bg-slate-200/80 dark:bg-slate-800 text-[11px] cursor-pointer"
-                    >
-                      +15
-                    </button>
-                  </div>
-                </div>
-                <div className="flex flex-col gap-1">
-                  <label className="text-xs text-slate-500 dark:text-slate-400">
-                    {schema?.dateRange?.endLabel ?? "结束时间"}
-                  </label>
-                  <div className="flex items-center gap-1">
-                    <input
-                      type="text"
-                      value={draft.endText}
-                      placeholder="yyyy-MM-dd HH:mm"
-                      onChange={(e) => updateDraft((p) => ({ ...p, endText: e.target.value }))}
-                      className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-300/70 dark:border-slate-700 text-xs font-medium"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => adjustTime(false, -15)}
-                      className="px-1.5 py-1 rounded-md bg-slate-200/80 dark:bg-slate-800 text-[11px] cursor-pointer"
-                    >
-                      −15
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => adjustTime(false, 15)}
-                      className="px-1.5 py-1 rounded-md bg-slate-200/80 dark:bg-slate-800 text-[11px] cursor-pointer"
-                    >
-                      +15
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              {currentBreakdown ? (
-                <div className="grid grid-cols-2 min-[880px]:grid-cols-4 gap-2">
-                  <div className="px-2.5 py-1.5 rounded-lg bg-slate-100/80 dark:bg-slate-800/80">
-                    <div className="text-[10.5px] text-slate-500">原始时长</div>
-                    <div className="font-semibold text-[13.5px]">{currentBreakdown.rawMinutes} 分钟</div>
-                  </div>
-                  <div className="px-2.5 py-1.5 rounded-lg bg-slate-100/80 dark:bg-slate-800/80">
-                    <div className="text-[10.5px] text-slate-500 truncate">
-                      {currentBreakdown.deductedFrames.length
-                        ? `扣除（${currentBreakdown.deductedFrames.map((f) => `${f.startTime}–${f.endTime}`).join("、")}）`
-                        : "扣除时段"}
-                    </div>
-                    <div className="font-semibold text-[13.5px]">−{currentBreakdown.skippedMinutes} 分钟</div>
-                  </div>
-                  <div className="px-2.5 py-1.5 rounded-lg bg-slate-100/80 dark:bg-slate-800/80">
-                    <div className="text-[10.5px] text-slate-500">有效时长</div>
-                    <div className="font-semibold text-[13.5px]">
-                      {currentBreakdown.effectiveMinutes} 分钟
-                    </div>
-                  </div>
-                  <div className="px-2.5 py-1.5 rounded-lg bg-orange-500/12">
-                    <div className="text-[10.5px] text-slate-500">折算时长</div>
-                    <div className="font-semibold text-[13.5px] text-orange-600 dark:text-orange-400">
-                      {formatRoundedHours(currentBreakdown.roundedHours)}
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                (draft.startText || draft.endText) && (
-                  <div className="text-xs text-orange-500">
-                    时间格式须为 yyyy-MM-dd HH:mm，且结束时间晚于开始时间（支持跨午夜）。
-                  </div>
-                )
-              )}
-            </div>
-
-            {/* Dynamic Fields */}
-            {schema && (schema.selectFields.length > 0 || schema.extraTextFields.length > 0) && (
-              <div className="p-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 flex flex-col gap-2">
-                <strong className="font-semibold">表单选项</strong>
-                {schema.selectFields.map((field) => (
-                  <div key={field.id} className="flex items-center justify-between gap-3">
-                    <span className="text-xs font-medium">
-                      {field.label}
-                      {field.required && <span className="text-red-500 ml-0.5">*</span>}
+                      审批模板
                     </span>
+                    {selectedTemplate && (
+                      <span className="shrink-0 text-[10.5px] px-2 py-0.5 rounded-full bg-white/[0.08] border border-white/[0.12] text-slate-300">
+                        {selectedTemplate.source === "attendance" ? "考勤加班模板" : "OA 检索模板"}
+                      </span>
+                    )}
+                  </div>
+                  {templates.length <= 1 && (
+                    <div className="font-semibold text-[13.5px] text-[#F8FAFC] mt-1 truncate">
+                      {selectedTemplate?.name ?? (loading ? "正在发现加班审批模板…" : "未找到加班审批模板")}
+                    </div>
+                  )}
+                </div>
+                {templates.length > 1 && (
+                  <div className="relative w-[204px] shrink-0">
                     <select
-                      aria-label={field.label}
-                      value={draft.selectValues[field.label] ?? ""}
-                      onChange={(e) =>
-                        updateDraft((p) => ({
-                          ...p,
-                          selectValues: { ...p.selectValues, [field.label]: e.target.value },
-                        }))
+                      aria-label="审批模板"
+                      value={selectedProcessCode}
+                      onChange={(e) => reload(activeMonth, selectedDay, e.target.value)}
+                      className={
+                        INPUT_CLASS +
+                        " appearance-none w-full h-[30px] pl-2.5 pr-7 text-xs font-medium text-right [text-align-last:right] truncate cursor-pointer hover:bg-white/[0.10] transition-colors"
                       }
-                      className="w-52 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-300/70 dark:border-slate-700 text-xs"
                     >
-                      {!field.required && <option value="">不填</option>}
-                      {field.options.map((opt) => (
-                        <option key={opt} value={opt}>
-                          {opt}
+                      {templates.map((t) => (
+                        <option key={t.processCode} value={t.processCode} className={OPTION_CLASS + " text-left"}>
+                          {t.name}
                         </option>
                       ))}
                     </select>
-                  </div>
-                ))}
-                {schema.extraTextFields.map((extra) => (
-                  <div key={extra.id} className="flex items-center justify-between gap-3">
-                    <span className="text-xs font-medium">
-                      {extra.label}{" "}
-                      <span className={extra.required ? "text-red-500" : "text-slate-400 text-[11px]"}>
-                        {extra.required ? "*" : "选填"}
-                      </span>
-                    </span>
-                    <input
-                      type="text"
-                      placeholder={extra.placeholder ?? (extra.required ? "请填写" : "留空则不提交")}
-                      value={draft.extraTextValues[extra.label] ?? ""}
-                      onChange={(e) =>
-                        updateDraft((p) => ({
-                          ...p,
-                          extraTextValues: { ...p.extraTextValues, [extra.label]: e.target.value },
-                        }))
-                      }
-                      className="w-56 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-300/70 dark:border-slate-700 text-xs"
+                    <ChevronsUpDown
+                      size={12}
+                      aria-hidden="true"
+                      className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400"
                     />
                   </div>
-                ))}
-              </div>
-            )}
-
-            {/* Reason (ALWAYS blank initially, mandatory user input) */}
-            <div className="p-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 flex flex-col gap-1.5">
-              <div className="flex items-center gap-2">
-                <strong className="font-semibold">{schema?.reasonField?.label ?? "加班原因"}</strong>
-                <span
-                  className={`text-[10.5px] font-semibold px-2 py-0.5 rounded-full ${
-                    draft.reason.trim()
-                      ? "bg-green-500/15 text-green-600 dark:text-green-400"
-                      : "bg-orange-500/15 text-orange-600 dark:text-orange-400"
-                  }`}
-                >
-                  需你填写 · 必填
-                </span>
-              </div>
-              <textarea
-                rows={3}
-                value={draft.reason}
-                onChange={(e) => updateDraft((p) => ({ ...p, reason: e.target.value }))}
-                placeholder={schema?.reasonField?.placeholder ?? "请由本人填写具体加班事由（必填）"}
-                className={`w-full rounded-xl p-2 text-xs bg-slate-50 dark:bg-slate-950 border outline-none resize-none ${
-                  draft.reason.trim() ? "border-slate-300 dark:border-slate-700" : "border-orange-400/70"
-                }`}
-              />
-              <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                系统不会代填原因。请填写具体事项，核对后再确认提交。
-              </div>
-            </div>
-
-            {/* Forecast Preview */}
-            <div className="p-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 flex flex-col gap-2">
-              <div className="flex items-center justify-between">
-                <strong className="font-semibold">审批流预览</strong>
-                {forecasting ? (
-                  <span className="text-xs text-slate-500">预演中…</span>
-                ) : forecast ? (
-                  <span
-                    className={`text-xs font-medium ${forecast.success ? "text-green-600 dark:text-green-400" : "text-orange-500"}`}
-                  >
-                    {forecast.success ? "预演通过" : "预演未返回完整节点"}
-                  </span>
-                ) : null}
-              </div>
-              {forecast ? (
-                <>
-                  {forecast.hasRequiredSelfSelect && (
-                    <div className="flex items-center gap-2 px-2.5 py-2 rounded-lg bg-orange-500/12 text-orange-600 dark:text-orange-400 text-xs">
-                      <AlertTriangle size={14} className="shrink-0" />
-                      <span>
-                        当前流程包含必填自选审批人，当前版本暂不支持自动选人，请点击「在钉钉打开」完成提交。
-                      </span>
-                    </div>
-                  )}
-                  {forecast.nodes.length === 0 ? (
-                    <div className="text-xs text-slate-500">审批节点将按企业审批流自动路由。</div>
-                  ) : (
-                    <div className="flex flex-col gap-1.5">
-                      {forecast.nodes.map((node) => (
-                        <div key={node.activityId} className="flex items-center gap-2 text-xs">
-                          <span
-                            className={`text-[10.5px] font-semibold px-1.5 py-0.5 rounded-full ${
-                              node.kind === "cc"
-                                ? "bg-teal-500/15 text-teal-600 dark:text-teal-400"
-                                : "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400"
-                            }`}
-                          >
-                            {node.kind === "cc" ? "抄送" : node.kind === "approval" ? "审批" : "节点"}
-                          </span>
-                          <span className="font-medium">{node.name}</span>
-                          {node.actors.length > 0 ? (
-                            <span className="text-slate-500 dark:text-slate-400">
-                              {node.actors.join("、")}
-                            </span>
-                          ) : node.targetSelect && node.required ? (
-                            <span className="text-orange-500 font-semibold">需自选（必填）</span>
-                          ) : null}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </>
-              ) : forecastError ? (
-                <div className="text-xs text-slate-500">审批流预演暂不可用：{forecastError}</div>
-              ) : (
-                <div className="text-xs text-slate-500">选择候选加班日后自动预演审批人与抄送节点。</div>
-              )}
-            </div>
-
-            {submission.kind === "succeeded" && (
-              <div className="p-3 rounded-2xl bg-green-500/12 border border-green-500/30 text-green-700 dark:text-green-400 flex flex-col gap-1">
-                <div className="flex items-center gap-1.5 font-semibold">
-                  <CheckCircle2 size={15} />
-                  加班申请已提交到钉钉
-                </div>
-                {submission.instanceId && (
-                  <div className="text-xs select-text">审批实例编号：{submission.instanceId}</div>
                 )}
               </div>
-            )}
 
-            {submission.kind === "failed" && (
-              <div className="p-3 rounded-2xl bg-red-500/10 border border-red-500/30 flex flex-col gap-2">
-                <div className="flex items-center gap-1.5 text-red-600 dark:text-red-400 font-semibold">
-                  <XCircle size={15} />
-                  提交失败：{submission.message}
+              {checkingHistory && (
+                <div
+                  className="flex items-center gap-2 px-3 py-2 rounded-xl text-[#FBBF24] text-xs whitespace-pre-wrap"
+                  style={glassCardStyle(DESKTOP_PALETTE.warning)}
+                >
+                  <Info size={13} className="shrink-0" />
+                  <span>正在核验历史申请…</span>
                 </div>
-                <div>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyAndOpen()}
-                    className="px-3 py-1.5 rounded-lg bg-orange-500 text-white text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
+              )}
+
+              {schema && !schema.isFullSupport && (
+                <div
+                  className="p-3.5 rounded-[15px] flex flex-col gap-2"
+                  style={glassCardStyle(DESKTOP_PALETTE.warning)}
+                >
+                  <div className="flex items-center gap-1.5 text-[#FBBF24] font-semibold">
+                    <AlertTriangle size={14} />
+                    当前模板需在钉钉客户端提交（已自动启用降级模式）
+                  </div>
+                  {schema.degradedReasons.map((r) => (
+                    <div key={r} className="text-xs text-slate-300">
+                      • {r}
+                    </div>
+                  ))}
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyAndOpen()}
+                      className="px-3 py-1.5 rounded-[9px] bg-gradient-to-b from-[#FB923C] to-[#EA580C] border border-white/20 text-white shadow-[0_2px_10px_rgba(251,146,60,0.28)] text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 hover:brightness-110 transition-all"
+                    >
+                      <ExternalLink size={13} />
+                      复制摘要并在钉钉打开
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Time card */}
+              <div
+                className="p-3.5 rounded-[15px] flex flex-col gap-2.5"
+                style={glassCardStyle()}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <strong className="font-semibold text-[#F8FAFC] shrink-0">加班时段</strong>
+                    {draft.day && (
+                      <span
+                        className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                        style={statusPillStyle(DESKTOP_COLORS.brandBright)}
+                      >
+                        {shortDate(draft.day)} {weekdayLabel(draft.day)}
+                      </span>
+                    )}
+                  </div>
+                  {selectedCandidate && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          startText: selectedCandidate.startText,
+                          endText: selectedCandidate.endText,
+                        }))
+                      }
+                      className={BTN_TINTED_BLUE + " rounded-[7px] px-2.5 py-1 text-[11.5px]"}
+                    >
+                      恢复 {shortDate(selectedCandidate.day)} {selectedCandidate.isLiveOngoing ? "暂估时间" : "考勤时间"}
+                    </button>
+                  )}
+                </div>
+                {selectedCandidate?.isLiveOngoing && draft.day === selectedDay && (
+                  <p className="text-xs text-[#FBBF24]">尚未打下班卡，加载时暂估至 {selectedCandidate.endText.slice(11)}。请核对实际结束时间。</p>
+                )}
+                <div className="flex flex-col gap-2.5">
+                  <div className="flex flex-col gap-1">
+                    <label htmlFor="overtime-start" className="text-xs text-slate-400">
+                      {schema?.dateRange?.startLabel ?? "开始时间"}
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        id="overtime-start"
+                        value={draft.startText}
+                        placeholder="yyyy-MM-dd HH:mm"
+                        onChange={(e) => updateDraft((p) => ({ ...p, startText: e.target.value }))}
+                        className={INPUT_CLASS + " flex-1 min-w-0 h-[30px] px-2.5 text-xs font-medium"}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => adjustTime(true, -15)}
+                        className={BTN_SECONDARY + " h-[30px] px-2.5 rounded-[7px] text-[11px]"}
+                      >
+                        −15
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => adjustTime(true, 15)}
+                        className={BTN_SECONDARY + " h-[30px] px-2.5 rounded-[7px] text-[11px]"}
+                      >
+                        +15
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label htmlFor="overtime-end" className="text-xs text-slate-400">
+                      {schema?.dateRange?.endLabel ?? "结束时间"}
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        id="overtime-end"
+                        value={draft.endText}
+                        placeholder="yyyy-MM-dd HH:mm"
+                        onChange={(e) => updateDraft((p) => ({ ...p, endText: e.target.value }))}
+                        className={INPUT_CLASS + " flex-1 min-w-0 h-[30px] px-2.5 text-xs font-medium"}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => adjustTime(false, -15)}
+                        className={BTN_SECONDARY + " h-[30px] px-2.5 rounded-[7px] text-[11px]"}
+                      >
+                        −15
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => adjustTime(false, 15)}
+                        className={BTN_SECONDARY + " h-[30px] px-2.5 rounded-[7px] text-[11px]"}
+                      >
+                        +15
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {!currentBreakdown && (draft.startText || draft.endText) && (
+                  <p className="text-xs text-[#FBBF24]">
+                    时间格式须为 yyyy-MM-dd HH:mm，且结束时间晚于开始时间（支持跨午夜）。
+                  </p>
+                )}
+              </div>
+
+              {/* Dynamic Fields */}
+              {schema && (schema.selectFields.length > 0 || schema.extraTextFields.length > 0) && (
+                <div
+                  className="p-3.5 rounded-[15px] flex flex-col gap-1.5"
+                  style={glassCardStyle()}
+                >
+                  <strong className="font-semibold text-[#F8FAFC] mb-0.5">表单选项</strong>
+                  <div className="divide-y divide-white/[0.07]">
+                    {schema.selectFields.map((field) => {
+                      const currentValue = draft.selectValues[field.label] ?? "";
+                      const hasVal = field.options.includes(currentValue);
+                      return (
+                        <div key={field.id} className="flex items-center justify-between gap-3 py-2 first:pt-0.5 last:pb-0">
+                          <span className="min-w-0 flex-1 text-xs font-medium text-slate-200">
+                            {field.label}
+                            {field.required && <span className="text-[#F87171] ml-0.5">*</span>}
+                          </span>
+                          <div className="relative w-[204px] shrink-0">
+                            <select
+                              aria-label={field.label}
+                              value={currentValue}
+                              onChange={(e) => {
+                                editedSelects.current.add(field.label);
+                                updateDraft(p => ({ ...p, selectValues: { ...p.selectValues, [field.label]: e.target.value } }));
+                              }}
+                              className={
+                                INPUT_CLASS +
+                                " appearance-none w-full h-[30px] pl-2.5 pr-7 text-xs text-right [text-align-last:right] truncate cursor-pointer hover:bg-white/[0.10] transition-colors " +
+                                (hasVal ? "font-medium text-[#F8FAFC]" : "text-slate-400")
+                              }
+                            >
+                              <option value="" disabled={field.required} className={OPTION_CLASS + " text-left"}>
+                                {field.required ? "请选择" : "不填"}
+                              </option>
+                              {field.options.map((opt) => (
+                                <option key={opt} value={opt} className={OPTION_CLASS + " text-left"}>
+                                  {opt}
+                                </option>
+                              ))}
+                            </select>
+                            <ChevronsUpDown
+                              size={12}
+                              aria-hidden="true"
+                              className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400"
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                    {schema.extraTextFields.map((extra) => (
+                      <div key={extra.id} className="flex items-center justify-between gap-3 py-2 first:pt-0.5 last:pb-0">
+                        <span className="min-w-0 flex-1 text-xs font-medium text-slate-200">
+                          {extra.label}{" "}
+                          <span className={extra.required ? "text-[#F87171]" : "text-slate-400/80 text-[10.5px]"}>
+                            {extra.required ? "*" : "选填"}
+                          </span>
+                        </span>
+                        <input
+                          type="text"
+                          aria-label={extra.label}
+                          placeholder={extra.placeholder ?? (extra.required ? "请填写" : "留空则不提交")}
+                          value={draft.extraTextValues[extra.label] ?? ""}
+                          onChange={(e) =>
+                            updateDraft((p) => ({
+                              ...p,
+                              extraTextValues: { ...p.extraTextValues, [extra.label]: e.target.value },
+                            }))
+                          }
+                          className={
+                            INPUT_CLASS +
+                            " w-[204px] h-[30px] shrink-0 px-2.5 text-xs text-right hover:bg-white/[0.10] transition-colors"
+                          }
+                        />
+                      </div>
+                    ))}
+                  </div>
+                  {needsReview && <p role="status" className="text-xs text-[#FBBF24] pt-1">已保留手选核算方式，请核对是否适用于{dayKind}。</p>}
+                </div>
+              )}
+
+              {/* Reason (ALWAYS blank initially, mandatory user input) */}
+              <div
+                className="p-3.5 rounded-[15px] flex flex-col gap-1.5"
+                style={glassCardStyle()}
+              >
+                <div className="flex items-center gap-2">
+                  <strong className="font-semibold text-[#F8FAFC]">{schema?.reasonField?.label ?? "加班原因"}</strong>
+                  <span className="text-xs text-slate-400">必填</span>
+                </div>
+                <textarea
+                  rows={3}
+                  value={draft.reason}
+                  onChange={(e) => updateDraft((p) => ({ ...p, reason: e.target.value }))}
+                  placeholder={schema?.reasonField?.placeholder ?? "请由本人填写具体加班事由（必填）"}
+                  aria-label={schema?.reasonField?.label ?? "加班原因"}
+                  className={INPUT_CLASS + " w-full rounded-[9px] p-2.5 text-xs"}
+                />
+              </div>
+
+            </section>
+
+            <aside aria-label="加班申请预览" className="min-h-0 min-w-0 space-y-2.5 overflow-y-auto dingtick-scroll p-0.5">
+              {submission.kind === "failed" && (
+                <div
+                  className="p-3.5 rounded-[15px] flex flex-col gap-2"
+                  style={glassCardStyle(DESKTOP_COLORS.danger)}
+                >
+                  <div className="flex items-center gap-1.5 text-[#F87171] font-semibold">
+                    <XCircle size={15} />
+                    提交失败：{submission.message}
+                  </div>
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyAndOpen()}
+                      className="px-3 py-1.5 rounded-[9px] bg-gradient-to-b from-[#FB923C] to-[#EA580C] border border-white/20 text-white shadow-[0_2px_10px_rgba(251,146,60,0.28)] text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 hover:brightness-110 transition-all"
+                    >
+                      <ExternalLink size={13} />
+                      复制摘要并在钉钉打开
+                    </button>
+                  </div>
+                </div>
+              )}
+              <div
+                className="shrink-0 space-y-3 rounded-[15px] p-3.5"
+                style={glassCardStyle(DESKTOP_COLORS.brandPrimary)}
+              >
+                <div className="rounded-xl bg-[#0A84FF]/14 border border-[#0A84FF]/30 px-3.5 py-3">
+                  <div className="text-sm font-semibold text-slate-300">可申请折算</div>
+                  <div className="mt-0.5 text-3xl font-bold text-[#60A5FA]">
+                    {currentBreakdown ? formatRoundedHours(currentBreakdown.meetsThreshold ? currentBreakdown.roundedHours : 0).replace(/h$/, " 小时") : "—"}
+                  </div>
+                </div>
+                <h2 className="font-semibold text-[#F8FAFC]">申请时段预览</h2>
+                {currentBreakdown ? (
+                  <>
+                    <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-4 gap-y-1.5 text-xs">
+                      <dt className="text-slate-400">开始</dt>
+                      <dd className="break-words text-right font-medium text-[#F8FAFC]">{draft.startText}</dd>
+                      <dt className="text-slate-400">结束</dt>
+                      <dd className="break-words text-right font-medium text-[#F8FAFC]">{draft.endText}</dd>
+                    </dl>
+                    <dl className="grid grid-cols-3 gap-1.5">
+                      <div className="rounded-[9px] bg-white/[0.055] border border-white/[0.09] px-2 py-1.5">
+                        <dt className="text-[10.5px] text-slate-400">原始时长</dt>
+                        <dd className="font-semibold text-[12.5px] text-[#F8FAFC]">{currentBreakdown.rawMinutes} 分钟</dd>
+                      </div>
+                      <div className="rounded-[9px] bg-white/[0.055] border border-white/[0.09] px-2 py-1.5">
+                        <dt className="text-[10.5px] text-slate-400">扣除时长</dt>
+                        <dd className="font-semibold text-[12.5px] text-[#F8FAFC]">{currentBreakdown.skippedMinutes ? "−" : ""}{currentBreakdown.skippedMinutes} 分钟</dd>
+                      </div>
+                      <div className="rounded-[9px] bg-white/[0.055] border border-white/[0.09] px-2 py-1.5">
+                        <dt className="text-[10.5px] text-slate-400">有效时长</dt>
+                        <dd className="font-semibold text-[12.5px] text-[#F8FAFC]">{currentBreakdown.effectiveMinutes} 分钟</dd>
+                      </div>
+                    </dl>
+                    {currentBreakdown.deductedFrames.length > 0 && (
+                      <p className="text-xs text-slate-400">
+                        已扣除：{currentBreakdown.deductedFrames.map((frame) => frame.startTime + "–" + frame.endTime).join("、")}
+                      </p>
+                    )}
+                  </>
+                ) : (
+                  <p className="text-xs text-slate-400">填写有效的起止时间后显示预览。</p>
+                )}
+              </div>
+
+              {/* Forecast Preview */}
+              <div
+                className="p-3.5 rounded-[15px] flex flex-col gap-2"
+                style={glassCardStyle()}
+              >
+                <div className="flex items-center justify-between">
+                  <strong className="font-semibold text-[#F8FAFC]">审批流预览</strong>
+                  {forecasting ? (
+                    <span className="text-xs text-slate-400">预演中…</span>
+                  ) : forecast ? (
+                    <span
+                      className={`text-xs font-medium ${forecast.success ? "text-[#34D399]" : "text-[#FBBF24]"}`}
+                    >
+                      {forecast.success ? "预演通过" : "预演未返回完整节点"}
+                    </span>
+                  ) : null}
+                </div>
+                {forecast ? (
+                  <>
+                    {forecast.hasRequiredSelfSelect && (
+                      <div className="flex items-center gap-2 px-2.5 py-2 rounded-lg bg-[#FBBF24]/14 border border-[#FBBF24]/28 text-[#FBBF24] text-xs">
+                        <AlertTriangle size={14} className="shrink-0" />
+                        <span>
+                          当前流程包含必填自选审批人，当前版本暂不支持自动选人，请点击「在钉钉打开」完成提交。
+                        </span>
+                      </div>
+                    )}
+                    {forecast.nodes.length === 0 ? (
+                      <div className="text-xs text-slate-400">审批节点将按企业审批流自动路由。</div>
+                    ) : (
+                      <div className="flex flex-col gap-1.5">
+                        {forecast.nodes.map((node) => (
+                          <div key={node.activityId} className="flex items-center gap-2 text-xs">
+                            <span
+                              className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded-full"
+                              style={statusPillStyle(node.kind === "cc" ? DESKTOP_COLORS.teal : DESKTOP_COLORS.brandBright)}
+                            >
+                              {node.kind === "cc" ? "抄送" : node.kind === "approval" ? "审批" : "节点"}
+                            </span>
+                            <span className="font-medium text-[#F8FAFC]">{node.name}</span>
+                            {node.actors.length > 0 ? (
+                              <span className="text-slate-400">
+                                {node.actors.join("、")}
+                              </span>
+                            ) : node.targetSelect && node.required ? (
+                              <span className="text-[#FBBF24] font-semibold">需自选（必填）</span>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                ) : forecastError ? (
+                  <div className="text-xs text-slate-400">审批流预演暂不可用：{forecastError}</div>
+                ) : (
+                  <div className="text-xs text-slate-400">选择候选加班日后自动预演审批人与抄送节点。</div>
+                )}
+              </div>
+
+              {/* Rule summary */}
+              <div
+                className="p-3.5 rounded-[15px] flex flex-col gap-1"
+                style={glassCardStyle()}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-300">加班计算规则</span>
+                  <span
+                    className="text-[10.5px] font-semibold px-2 py-0.5 rounded-full"
+                    style={
+                      rule.source === "enterprise"
+                        ? statusPillStyle(DESKTOP_COLORS.brandBright)
+                        : statusPillStyle("#94A3B8")
+                    }
                   >
-                    <ExternalLink size={13} />
-                    复制摘要并在钉钉打开
-                  </button>
+                    {rule.source === "enterprise" ? "企业规则" : rule.source === "partial" ? "部分使用默认规则" : "默认规则"}
+                  </span>
+                </div>
+                <div className="text-[11.5px] text-slate-400">
+                  {dayKind} · 起算门槛：{activeRule.startTime} 分钟 · {roundTypeLabel(activeRule.roundType)}（步长{" "}
+                  {activeRule.stepValue}h）
+                </div>
+                <div className="text-[11.5px] text-slate-400 truncate" title={framesText}>
+                  扣除时段：{framesText}
                 </div>
               </div>
-            )}
-          </section>
-        </div>
+            </aside>
+          </div>
+        </fieldset>
+      </div>
 
-        <div
-          role="status"
-          className="shrink-0 max-h-24 overflow-auto text-xs whitespace-pre-wrap break-words"
-        >
-          {pending && (
-            <div className="rounded-lg p-2 bg-amber-500/15 text-amber-800 dark:text-amber-200 font-semibold">
-              结果待核实 · 请勿重复提交{" "}
-              {unresolved
-                .map((r) => formatBeijingDateTime(r.startMs) + " – " + formatBeijingDateTime(r.endMs))
-                .join("、")}{" "}
-              <button disabled={!ready} className="underline" onClick={verifyHistory}>
-                核实历史状态
-              </button>
-            </div>
-          )}
-          {validationError && <div>{validationError}</div>}
-          {ready && !pending && review.warning && (
-            <div className="text-orange-700 dark:text-orange-300">{review.warning}</div>
-          )}
+      {/* Edge-to-edge Glass Footer Dock */}
+      <fieldset disabled={submittingLock || loading} className="contents">
+        <div className="shrink-0 border-t border-white/[0.10] bg-white/[0.03] px-4 py-3">
+          <div
+            role="status"
+            className="shrink-0 max-h-24 overflow-auto text-xs whitespace-pre-wrap break-words empty:hidden mb-2 space-y-1.5"
+          >
+            {pending && (
+              <div className="rounded-[10px] p-2.5 bg-[#FBBF24]/14 border border-[#FBBF24]/30 text-[#FDE68A] font-semibold">
+                结果待核实 · 请勿重复提交{" "}
+                {unresolved
+                  .map((r) => formatBeijingDateTime(r.startMs) + " – " + formatBeijingDateTime(r.endMs))
+                  .join("、")}{" "}
+                <button disabled={!ready} className="underline text-[#FBBF24] cursor-pointer disabled:opacity-50" onClick={verifyHistory}>
+                  核实历史状态
+                </button>
+              </div>
+            )}
+            {historyError && (
+              <div className="text-[#F87171]">
+                历史核验失败：{historyError}{" "}
+                <button className="underline cursor-pointer" onClick={verifyHistory}>重试核验</button>
+              </div>
+            )}
+            {validationError && <div className="text-[#FBBF24] font-medium">{validationError}</div>}
+            {ready && !pendingConflict && review.warning && (
+              <div className="text-[#FBBF24]">{review.warning}</div>
+            )}
+          </div>
+          <footer className="flex items-center gap-2">
+            <div className="flex-1 text-xs text-slate-400 max-h-14 overflow-auto">{disabledReason}</div>
+            <button
+              type="button"
+              disabled={!currentBreakdown}
+              onClick={() => void handleCopySummary()}
+              className={BTN_SECONDARY + " px-3 py-1.5 rounded-[9px] inline-flex items-center gap-1.5"}
+            >
+              {copiedNotice ? <Check size={13} /> : <Copy size={13} />}
+              {copiedNotice ? "已复制摘要" : "复制加班摘要"}
+            </button>
+            <button
+              type="button"
+              disabled={!openUrl || !ledgerAvailable || pendingConflict || !!review.conflict || loading}
+              onClick={() => void handleOpenDingTalk()}
+              className={BTN_SECONDARY + " px-3 py-1.5 rounded-[9px] inline-flex items-center gap-1.5"}
+            >
+              <ExternalLink size={13} />
+              在钉钉打开
+            </button>
+            <button
+              type="button"
+              disabled={!canRequestConfirm}
+              onClick={handleRequestConfirm}
+              className={BTN_PROMINENT + " px-4 py-1.5 rounded-[9px]"}
+            >
+              {submission.kind === "submitting" ? "提交中…" : "提交加班申请"}
+            </button>
+          </footer>
         </div>
-        {/* Footer Actions */}
-        <footer className="shrink-0 flex items-center gap-2 pt-2 border-t border-slate-200/80 dark:border-slate-800">
-          <button
-            type="button"
-            disabled={submission.kind === "submitting"}
-            onClick={() => onClose?.()}
-            className="px-3 py-1.5 rounded-lg bg-slate-200/80 dark:bg-slate-800 hover:brightness-95 cursor-pointer font-medium disabled:opacity-40"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            disabled={!currentBreakdown}
-            onClick={() => void handleCopySummary()}
-            className="px-3 py-1.5 rounded-lg bg-slate-200/80 dark:bg-slate-800 hover:brightness-95 cursor-pointer font-medium inline-flex items-center gap-1.5 disabled:opacity-40"
-          >
-            {copiedNotice ? <Check size={13} /> : <Copy size={13} />}
-            {copiedNotice ? "已复制摘要" : "复制加班摘要"}
-          </button>
-          <button
-            type="button"
-            disabled={!openUrl || pending || !!review.conflict || loading}
-            onClick={() => void handleOpenDingTalk()}
-            className="px-3 py-1.5 rounded-lg bg-slate-200/80 dark:bg-slate-800 hover:brightness-95 cursor-pointer font-medium inline-flex items-center gap-1.5 disabled:opacity-40"
-          >
-            <ExternalLink size={13} />
-            在钉钉打开
-          </button>
-          <div className="flex-1 text-xs text-right max-h-14 overflow-auto">{disabledReason}</div>
-          <button
-            type="button"
-            disabled={!canRequestConfirm}
-            onClick={handleRequestConfirm}
-            className="px-4 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            {submission.kind === "submitting" ? "提交中…" : "提交加班申请"}
-          </button>
-        </footer>
       </fieldset>
       {/* Secondary Confirmation Modal */}
       {submission.kind === "awaitingConfirmation" && (
         <dialog
           ref={dialog}
           aria-label="确认加班申请"
-          className="m-auto bg-transparent text-inherit backdrop:bg-black/45"
+          className="m-auto bg-transparent text-[#F8FAFC] backdrop:bg-black/60 backdrop:backdrop-blur-[2px]"
           onCancel={() => setSubmission({ kind: "idle" })}
         >
-          <div className="w-[480px] max-w-[90vw] max-h-[86vh] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-5 flex flex-col gap-3">
-            <div className="flex items-center gap-2 text-orange-600 dark:text-orange-400 font-bold text-base">
+          <div
+            className="w-[480px] max-w-[90vw] max-h-[86vh] rounded-2xl border border-white/[0.14] shadow-2xl p-5 flex flex-col gap-3"
+            style={{ background: DESKTOP_COLORS.modalBackground, colorScheme: "dark" }}
+          >
+            <div className="flex items-center gap-2 text-[#60A5FA] font-bold text-base">
               <ShieldCheck size={18} />
               二次确认 · 提交加班申请
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
+            <p className="text-xs text-slate-400">
               请最后核对以下加班申请信息。点击「确认提交到钉钉」后将正式发起审批单。
             </p>
-            <div className="overflow-y-auto min-h-0 break-all flex flex-col gap-3 text-xs">
-              <pre className="whitespace-pre-wrap text-xs p-3 rounded-xl bg-slate-100 dark:bg-slate-800 select-text font-sans">
-                {submission.confirmation.summaryText}
+            <div className="overflow-y-auto dingtick-scroll min-h-0 break-all flex flex-col gap-3 text-xs">
+              <pre className="whitespace-pre-wrap text-xs p-3 rounded-[10px] bg-white/[0.06] border border-white/[0.10] text-[#F8FAFC] select-text font-sans">
+                {accountLabel} · {dayKind}{"\n"}{submission.confirmation.summaryText}
               </pre>
               {submission.confirmation.forecast.nodes.map((n) => (
-                <div key={n.activityId}>
+                <div key={n.activityId} className="text-slate-200">
                   <b>
                     {n.kind === "cc" ? "抄送" : "审批"} · {n.name}
                   </b>{" "}
                   {n.actors.length} 人　{n.actors.join("、")}
                 </div>
               ))}
-              <div>
+              <div className="text-slate-300">
                 抄送共{" "}
                 {submission.confirmation.forecast.nodes
                   .filter((n) => n.kind === "cc")
                   .reduce((a, n) => a + n.actors.length, 0)}{" "}
                 人
               </div>
-              <div>
+              <div className="text-slate-300">
                 历史核验 ·{" "}
                 {
                   {
@@ -1233,8 +1501,8 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
                 }
               </div>
               {review.warning && (
-                <label className="bg-orange-500/15 text-orange-800 dark:text-orange-200 p-3 rounded-xl whitespace-pre-wrap">
-                  <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />{" "}
+                <label className="bg-[#FBBF24]/14 border border-[#FBBF24]/30 text-[#FDE68A] p-3 rounded-xl whitespace-pre-wrap cursor-pointer">
+                  <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} className="accent-[#0A84FF]" />{" "}
                   {review.warning}
                   {"\n"}我已核对，确认没有重复提交
                 </label>
@@ -1245,7 +1513,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
                 type="button"
                 disabled={submittingLock}
                 onClick={() => setSubmission({ kind: "idle" })}
-                className="px-3 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 font-medium cursor-pointer disabled:opacity-40"
+                className={BTN_SECONDARY + " px-3 py-1.5 rounded-[9px]"}
               >
                 返回修改
               </button>
@@ -1253,7 +1521,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, navi
                 type="button"
                 disabled={submittingLock || !canRequestConfirm || (!!review.warning && !ack)}
                 onClick={() => void handleConfirmSubmit()}
-                className="px-4 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                className={BTN_PROMINENT + " px-4 py-1.5 rounded-[9px]"}
               >
                 {submittingLock ? "提交中…" : "确认提交到钉钉"}
               </button>

@@ -76,7 +76,7 @@ export function ReminderPreview({ busy, muted, fill, border }: Props) {
             预览 · {countdown ? "下班倒计时" : demo.end ? "请打下班卡" : "请打上班卡"}
           </div>
           {countdown && (
-            <div className="relative grid place-items-center rounded-full bg-[#121721f0] font-semibold text-white tabular-nums"
+            <div className="relative grid place-items-center rounded-full bg-[#121721f0] font-semibold text-white font-timer-mono"
               style={{ width: "min(30vmin, 320px)", aspectRatio: 1, fontSize: "min(14.1vmin, 150px)" }}>
               <svg className="absolute inset-0 -rotate-90" viewBox="0 0 100 100" fill="none" strokeWidth="3.2" aria-hidden="true">
                 <circle cx="50" cy="50" r="45" stroke="#ffffff29" />

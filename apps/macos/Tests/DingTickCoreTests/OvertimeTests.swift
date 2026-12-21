@@ -422,6 +422,33 @@ private func makeDemoAccount() throws -> Account {
     #expect(!candidates[1].isLiveOngoing)
 }
 
+@Test func candidateBoundsMatchStatisticsAndRespectRestDayRule() throws {
+    let day = "2026-06-10"
+    let now = try #require(WorkClock.date("23:30", on: day))
+    let planned = try #require(WorkClock.date("18:00", on: day))
+    var snapshot = Snapshot(accountID: "test", day: day)
+    snapshot.punches[.start] = WorkClock.date("19:30", on: day)
+    snapshot.punches[.end] = WorkClock.date("21:00", on: day)
+    let full = StatisticsDay(snapshot, today: day, plannedEnd: planned)
+    snapshot.punches[.end] = nil
+    let missingEnd = StatisticsDay(snapshot, today: day, plannedEnd: planned)
+    #expect(OvertimeCalculator.candidates(days: [missingEnd], todaySnapshot: nil, now: now, rule: .fallback).isEmpty)
+    let candidates = OvertimeCalculator.candidates(days: [full], todaySnapshot: snapshot, now: now, rule: .fallback)
+    #expect(candidates.first?.breakdown.rawMinutes == 90)
+    #expect(candidates.first?.breakdown.rawMinutes == full.overtime.map { $0 / 60 })
+    #expect(candidates.first?.isLiveOngoing == false)
+
+    snapshot.schedule = .rest
+    snapshot.punches[.end] = full.end
+    let rest = StatisticsDay(snapshot, today: day, plannedEnd: planned)
+    let rule = OvertimeRule(source: .enterprise, workDay: .fallback,
+                            restDay: OvertimeDurationRule(startTime: 120), holiday: .fallback)
+    #expect(OvertimeCalculator.candidates(days: [rest], todaySnapshot: nil, now: now, rule: rule).isEmpty)
+    let deduction = OvertimeDurationRule(skipTimeByFrames: [OvertimeSkipFrame(startTime: "19:30", endTime: "21:00")])
+    let zeroRule = OvertimeRule(source: .enterprise, workDay: deduction, restDay: deduction, holiday: deduction)
+    #expect(OvertimeCalculator.candidates(days: [full], todaySnapshot: nil, now: now, rule: zeroRule).isEmpty)
+}
+
 @Test func skipFrameEdgeCasesZeroWidthAndOvernightPreMidnightOverlap() throws {
     let rule = OvertimeDurationRule(
         enableAfterOffDuty: true,
@@ -575,28 +602,86 @@ private func exampleConfirmation() throws -> OvertimeSubmissionConfirmation {
     #expect(OvertimeResponse.detail(bad, id: "demo", status: "RUNNING")?.incomplete == true)
 }
 
-@Test func uncertainReceiptRequiresExplicitVerification() async throws {
+@Test func uncertainReceiptSurvivesRestartAndEmptyVerification() async throws {
     let account = try makeDemoAccount(), snap = try exampleConfirmation()
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "submissions.json")
+    let interruptedURL = directory.appending(path: "interrupted.json")
+    let since = try #require(WorkClock.parseAbsolute("2026-11-30T23:59:00+08:00"))
     let runner = MockCommandRunner { args, _ in
         if args.contains("list-initiated") {
             return Data(#"{"result":{"processInstanceList":[],"hasMore":false}}"#.utf8)
         }
-        throw DingTalkError.timeout
+        let preflight = try String(contentsOf: url, encoding: .utf8)
+        #expect(preflight.contains("SENDING"))
+        #expect(!preflight.contains(snap.reason))
+        try Data(preflight.utf8).write(to: interruptedURL)
+        throw DingTalkError.commandFailed
     }
-    let service = OvertimeService(runner: runner)
+    let service = OvertimeService(runner: runner, ledgerURL: url, now: { since })
     let id = try await service.submitConfirmed(
         for: account, processCode: snap.processCode, deptID: snap.deptID, confirmation: snap)
     #expect(id == nil)
+
+    for recoveredURL in [url, interruptedURL] {
+        let recovered = OvertimeService(runner: runner, ledgerURL: recoveredURL, now: { since })
+        for verify in [false, true] {
+            let h = await recovered.fetchAppliedRecords(
+                for: account, processCode: snap.processCode,
+                monthStartISO: "2026-06-01T00:00:00+08:00", monthEndISO: "2026-06-30T23:59:59+08:00", verifyPending: verify)
+            #expect(h.records.map(\.status) == ["PENDING"])
+            #expect(h.conflict(snap.draft) != nil)
+            await #expect(throws: OvertimeValidationError.self) {
+                _ = try await recovered.submitConfirmed(
+                    for: account, processCode: snap.processCode, deptID: snap.deptID, confirmation: snap)
+            }
+        }
+    }
+    let commands = await runner.commands()
+    #expect(commands.filter { $0.contains("create-instance") }.count == 1)
+}
+
+@Test func confirmedReceiptSurvivesRestartUntilInstanceIsExplicitlyRevoked() async throws {
+    let account = try makeDemoAccount(), snap = try exampleConfirmation()
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "submissions.json")
+    let runner = MockCommandRunner { _, _ in Data(#"{"result":{"instanceId":"receipt-01"}}"#.utf8) }
+    let service = OvertimeService(runner: runner, ledgerURL: url)
+    let result = try await service.submitConfirmed(
+        for: account, processCode: snap.processCode, deptID: snap.deptID, confirmation: snap)
+    #expect(result == "receipt-01")
+
+    func history(with list: String) async -> OvertimeHistory {
+        let runner = MockCommandRunner { _, _ in Data(list.utf8) }
+        let restarted = OvertimeService(runner: runner, ledgerURL: url)
+        return await restarted.fetchAppliedRecords(
+            for: account, processCode: snap.processCode,
+            monthStartISO: "2026-06-01T00:00:00+08:00", monthEndISO: "2026-06-30T23:59:59+08:00")
+    }
+    let empty = #"{"result":{"processInstanceList":[],"hasMore":false}}"#
+    let delayed = await history(with: empty)
+    #expect(delayed.records.first?.instanceID == "receipt-01")
+    #expect(delayed.conflict(snap.draft) != nil)
+    let revoked = await history(with: #"{"result":{"processInstanceList":[{"processInstanceId":"receipt-01","status":"REVOKED"}],"hasMore":false}}"#)
+    #expect(revoked.conflict(snap.draft) == nil)
+    #expect(await history(with: empty).records.isEmpty)
+}
+
+@Test func unwritableReservationStopsSubmissionBeforeCallingCli() async throws {
+    let account = try makeDemoAccount(), snap = try exampleConfirmation()
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "submissions.json")
+    let runner = MockCommandRunner { _, _ in Data() }
+    let service = OvertimeService(runner: runner, ledgerURL: url)
+    try Data("not a directory".utf8).write(to: directory)
     await #expect(throws: OvertimeValidationError.self) {
         _ = try await service.submitConfirmed(
             for: account, processCode: snap.processCode, deptID: snap.deptID, confirmation: snap)
     }
-    for verify in [false, true] {
-        let h = await service.fetchAppliedRecords(
-            for: account, processCode: snap.processCode,
-            monthStartISO: "2026-06-01T00:00:00+08:00", monthEndISO: "2026-06-30T23:59:59+08:00", verifyPending: verify)
-        #expect(h.records.isEmpty == verify)
-    }
+    #expect(await runner.commands().isEmpty)
 }
 
 @Test func draftNormalizationSchemaAndPreviewGates() throws {
@@ -715,7 +800,7 @@ private func exampleConfirmation() throws -> OvertimeSubmissionConfirmation {
     #expect(history.conflict(draft) != nil)
 }
 
-@Test func pendingVerificationRequiresCompleteCoverageOfInitiation() async throws {
+@Test func pendingVerificationCoversInitiationAndKeepsUnconfirmedRecords() async throws {
     let account = try makeDemoAccount(), snap = try exampleConfirmation()
     for timestamp in ["2026-05-31T23:59:00+08:00", "2026-04-01T12:00:00+08:00", "2026-11-30T23:59:00+08:00"] {
         let since = try #require(WorkClock.parseAbsolute(timestamp))
@@ -733,7 +818,7 @@ private func exampleConfirmation() throws -> OvertimeSubmissionConfirmation {
                 monthStartISO: "2026-06-01T00:00:00+08:00", monthEndISO: "2026-06-30T23:59:59+08:00",
                 verifyPending: true)
             #expect(h.historyTruncated == truncated)
-            #expect((h.records.first?.status == "PENDING") == truncated)
+            #expect(h.records.first?.status == "PENDING")
             let queries = await runner.commands().filter { $0.contains("list-initiated") }
             var covered = false
             for args in queries {
@@ -742,7 +827,7 @@ private func exampleConfirmation() throws -> OvertimeSubmissionConfirmation {
                 #expect(upper.timeIntervalSince(lower) <= 119 * 86400)
                 if lower <= since && since < upper { covered = true }
             }
-            if !truncated { #expect(covered) }
+            #expect(covered)
         }
     }
 }

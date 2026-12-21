@@ -7,6 +7,8 @@ use serde::Serialize;
 pub struct StatisticsDay {
     pub day: String,
     pub start: Option<String>,
+    pub start_ms: Option<i64>,
+    pub rest_day: bool,
     pub end: Option<String>,
     pub end_next_day: bool,
     pub overtime_start_ms: Option<i64>,
@@ -37,11 +39,15 @@ impl StatisticsDay {
         let start = snapshot.punches.get(&Punch::Start).copied();
         let end = snapshot.punches.get(&Punch::End).copied();
         let end_next_day = end.map(|ms| clock::day(ms) > snapshot.day).unwrap_or(false);
-        let baseline_end = snapshot
-            .target()
-            .filter(|t| t.source != TargetSource::Reference)
-            .map(|t| t.time_ms)
-            .or(planned_end);
+        let baseline_end = if snapshot.schedule == Schedule::Rest {
+            start
+        } else {
+            snapshot
+                .target()
+                .filter(|t| t.source != TargetSource::Reference)
+                .map(|t| t.time_ms)
+                .or(planned_end)
+        };
         let mut work = None;
         let mut overtime = None;
         let mut break_deducted = None;
@@ -95,6 +101,8 @@ impl StatisticsDay {
         };
         Self {
             day: snapshot.day.clone(),
+            start_ms: start,
+            rest_day: snapshot.schedule == Schedule::Rest,
             start: start.map(|ms| clock::time(ms, true)),
             end: end.map(|ms| clock::time(ms, true)),
             end_next_day,

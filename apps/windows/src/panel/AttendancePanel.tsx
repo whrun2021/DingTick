@@ -6,7 +6,7 @@ import {
   ChevronRight,
   Clock,
   Coffee,
-  MoonStar,
+  PanelsTopLeft,
   Palette,
   Power,
   RefreshCw,
@@ -17,7 +17,7 @@ import {
   User,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { openOvertime, openStatistics } from "../bridge/client";
+import { openWorkbench } from "../bridge/client";
 import { normalizeManualTime } from "../bridge/mockBridge";
 import { ReminderPreview } from "./ReminderPreview";
 import { PhaseGlyph } from "../pill/FloatingPill";
@@ -98,7 +98,7 @@ export function AttendancePanel({
   onTogglePill,
   onQuit,
 }: AttendancePanelProps) {
-  const [statisticsError, setStatisticsError] = useState("");
+  const [workbenchError, setWorkbenchError] = useState("");
   const [showSettings, setShowSettings] = useState(false);
   const [editing, setEditing] = useState(false);
   const [manualTime, setManualTime] = useState("18:00");
@@ -181,7 +181,7 @@ export function AttendancePanel({
           const pct = Math.min(99, Math.max(1, Math.round(state.dial.progress * 100)));
           return (
             <span className="text-[11.5px] font-semibold tabular-nums" style={{ color: palette.textSecondary }}>
-              今日进度 <span style={{ color: phase.accent }}>{pct}%</span>
+              今日进度 <span className="font-timer-mono" style={{ color: phase.accent }}>{pct}%</span>
             </span>
           );
         }
@@ -217,7 +217,7 @@ export function AttendancePanel({
   const renderHeroValue = () => {
     if (state.timer.timeText) {
       return (
-        <div className="text-[36px] leading-tight font-bold tabular-nums tracking-tight">
+        <div className="text-[36px] leading-tight font-bold font-timer-mono tracking-tight">
           {state.timer.timeText}
         </div>
       );
@@ -227,7 +227,7 @@ export function AttendancePanel({
       const badgeColor = ot !== null ? (ot > 0 ? palette.overtime : phase.accent) : palette.textSecondary;
       return (
         <div className="flex items-baseline gap-2.5">
-          <span className="text-[36px] leading-tight font-bold tabular-nums tracking-tight">
+          <span className="text-[36px] leading-tight font-bold font-timer-mono tracking-tight">
             {state.timer.completedPunchTime}
           </span>
           <span
@@ -425,7 +425,7 @@ export function AttendancePanel({
         secondaryAccent={phase.secondaryAccent}
       />
 
-      {statisticsError && <div role="alert" className="relative px-4 py-1 text-xs" style={{ color: palette.warning }}>{statisticsError}</div>}
+      {workbenchError && <div role="alert" className="relative px-4 py-1 text-xs" style={{ color: palette.warning }}>{workbenchError}</div>}
       {/* Header */}
       {showSettings ? (
         <div
@@ -481,44 +481,23 @@ export function AttendancePanel({
           </div>
 
           <div className="flex items-center gap-1.5">
-            {state.account && (
-              <>
-                <button
-                  type="button"
-                  title="加班申请（自动填充 · 确认后提交）"
-                  onClick={() => {
-                    setStatisticsError("");
-                    openOvertime().catch(() => setStatisticsError("加班申请窗口打开失败，请重试"));
-                  }}
-                  className="h-6 flex items-center gap-1 px-2 rounded-lg text-[11px] font-semibold cursor-pointer hover:brightness-110 active:opacity-80 transition"
-                  style={{
-                    background: palette.pillFill,
-                    border: `1px solid ${palette.pillBorder}`,
-                    color: palette.textPrimary,
-                  }}
-                >
-                  <MoonStar size={12} />
-                  加班
-                </button>
-                <button
-                  type="button"
-                  title="考勤统计"
-                  onClick={() => {
-                    setStatisticsError("");
-                    openStatistics().catch(() => setStatisticsError("统计窗口打开失败，请重试"));
-                  }}
-                  className="h-6 flex items-center gap-1 px-2 rounded-lg text-[11px] font-semibold cursor-pointer hover:brightness-110 active:opacity-80 transition"
-                  style={{
-                    background: palette.pillFill,
-                    border: `1px solid ${palette.pillBorder}`,
-                    color: palette.textPrimary,
-                  }}
-                >
-                  <CalendarClock size={12} />
-                  统计
-                </button>
-              </>
-            )}
+            <button
+              type="button"
+              title="打开工作台"
+              onClick={() => {
+                setWorkbenchError("");
+                openWorkbench().catch(() => setWorkbenchError("工作台打开失败，请重试"));
+              }}
+              className="h-6 flex items-center gap-1 px-2 rounded-lg text-[11px] font-semibold cursor-pointer hover:brightness-110 active:opacity-80 transition"
+              style={{
+                background: palette.pillFill,
+                border: `1px solid ${palette.pillBorder}`,
+                color: palette.textPrimary,
+              }}
+            >
+              <PanelsTopLeft size={12} aria-hidden="true" />
+              工作台
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -545,13 +524,13 @@ export function AttendancePanel({
       <div className="relative z-10 min-h-0 flex-1 overflow-y-auto dingtick-scroll px-4 py-2.5">
         {showSettings ? (
           <div className="flex flex-col gap-2.5">
-            {/* Skin Picker */}
+            {/* Appearance */}
             <div
               className="rounded-[15px] p-3 flex flex-col gap-2"
               style={{ background: palette.cardBackground, border: `1px solid ${palette.cardBorder}` }}
             >
               <div className="text-xs font-semibold" style={{ color: palette.textSecondary }}>
-                主题皮肤
+                外观
               </div>
               <div className="grid grid-cols-3 gap-2">
                 {SKIN_META.map((item) => {
@@ -585,6 +564,16 @@ export function AttendancePanel({
                   );
                 })}
               </div>
+              <div style={{ borderTop: `1px solid ${palette.divider}` }} />
+              <label className="flex items-center justify-between text-xs cursor-pointer">
+                <span>显示桌面悬浮计时胶囊</span>
+                <input
+                  type="checkbox"
+                  checked={state.pillVisible}
+                  onChange={onTogglePill}
+                  className="accent-sky-500 cursor-pointer"
+                />
+              </label>
             </div>
 
             {/* Account */}
@@ -668,16 +657,6 @@ export function AttendancePanel({
               />
               <div style={{ borderTop: `1px solid ${palette.divider}` }} />
               <label className="flex items-center justify-between text-xs cursor-pointer">
-                <span>显示桌面悬浮计时胶囊</span>
-                <input
-                  type="checkbox"
-                  checked={state.pillVisible}
-                  onChange={onTogglePill}
-                  className="accent-sky-500 cursor-pointer"
-                />
-              </label>
-              <div style={{ borderTop: `1px solid ${palette.divider}` }} />
-              <label className="flex items-center justify-between text-xs cursor-pointer">
                 <span>登录 Windows 时启动</span>
                 <input
                   type="checkbox"
@@ -687,7 +666,6 @@ export function AttendancePanel({
                 />
               </label>
             </div>
-
           </div>
         ) : state.account === null ? (
           <div
@@ -918,37 +896,6 @@ export function AttendancePanel({
                     secondaryAccent={phase.secondaryAccent}
                     palette={palette}
                   />
-                </div>
-              )}
-
-              {(state.timer.phase === "overtime" ||
-                (state.timer.phase === "completed" &&
-                  (state.timer.overtimeSeconds ?? 0) >= 1800)) && (
-                <div className="relative z-10 flex items-center justify-between gap-2 pt-0.5">
-                  <span
-                    className="flex items-center gap-1.5 text-[11.5px] font-medium truncate"
-                    style={{ color: palette.textSecondary }}
-                  >
-                    <MoonStar size={11} style={{ color: palette.overtime }} />
-                    已进入加班时段，可自动填充加班申请单
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setStatisticsError("");
-                      openOvertime(state.today).catch(() =>
-                        setStatisticsError("加班申请窗口打开失败，请重试")
-                      );
-                    }}
-                    className="shrink-0 px-2 py-0.5 rounded-md text-[11px] font-semibold cursor-pointer hover:brightness-110 active:opacity-80 transition"
-                    style={{
-                      background: `${palette.overtime}24`,
-                      border: `1px solid ${palette.overtime}48`,
-                      color: palette.overtime,
-                    }}
-                  >
-                    填加班单
-                  </button>
                 </div>
               )}
             </div>

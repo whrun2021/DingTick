@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::clock;
-use super::model::{Account, DingTalkError, Punch, Snapshot, TargetSource};
+use super::model::{Account, DingTalkError, Snapshot};
 use super::response::has_business_error;
 use super::statistics::StatisticsDay;
 
@@ -15,6 +15,7 @@ pub const FORECAST_PLACEHOLDER_REASON: &str = "（预演占位）";
 #[serde(rename_all = "camelCase")]
 pub enum OvertimeRuleSource {
     Enterprise,
+    Partial,
     Default,
 }
 
@@ -248,15 +249,35 @@ pub fn collect_candidates(
     rule: &OvertimeRule,
     applied_by_day: &BTreeMap<String, AppliedOvertimeRecord>,
 ) -> Vec<OvertimeCandidate> {
-    let mut by_day: BTreeMap<String, OvertimeCandidate> = BTreeMap::new();
-    for item in days {
-        let (Some(ot_start), Some(actual_end)) = (item.overtime_start_ms, item.end_ms) else {
+    let mut by_day = BTreeMap::new();
+    // A successful week read is authoritative, even when it reports a missing punch.
+    // Never overwrite an actual end with an older live snapshot or with the clock.
+    let today = clock::day(now_ms);
+    let live = today_snapshot
+        .filter(|s| s.day == today && !days.iter().any(|d| d.day == today))
+        .map(|s| StatisticsDay::from_snapshot(s, &today, vec![], None));
+    for item in days.iter().chain(live.iter()) {
+        let (Some(ot_start), Some(arrival)) = (item.overtime_start_ms, item.start_ms) else {
             continue;
         };
-        let start_ms = clock::truncate_to_minute_ms(ot_start);
-        let end_ms = clock::truncate_to_minute_ms(actual_end);
-        let breakdown = calculate_duration(start_ms, end_ms, &rule.work_day);
-        if !breakdown.meets_threshold {
+        let is_live = item.end_ms.is_none();
+        if (is_live && (item.day != today || item.rest_day))
+            || item
+                .issues
+                .iter()
+                .any(|s| s.contains("缺") || s.contains("时间异常"))
+        {
+            continue;
+        }
+        let start_ms = clock::truncate_to_minute_ms(ot_start.max(arrival));
+        let end_ms = clock::truncate_to_minute_ms(item.end_ms.unwrap_or(now_ms));
+        let active = if item.rest_day {
+            &rule.rest_day
+        } else {
+            &rule.work_day
+        };
+        let breakdown = calculate_duration(start_ms, end_ms, active);
+        if !breakdown.meets_threshold || breakdown.rounded_hours <= 0.0 {
             continue;
         }
         by_day.insert(
@@ -268,39 +289,11 @@ pub fn collect_candidates(
                 start_text: clock::format_date_time(start_ms),
                 end_text: clock::format_date_time(end_ms),
                 is_overnight: clock::day(end_ms) > clock::day(start_ms),
-                is_live_ongoing: false,
+                is_live_ongoing: is_live,
                 breakdown,
                 applied_record: applied_by_day.get(&item.day).cloned(),
             },
         );
-    }
-
-    if let Some(snapshot) = today_snapshot {
-        if snapshot.day == clock::day(now_ms) {
-            if let Some(target) = snapshot.target().filter(|t| t.source != TargetSource::Reference) {
-                let actual_end = snapshot.punches.get(&Punch::End).copied().unwrap_or(now_ms);
-                let is_live = !snapshot.punches.contains_key(&Punch::End);
-                let start_ms = clock::truncate_to_minute_ms(target.time_ms);
-                let end_ms = clock::truncate_to_minute_ms(actual_end);
-                let breakdown = calculate_duration(start_ms, end_ms, &rule.work_day);
-                if breakdown.meets_threshold {
-                    by_day.insert(
-                        snapshot.day.clone(),
-                        OvertimeCandidate {
-                            day: snapshot.day.clone(),
-                            start_ms,
-                            end_ms,
-                            start_text: clock::format_date_time(start_ms),
-                            end_text: clock::format_date_time(end_ms),
-                            is_overnight: clock::day(end_ms) > clock::day(start_ms),
-                            is_live_ongoing: is_live,
-                            breakdown,
-                            applied_record: applied_by_day.get(&snapshot.day).cloned(),
-                        },
-                    );
-                }
-            }
-        }
     }
 
     let mut list: Vec<_> = by_day.into_values().collect();
@@ -392,10 +385,13 @@ impl OvertimeFormSchema {
                 || label.contains("折算")
             {
                 let redress = rule.overtime_redress_by.to_lowercase();
-                let preferred: &[&str] = if redress.contains("money") || redress.contains("salary") {
+                let preferred: &[&str] = if redress.contains("money") || redress.contains("salary")
+                {
                     &["加班费", "工资", "薪资"]
-                } else {
+                } else if redress.contains("vacation") || redress.contains("rest") {
                     &["调休", "补休", "休假"]
+                } else {
+                    continue;
                 };
                 if let Some(matched) = field
                     .options
@@ -405,9 +401,6 @@ impl OvertimeFormSchema {
                     values.insert(field.label.clone(), matched.clone());
                     continue;
                 }
-            }
-            if field.required {
-                values.insert(field.label.clone(), field.options[0].clone());
             }
         }
         values
@@ -1285,7 +1278,21 @@ pub fn parse_overtime_rule(data: &[u8]) -> Option<OvertimeRule> {
     let holiday = parse_duration_rule(settings.get("holiday").and_then(Value::as_object))
         .unwrap_or_else(|| rest_day.clone());
     Some(OvertimeRule {
-        source: OvertimeRuleSource::Enterprise,
+        source: if ["workDay", "restDay", "holiday"].iter().all(|key| {
+            settings
+                .get(*key)
+                .and_then(Value::as_object)
+                .is_some_and(|obj| {
+                    val_i64(obj.get("startTime")).is_some_and(|v| v >= 0)
+                        && val_f64(obj.get("stepValue")).is_some_and(|v| v > 0.0)
+                        && val_str(obj.get("roundType")).is_some()
+                        && val_str(obj.get("overtimeRedressBy")).is_some_and(|v| !v.is_empty())
+                })
+        }) {
+            OvertimeRuleSource::Enterprise
+        } else {
+            OvertimeRuleSource::Partial
+        },
         work_day,
         rest_day,
         holiday,
@@ -1723,6 +1730,7 @@ impl AppliedOvertimeRecord {
 
 #[derive(Default)]
 pub struct HistoryPage {
+    pub inactive_ids: BTreeSet<String>,
     pub items: Vec<(String, String, Option<String>, Option<i64>)>,
     pub more: bool,
     pub cursor: Option<String>,
@@ -1791,7 +1799,9 @@ pub fn history_page(data: &[u8]) -> Option<HistoryPage> {
             page.incomplete = true;
             continue;
         }
-        if !inactive(row, &status) && seen.insert(id.clone()) {
+        if inactive(row, &status) {
+            page.inactive_ids.insert(id);
+        } else if seen.insert(id.clone()) {
             page.items.push((
                 id,
                 status,
@@ -1824,6 +1834,9 @@ pub fn history_detail(data: &[u8], id: &str, fallback: &str) -> Option<(Vec<Appl
         .or_else(|| root.get("data"))
         .unwrap_or(&root);
     if inactive(obj, fallback) {
+        if val_str(obj.get("processInstanceId")).is_some_and(|value| value != id) {
+            return None;
+        }
         return Some((vec![], false));
     }
     let fields = ["formValueVOS", "formComponentValues", "form_component_values"]
@@ -2155,11 +2168,28 @@ pub(crate) fn creation_receipt(data: &[u8]) -> Result<Option<String>, DingTalkEr
     if !has_rejection {
         return Ok(id.map(str::to_owned));
     }
-    let detail = errors.join("\n").to_lowercase().replace([' ', '-', '_'], "");
+    if errors.iter().any(|s| {
+        s.split(|c: char| !c.is_ascii_digit())
+            .any(|n| n.parse::<u16>().is_ok_and(|v| (500..600).contains(&v)))
+    }) {
+        return Ok(None);
+    }
+    let detail = errors
+        .join("\n")
+        .to_lowercase()
+        .replace([' ', '-', '_'], "");
     let contains = |tokens: &[&str]| tokens.iter().any(|token| detail.contains(token));
     if contains(&[
         "timeout",
         "timedout",
+        "internalerror",
+        "internalservererror",
+        "serviceunavailable",
+        "badgateway",
+        "servererror",
+        "systemerror",
+        "服务器错误",
+        "服务不可用",
         "deadlineexceeded",
         "network",
         "offline",

@@ -209,37 +209,72 @@ export function previewOverlay(end: boolean) {
   return invoke<void>("preview_overlay", { end });
 }
 
-let statisticsPopup: Window | null = null;
+let workbenchPopup: Window | null = null;
 
-export async function openStatistics() {
+export interface UpdateRuntimeInfo {
+  arch: string;
+  bundledDws: boolean | null;
+  edition: string | null;
+  updaterConfigured: boolean;
+}
+
+export interface UpdateProgressEvent {
+  phase: "checking" | "downloading" | "verifying" | "installing";
+  downloadedBytes: number;
+  totalBytes: number | null;
+}
+
+export async function updateEdition() {
+  return isTauriRuntime ? invoke<string | null>("update_edition").catch(() => null) : null;
+}
+
+export async function updateRuntimeInfo(): Promise<UpdateRuntimeInfo> {
+  if (!isTauriRuntime) {
+    return { arch: "x64", bundledDws: null, edition: null, updaterConfigured: false };
+  }
+  try {
+    return await invoke<UpdateRuntimeInfo>("update_runtime_info");
+  } catch {
+    const edition = await updateEdition();
+    return {
+      arch: "x64",
+      bundledDws: edition === "with-dws" ? true : edition === "without-dws" ? false : null,
+      edition,
+      updaterConfigured: edition !== null,
+    };
+  }
+}
+
+export async function subscribeUpdateProgress(
+  onProgress: (event: UpdateProgressEvent) => void
+): Promise<() => void> {
+  if (!isTauriRuntime) return () => {};
+  try {
+    return await listen<UpdateProgressEvent>("updater://progress", (event) => {
+      onProgress(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export function installUpdate(version: string) {
+  return invoke<void>("install_update", { version });
+}
+
+export async function openWorkbench() {
   if (isTauriRuntime) return invoke<void>("open_statistics");
-  if (statisticsPopup && !statisticsPopup.closed) {
-    statisticsPopup.focus();
+  if (workbenchPopup && !workbenchPopup.closed) {
+    workbenchPopup.focus();
     return;
   }
-  const popup = window.open("statistics.html", "dingtick-statistics", "width=1120,height=780,resizable=yes");
+  const popup = window.open("statistics.html", "dingtick-workbench", "width=1288,height=780,resizable=yes");
   if (!popup) throw new Error("窗口被拦截");
-  statisticsPopup = popup;
+  workbenchPopup = popup;
   popup.focus();
 }
 
 const previewAccepted: OvertimeHistory["records"] = [];
-let overtimePopup: Window | null = null;
-
-export async function openOvertime(day?: string) {
-  if (isTauriRuntime) return invoke<void>("open_overtime", { day: day ?? null });
-  const target = day ? `overtime.html?day=${encodeURIComponent(day)}` : "overtime.html";
-  if (overtimePopup && !overtimePopup.closed) {
-    overtimePopup.postMessage({ overtimeDay: day }, window.location.origin);
-    overtimePopup.focus();
-    return;
-  }
-  const popup = window.open(target, "dingtick-overtime", "width=880,height=680,resizable=yes");
-  if (!popup) throw new Error("窗口被拦截");
-  overtimePopup = popup;
-  popup.focus();
-}
-
 export async function openExternalUrl(url: string): Promise<void> {
   if (isTauriRuntime) {
     return invoke<void>("open_external_url", { url });
@@ -262,9 +297,20 @@ export async function loadOvertimeContext(
     return invoke<OvertimeContextDto>("overtime_load_context", { accountId, month, processCode });
   }
   // Browser preview synthetic mock (never uses real accounts)
-  const day1 = `${month}-10`;
-  const day2 = `${month}-12`;
+  const current = month === "2026-12";
+  const day1 = month + (current ? "-01" : "-10");
+  const day2 = month + (current ? "-07" : "-12");
   return {
+    ledgerAvailable: true,
+    restDays: [],
+    workDays: [day1, day2, month + "-08"],
+    attendanceDays: [{
+      day: month + "-08",
+      startMs: Date.parse(month + "-08T09:00:00+08:00"),
+      endMs: Date.parse(month + "-08T18:25:42+08:00"),
+      overtimeStartMs: Date.parse(month + "-08T18:00:00+08:00"),
+      status: "已完成",
+    }],
     rule: {
       source: "enterprise",
       workDay: {

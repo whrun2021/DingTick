@@ -1,13 +1,54 @@
 import Foundation
 
+private struct SubmissionKey: Hashable, Codable, Sendable {
+    let accountID: String
+    let processCode: String
+}
+
 private actor SubmissionLedger {
-    struct Entry {
+    struct Entry: Codable {
         let record: AppliedOvertimeRecord
         let since: Date
     }
-    var entries: [String: [Entry]] = [:]
+    private let url: URL?
+    private var entries: [SubmissionKey: [Entry]] = [:]
+    private var readable = true
 
-    func reserve(_ key: String, _ confirmation: OvertimeSubmissionConfirmation, since: Date) throws -> Entry {
+    init(url: URL?) {
+        self.url = url
+        guard let url else { return }
+        do {
+            entries = try JSONDecoder().decode([SubmissionKey: [Entry]].self, from: Data(contentsOf: url))
+            for key in Array(entries.keys) {
+                entries[key] = entries[key]?.map { entry in
+                    guard entry.record.status == "SENDING" else { return entry }
+                    return Entry(record: AppliedOvertimeRecord(
+                        start: entry.record.start, end: entry.record.end,
+                        instanceID: entry.record.instanceID, status: "PENDING"), since: entry.since)
+                }
+            }
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            // No application has been initiated by this installation yet.
+        } catch {
+            readable = false
+        }
+    }
+
+    private func save(_ next: [SubmissionKey: [Entry]]) throws {
+        guard readable else { throw OvertimeValidationError.blocked("无法读取本地提交记录，请先核实钉钉审批") }
+        if let url {
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                        withIntermediateDirectories: true)
+                try JSONEncoder().encode(next).write(to: url, options: .atomic)
+            } catch {
+                throw OvertimeValidationError.blocked("无法保存本地提交记录，暂时无法发起申请")
+            }
+        }
+        entries = next
+    }
+
+    func reserve(_ key: SubmissionKey, _ confirmation: OvertimeSubmissionConfirmation, since: Date) throws -> Entry {
         guard let interval = confirmation.draft.parsedInterval else { throw OvertimeValidationError.invalidTimeRange }
         if let existing = entries[key]?.first(where: { $0.record.overlaps(confirmation.draft) }) {
             throw OvertimeValidationError.blocked("与在途或已受理时段重叠：" + existing.record.label)
@@ -16,39 +57,48 @@ private actor SubmissionLedger {
             record: AppliedOvertimeRecord(
                 start: interval.start, end: interval.end,
                 instanceID: UUID().uuidString, status: "SENDING"), since: since)
-        entries[key, default: []].append(entry)
+        var next = entries
+        next[key, default: []].append(entry)
+        try save(next)
         return entry
     }
 
-    func release(_ key: String, _ entry: Entry) {
-        entries[key]?.removeAll { $0.record == entry.record }
+    func release(_ key: SubmissionKey, _ entry: Entry) {
+        var next = entries
+        next[key]?.removeAll { $0.record == entry.record }
+        if (try? save(next)) == nil { finish(key, entry, id: nil) }
     }
 
-    func finish(_ key: String, _ entry: Entry, id: String?) {
-        release(key, entry)
+    func finish(_ key: SubmissionKey, _ entry: Entry, id: String?) {
+        var next = entries
+        next[key]?.removeAll { $0.record == entry.record }
         let record = AppliedOvertimeRecord(
             start: entry.record.start, end: entry.record.end,
             instanceID: id ?? entry.record.instanceID, status: id == nil ? "PENDING" : "SUBMITTED")
-        entries[key, default: []].append(Entry(record: record, since: entry.since))
+        next[key, default: []].append(Entry(record: record, since: entry.since))
+        // The preflight reservation remains on disk if the receipt cannot be saved.
+        if (try? save(next)) == nil { entries = next }
     }
 
-    func pending(_ key: String, month: String) -> [Entry] {
-        (entries[key] ?? []).filter { $0.record.status == "PENDING" && $0.record.day.hasPrefix(month) }
+    func relevant(_ key: SubmissionKey, start: Date, end: Date) -> [Entry] {
+        (entries[key] ?? []).filter { $0.record.status != "SENDING" && $0.record.start <= end && $0.record.end > start }
     }
 
-    func merge(_ key: String, history: OvertimeHistory, verified: [Entry]) -> OvertimeHistory {
+    func merge(_ key: SubmissionKey, history: OvertimeHistory, verified: [Entry], inactiveIDs: Set<String> = []) -> OvertimeHistory {
         var result = history
-        // A verified match remains protected even if the next list response lags.
-        for entry in verified {
-            guard entries[key]?.contains(where: { $0.record == entry.record }) == true else { continue }
-            entries[key]?.removeAll { $0.record == entry.record }
-            if let match = history.records.first(where: { $0.start == entry.record.start && $0.end == entry.record.end }
-            ) {
-                let accepted = AppliedOvertimeRecord(
-                    start: match.start, end: match.end, instanceID: match.instanceID, status: "SUBMITTED")
-                entries[key, default: []].append(Entry(record: accepted, since: entry.since))
-            }
+        var next = entries
+        next[key]?.removeAll { $0.record.status == "SUBMITTED" && inactiveIDs.contains($0.record.instanceID) }
+        for entry in verified where entry.record.status == "PENDING" {
+            guard next[key]?.contains(where: { $0.record == entry.record }) == true,
+                  let match = (history.records + history.boundaryRecords).first(where: {
+                      $0.start == entry.record.start && $0.end == entry.record.end
+                  }) else { continue }
+            next[key]?.removeAll { $0.record == entry.record }
+            let accepted = AppliedOvertimeRecord(
+                start: match.start, end: match.end, instanceID: match.instanceID, status: "SUBMITTED")
+            next[key, default: []].append(Entry(record: accepted, since: entry.since))
         }
+        if next[key]?.map(\.record) != entries[key]?.map(\.record) { try? save(next) }
         for entry in entries[key] ?? [] {
             result.records.removeAll {
                 $0.instanceID == entry.record.instanceID && $0.start == entry.record.start && $0.end == entry.record.end
@@ -61,12 +111,14 @@ private actor SubmissionLedger {
 }
 
 public struct OvertimeService: Sendable {
-    private let ledger = SubmissionLedger()
+    private let ledger: SubmissionLedger
     private let runner: any DingTalkCommandRunner
 
     private let now: @Sendable () -> Date
 
-    public init(runner: any DingTalkCommandRunner = DingTalk(), now: @escaping @Sendable () -> Date = { Date() }) {
+    public init(runner: any DingTalkCommandRunner = DingTalk(), ledgerURL: URL? = nil,
+                now: @escaping @Sendable () -> Date = { Date() }) {
+        self.ledger = SubmissionLedger(url: ledgerURL)
         self.now = now
         self.runner = runner
     }
@@ -138,59 +190,69 @@ public struct OvertimeService: Sendable {
         monthEndISO: String,
         verifyPending: Bool = false
     ) async -> OvertimeHistory {
-        let key = account.id + "|" + processCode
+        let key = SubmissionKey(accountID: account.id, processCode: processCode)
         let month = String(monthStartISO.prefix(7))
-        let pending = verifyPending ? await ledger.pending(key, month: month) : []
         guard let start = WorkClock.parseAbsolute(monthStartISO), let end = WorkClock.parseAbsolute(monthEndISO) else {
             return await ledger.merge(key, history: .init(), verified: [])
         }
         // The API filters by initiation time, not by the overtime interval.
+        let local = await ledger.relevant(key, start: start, end: end)
         let current = now()
-        var lower = start.addingTimeInterval(-35 * 86400)
-        var upper = min(current.addingTimeInterval(86400), end.addingTimeInterval(35 * 86400))
-        for entry in pending {
-            lower = min(lower, entry.since.addingTimeInterval(-300))
-            upper = max(upper, current.addingTimeInterval(300), entry.since.addingTimeInterval(300))
+        let lower = start.addingTimeInterval(-35 * 86400)
+        let upper = min(current.addingTimeInterval(86400), end.addingTimeInterval(35 * 86400))
+        var ranges = [(lower, upper)]
+        let initiationDays = Set(local.compactMap { entry in
+            verifyPending || entry.since < lower || entry.since >= upper
+                ? WorkClock.calendar.startOfDay(for: entry.since) : nil
+        })
+        ranges += initiationDays.sorted().map {
+            ($0.addingTimeInterval(-86400), $0.addingTimeInterval(2 * 86400))
         }
         var records = [AppliedOvertimeRecord]()
         var failed = false, truncated = false, listed = false
         var seen = Set<String>()
+        var inactiveIDs = Set<String>()
         let iso = ISO8601DateFormatter()
         iso.timeZone = WorkClock.calendar.timeZone
-        var from = lower
-        while from < upper && !truncated && !Task.isCancelled {
-            let to = min(upper, from.addingTimeInterval(119 * 86400))
-            var cursor = "0"
-            for index in 0..<5 {
-                do {
-                    let data = try await runProfile(
-                        [
-                            "oa", "approval", "list-initiated", "--process-code", processCode,
-                            "--start", iso.string(from: from), "--end", iso.string(from: to), "--cursor", cursor,
-                            "--limit", "20",
-                        ],
-                        account: account, timeout: 15)
-                    guard let page = OvertimeResponse.page(data) else { failed = true; break }
-                    listed = true
-                    failed = failed || page.incomplete
-                    for item in page.items where seen.insert(item.instanceID).inserted {
-                        if Task.isCancelled { failed = true; break }
-                        guard
-                            let raw = try? await runProfile(
-                                ["oa", "approval", "detail", "--instance-id", item.instanceID],
-                                account: account, timeout: 12),
-                            let detail = OvertimeResponse.detail(raw, id: item.instanceID, status: item.status)
-                        else { failed = true; continue }
-                        failed = failed || detail.incomplete
-                        records += detail.records
-                    }
-                    if !page.more { break }
-                    if index == 4 { truncated = true }
-                    cursor = page.cursor ?? String((index + 1) * 20)
-                } catch { failed = true; break }
+        for (lowerBound, upperBound) in ranges {
+            var from = lowerBound
+            while from < upperBound && !Task.isCancelled {
+                let to = min(upperBound, from.addingTimeInterval(119 * 86400))
+                var cursor = "0"
+                for index in 0..<5 {
+                    do {
+                        let data = try await runProfile(
+                            [
+                                "oa", "approval", "list-initiated", "--process-code", processCode,
+                                "--start", iso.string(from: from), "--end", iso.string(from: to), "--cursor", cursor,
+                                "--limit", "20",
+                            ],
+                            account: account, timeout: 15)
+                        guard let page = OvertimeResponse.page(data) else { failed = true; break }
+                        inactiveIDs.formUnion(page.inactiveIDs)
+                        listed = true
+                        failed = failed || page.incomplete
+                        for item in page.items where seen.insert(item.instanceID).inserted {
+                            if Task.isCancelled { failed = true; break }
+                            guard
+                                let raw = try? await runProfile(
+                                    ["oa", "approval", "detail", "--instance-id", item.instanceID],
+                                    account: account, timeout: 12),
+                                let detail = OvertimeResponse.detail(raw, id: item.instanceID, status: item.status)
+                            else { failed = true; continue }
+                            if detail.inactive { inactiveIDs.insert(item.instanceID) }
+                            failed = failed || detail.incomplete
+                            records += detail.records
+                        }
+                        if !page.more { break }
+                        if index == 4 { truncated = true }
+                        cursor = page.cursor ?? String((index + 1) * 20)
+                    } catch { failed = true; break }
+                }
+                from = to
             }
-            from = to
         }
+        records.removeAll { inactiveIDs.contains($0.instanceID) }
         let matching = records.filter { $0.day.hasPrefix(month) }
         let state: OvertimeHistory.State
         if truncated {
@@ -204,8 +266,7 @@ public struct OvertimeService: Sendable {
         }
         var history = OvertimeHistory(state: state, records: matching, historyTruncated: truncated)
         history.boundaryRecords = records.filter { !$0.day.hasPrefix(month) && $0.end > start }
-        let covered = pending.filter { lower <= $0.since && $0.since < from }
-        return await ledger.merge(key, history: history, verified: history.warning == nil ? covered : [])
+        return await ledger.merge(key, history: history, verified: local, inactiveIDs: inactiveIDs)
     }
 
     public func forecastProcess(
@@ -257,17 +318,26 @@ public struct OvertimeService: Sendable {
         let rebuilt = try OvertimeSerializer.serializeFormValues(
             draft: confirmation.draft, schema: confirmation.schema, forForecast: false)
         guard rebuilt == confirmation.formValuesJSON else { throw OvertimeValidationError.serializationFailed }
-        let key = account.id + "|" + processCode
+        let key = SubmissionKey(accountID: account.id, processCode: processCode)
         let entry = try await ledger.reserve(key, confirmation, since: now())
-        let id: String?
+        let data: Data
         do {
-            let data = try await runProfile(
+            data = try await runProfile(
                 [
                     "oa", "approval", "create-instance", "--process-code", processCode,
                     "--dept-id", deptID, "--form-values", rebuilt, "--yes",
                 ], account: account, timeout: 30)
+        } catch DingTalkError.missingCLI {
+            await ledger.release(key, entry)
+            throw OvertimeValidationError.blocked(DingTalkError.missingCLI.message)
+        } catch {
+            await ledger.finish(key, entry, id: nil)
+            return nil
+        }
+        let id: String?
+        do {
             id = try OvertimeResponse.creationReceipt(data)
-        } catch let error as DingTalkError where [.missingCLI, .denied, .authentication, .commandFailed].contains(error) {
+        } catch let error as DingTalkError {
             await ledger.release(key, entry)
             switch error {
             case .denied: throw OvertimeValidationError.blocked("无权提交此审批，请核实权限或在钉钉中打开")

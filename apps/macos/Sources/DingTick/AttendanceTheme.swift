@@ -326,6 +326,24 @@ struct SkinPalette {
         }
     }
 
+    var danger: Color {
+        switch skin {
+        case .standard, .christmas:
+            dark ? Color(hex: 0xF87171) : Color(hex: 0xDC2626)
+        case .springFestival:
+            Color(hex: 0xFCA5A5)
+        }
+    }
+
+    var teal: Color {
+        switch skin {
+        case .standard, .christmas:
+            dark ? Color(hex: 0x2DD4BF) : Color(hex: 0x0D9488)
+        case .springFestival:
+            Color(hex: 0x34D399)
+        }
+    }
+
     var startPunchAccent: Color {
         switch skin {
         case .standard:
@@ -669,24 +687,34 @@ struct TactileActionButtonStyle: ButtonStyle {
     let variant: Variant
     var compact: Bool = false
     var fullWidth: Bool = false
+    var scale: CGFloat = 1.0
+    var iconOnly: Bool = false
 
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appSkin) private var skin
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let cornerRadius: CGFloat = compact ? 8 : 9
+        let cornerRadius: CGFloat = (compact ? 8 : 9) * scale
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let dark = colorScheme == .dark
         let palette = SkinPalette(skin: skin, colorScheme: colorScheme)
+        let labelFont: Font = (scale == 1.0 && !iconOnly)
+            ? (compact ? Font.caption : Font.callout).weight(.semibold)
+            : .system(size: (compact ? 11.5 : 13) * scale, weight: .semibold)
 
         configuration.label
-            .font((compact ? Font.caption : Font.callout).weight(.semibold))
+            .font(labelFont)
             .lineLimit(1)
             .modifier(ButtonSizingModifier(fullWidth: fullWidth))
-            .padding(.horizontal, compact ? 9 : 11)
-            .frame(minHeight: compact ? 24 : 29)
+            .padding(.horizontal, iconOnly ? 0 : (compact ? 9 : 11) * scale)
+            .frame(
+                width: iconOnly ? (compact ? 26 : 30) * scale : nil,
+                height: iconOnly ? (compact ? 24 : 28) * scale : nil
+            )
+            .frame(minHeight: iconOnly ? nil : (compact ? 24 : 29) * scale)
             .foregroundStyle(foregroundColor(dark: dark, palette: palette))
             .background {
                 background(shape: shape, dark: dark, pressed: configuration.isPressed, palette: palette)
@@ -696,6 +724,8 @@ struct TactileActionButtonStyle: ButtonStyle {
             }
             .contentShape(shape)
             .opacity(configuration.isPressed ? 0.82 : 1.0)
+            .scaleEffect(configuration.isPressed && isEnabled && !reduceMotion ? 0.97 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
             .onHover { hovered = $0 }
     }
 
@@ -796,5 +826,75 @@ private struct ButtonSizingModifier: ViewModifier {
         } else {
             content.fixedSize()
         }
+    }
+}
+
+struct DesktopGlassBackdrop: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        let palette = SkinPalette(skin: .standard, colorScheme: colorScheme)
+
+        ZStack {
+            if reduceTransparency {
+                Rectangle().fill(palette.panelSolidBackground)
+            } else {
+                Rectangle().fill(
+                    dark
+                        ? Color(hex: 0x0F1219, opacity: 0.28)
+                        : Color(hex: 0xF5F7FB, opacity: 0.48)
+                )
+            }
+
+            RadialGradient(
+                colors: [palette.brandPrimary.opacity(dark ? 0.12 : 0.075), .clear],
+                center: .topTrailing,
+                startRadius: 24,
+                endRadius: 520
+            )
+
+            RadialGradient(
+                colors: [palette.brandSecondary.opacity(dark ? 0.08 : 0.045), .clear],
+                center: .bottomLeading,
+                startRadius: 24,
+                endRadius: 460
+            )
+        }
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(palette.topHairline)
+                .frame(height: 0.5)
+        }
+    }
+}
+
+struct DesktopPageIcon: View {
+    let symbol: String
+    var size: CGFloat = 38
+    var cornerRadius: CGFloat = 11
+    var iconSize: CGFloat = 18
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let palette = SkinPalette(skin: .standard, colorScheme: colorScheme)
+
+        ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [palette.brandPrimary, palette.brandSecondary],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            Image(systemName: symbol)
+                .font(.system(size: iconSize, weight: .semibold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: size, height: size)
+        .shadow(color: palette.brandPrimary.opacity(0.28), radius: max(4, size * 0.16), x: 0, y: 2)
     }
 }

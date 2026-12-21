@@ -18,7 +18,6 @@
 		45CCD404928047B86FA5FEB3 /* Overtime.swift in Sources */ = {isa = PBXBuildFile; fileRef = F26C3195A0B81F6980FA053B /* Overtime.swift */; };
 		4FFA382035A10D3BE7D2F580 /* AttendanceTimer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23CA5BB93CDE27E07D5D9CA6 /* AttendanceTimer.swift */; };
 		514A256ED9EED4EBF7393CBE /* Response.swift in Sources */ = {isa = PBXBuildFile; fileRef = 987EAB8CF71D3CE202A8B146 /* Response.swift */; };
-		66950CE4F3DFBEF65490C506 /* OvertimeWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31E99D422D4E9D64199744F8 /* OvertimeWindowController.swift */; };
 		680EF403D7AE125995BB01FB /* libDingTickCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 88E52D1A14AB8A1D96E472CE /* libDingTickCore.a */; };
 		699651332D007BBA128B42B1 /* AttendanceTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CEF751EFE5C0E0ECBD0826B /* AttendanceTheme.swift */; };
 		766E28776CAA837E9EBB9883 /* StatisticsWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0314F725DBF0E352D6451800 /* StatisticsWindowController.swift */; };
@@ -32,6 +31,7 @@
 		BAAEFBB0DD5D7FD524E78D4A /* OvertimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C060AEF050E70F7A152A70CD /* OvertimeTests.swift */; };
 		C7B4553E9457B813A31BB9F6 /* SyncHealth.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F94CECE45D8EEF70BC2D97E /* SyncHealth.swift */; };
 		CDB0040E1AD64737B41DAFB7 /* SpecFixtureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68D403BB56747F09499FDD1D /* SpecFixtureTests.swift */; };
+		DB4458B7D078EF5F18076CAB /* UpdateChecker.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9E8653D5B5787B073229727 /* UpdateChecker.swift */; };
 		E1A392DB338029D960E0CB94 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = 7FDB577A9CD00A654321CCCA /* InfoPlist.strings */; };
 		EA31ABC79B1906C7B792B334 /* StatisticsPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59678EA850E2BE42DAF590CE /* StatisticsPanel.swift */; };
 		F0779A72C7561D209F5DF443 /* libDingTickCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 88E52D1A14AB8A1D96E472CE /* libDingTickCore.a */; };
@@ -64,7 +64,6 @@
 		1CA7B9FB5B526075A47EA52E /* Attendance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Attendance.swift; sourceTree = "<group>"; };
 		23CA5BB93CDE27E07D5D9CA6 /* AttendanceTimer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttendanceTimer.swift; sourceTree = "<group>"; };
 		2F0B749408EC888FBCA392AE /* DingTick.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = DingTick.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		31E99D422D4E9D64199744F8 /* OvertimeWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OvertimeWindowController.swift; sourceTree = "<group>"; };
 		42D17E9B9648E648B8A384F1 /* AppSkinTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSkinTests.swift; sourceTree = "<group>"; };
 		4F94CECE45D8EEF70BC2D97E /* SyncHealth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncHealth.swift; sourceTree = "<group>"; };
 		59678EA850E2BE42DAF590CE /* StatisticsPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatisticsPanel.swift; sourceTree = "<group>"; };
@@ -89,6 +88,7 @@
 		D4CD0A70F0CAC97A6CAD3923 /* WorkdayTimelineBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkdayTimelineBar.swift; sourceTree = "<group>"; };
 		DDA1511D958A463D67387087 /* DingTick.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DingTick.entitlements; sourceTree = "<group>"; };
 		DEE33F0B333AE0D8962F5589 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		E9E8653D5B5787B073229727 /* UpdateChecker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateChecker.swift; sourceTree = "<group>"; };
 		F1D6EEC564B993F4A2CD406E /* DingTickApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DingTickApp.swift; sourceTree = "<group>"; };
 		F26C3195A0B81F6980FA053B /* Overtime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Overtime.swift; sourceTree = "<group>"; };
 		F31041B98D562E78B5A0B087 /* AttendanceOverlayController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttendanceOverlayController.swift; sourceTree = "<group>"; };
@@ -136,10 +136,10 @@
 				F1D6EEC564B993F4A2CD406E /* DingTickApp.swift */,
 				BB5E8FE856B145EFC4DEDD10 /* MenuBarGlyph.swift */,
 				CFFAC37FB8C9C0A7DF4E9C44 /* OvertimePanel.swift */,
-				31E99D422D4E9D64199744F8 /* OvertimeWindowController.swift */,
 				006F54D442D6935CAEA378BF /* SkinDecorations.swift */,
 				59678EA850E2BE42DAF590CE /* StatisticsPanel.swift */,
 				0314F725DBF0E352D6451800 /* StatisticsWindowController.swift */,
+				E9E8653D5B5787B073229727 /* UpdateChecker.swift */,
 				D4CD0A70F0CAC97A6CAD3923 /* WorkdayTimelineBar.swift */,
 			);
 			path = DingTick;
@@ -393,10 +393,10 @@
 				24E52CE21C187C5B70796B4A /* DingTickApp.swift in Sources */,
 				886F9523B082CD96D9D31A44 /* MenuBarGlyph.swift in Sources */,
 				020EC56F76CF114CC5234D7C /* OvertimePanel.swift in Sources */,
-				66950CE4F3DFBEF65490C506 /* OvertimeWindowController.swift in Sources */,
 				FCB281F1043FFF81EF835AB4 /* SkinDecorations.swift in Sources */,
 				EA31ABC79B1906C7B792B334 /* StatisticsPanel.swift in Sources */,
 				766E28776CAA837E9EBB9883 /* StatisticsWindowController.swift in Sources */,
+				DB4458B7D078EF5F18076CAB /* UpdateChecker.swift in Sources */,
 				1D7DB1BFFC0F49BD0C8B95E5 /* WorkdayTimelineBar.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

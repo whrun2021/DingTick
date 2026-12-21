@@ -5,32 +5,29 @@ struct StatisticsPanel: View {
     let model: AppModel
     let account: Account
     let today: Date
-    let openOvertime: (String?, [StatisticsDay]) -> Void
-    private let accent = Color.indigo
     @Environment(\.colorScheme) private var scheme
+    private var dark: Bool { scheme == .dark }
+    private var palette: SkinPalette { SkinPalette(skin: .standard, colorScheme: scheme) }
+    private var brandTextColor: Color { dark ? Color(hex: 0x60A5FA) : palette.brandPrimary }
     @State private var selected: Date
     @State private var rows: [String: StatisticsDay] = [:]
-    @State private var fetchedWeeks: Set<String> = []
+    @State private var fetchedWeeks: [String: String] = [:]
     @State private var loadingWeeks: Set<String> = []
     @State private var progress: (done: Int, total: Int)?
     @State private var loading = true
-    @State private var error: String?
-    @State private var failedWeeks = 0
+    @State private var weekFailures: [String: [String: String]] = [:]
     @State private var revision = 0
-    @State private var loadedRevision = -1
     @State private var hoveredDay: String?
     @State private var hoveredAnomaly: String?
 
     init(
         model: AppModel,
         account: Account,
-        today: Date,
-        openOvertime: @escaping (String?, [StatisticsDay]) -> Void = { _, _ in }
+        today: Date
     ) {
         self.model = model
         self.account = account
         self.today = today
-        self.openOvertime = openOvertime
         _selected = State(initialValue: today)
     }
 
@@ -39,7 +36,24 @@ struct StatisticsPanel: View {
     private var selectedDay: String { WorkClock.day(selected) }
     private var isCurrentMonth: Bool { month.first == StatisticsMonth(containing: today).first }
     private var monthNumber: Int { WorkClock.calendar.component(.month, from: month.first) }
-    private var key: String { WorkClock.day(month.first) + "-\(revision)" }
+    private var monthKey: String { WorkClock.day(month.first) }
+    private var key: String { "\(monthKey)-\(todayDay)-\(revision)" }
+    private var monthWeeks: [[String]] { month.weeks(through: today) }
+    private var currentFailures: [String: String] { weekFailures[monthKey] ?? [:] }
+    private var failedWeeks: Int { currentFailures.count }
+    private var error: String? { currentFailures.sorted { $0.key < $1.key }.first?.value }
+
+    private func isFetched(_ week: [String]) -> Bool {
+        guard let first = week.first, let last = week.last, let fetchedThrough = fetchedWeeks[first] else { return false }
+        return fetchedThrough >= last
+    }
+
+    private func refreshMonth() {
+        for week in monthWeeks {
+            if let first = week.first { fetchedWeeks.removeValue(forKey: first) }
+        }
+        revision += 1
+    }
     private var days: [StatisticsDay] { month.dates.compactMap { rows[WorkClock.day($0)] } }
     private var selectedWeekDays: [String] {
         month.weeks(through: today).first { $0.contains(selectedDay) } ?? []
@@ -50,23 +64,12 @@ struct StatisticsPanel: View {
     private func load() async {
         let cache = model.statisticsCache
         let day = todayDay
-        let forceRefresh = revision != loadedRevision
-        if forceRefresh {
-            fetchedWeeks.removeAll()
-            loadedRevision = revision
-        }
-        // Seed un-fetched days from local cache without wiping already-fetched live data.
-        for (cachedDay, snapshot) in cache where rows[cachedDay] == nil || forceRefresh {
-            if rows[cachedDay] == nil {
-                rows[cachedDay] = StatisticsDay(snapshot, today: day, cached: true)
-            }
+        let monthKey = self.monthKey
+        for (cachedDay, snapshot) in cache where rows[cachedDay] == nil {
+            rows[cachedDay] = StatisticsDay(snapshot, today: day, cached: true)
         }
 
-        let groups = month.weeks(through: today)
-        let pending = groups.filter { group in
-            guard let first = group.first else { return false }
-            return forceRefresh || !fetchedWeeks.contains(first)
-        }
+        let pending = monthWeeks.filter { !isFetched($0) }
         guard !pending.isEmpty else {
             loading = false
             loadingWeeks.removeAll()
@@ -74,29 +77,26 @@ struct StatisticsPanel: View {
             return
         }
 
-        error = nil
-        failedWeeks = 0
         loading = true
         let ordered = pending.filter { $0.contains(selectedDay) } + pending.filter { !$0.contains(selectedDay) }
-        let weekKeys = Set(ordered.compactMap(\.first))
-        loadingWeeks = weekKeys
+        loadingWeeks = Set(ordered.compactMap(\.first))
         progress = (0, ordered.count)
 
         let cli = DingTalk()
         let concurrency = 3
         var completed = 0
 
-        await withTaskGroup(of: (String, Result<[StatisticsDay], Error>).self) { taskGroup in
+        await withTaskGroup(of: (String, String, Result<[StatisticsDay], Error>).self) { taskGroup in
             var iterator = ordered.makeIterator()
 
             func enqueueNext() {
-                guard let group = iterator.next(), let first = group.first else { return }
+                guard let group = iterator.next(), let first = group.first, let last = group.last else { return }
                 taskGroup.addTask {
                     do {
                         let result = try await cli.statistics(for: account, days: group, today: day, cached: cache)
-                        return (first, .success(result))
+                        return (first, last, .success(result))
                     } catch {
-                        return (first, .failure(error))
+                        return (first, last, .failure(error))
                     }
                 }
             }
@@ -105,7 +105,7 @@ struct StatisticsPanel: View {
                 enqueueNext()
             }
 
-            while let (weekKey, outcome) = await taskGroup.next() {
+            while let (weekKey, weekEnd, outcome) = await taskGroup.next() {
                 guard !Task.isCancelled, model.account?.id == account.id else {
                     taskGroup.cancelAll()
                     return
@@ -117,12 +117,11 @@ struct StatisticsPanel: View {
                 switch outcome {
                 case .success(let result):
                     for item in result { rows[item.day] = item }
-                    fetchedWeeks.insert(weekKey)
+                    fetchedWeeks[weekKey] = weekEnd
+                    for period in Array(weekFailures.keys) { weekFailures[period]?.removeValue(forKey: weekKey) }
                 case .failure(let err):
-                    failedWeeks += 1
-                    if self.error == nil {
-                        self.error = (err as? DingTalkError)?.message ?? "读取失败"
-                    }
+                    weekFailures[monthKey, default: [:]][weekKey] =
+                        (err as? DingTalkError)?.message ?? "读取失败"
                 }
                 enqueueNext()
             }
@@ -135,9 +134,14 @@ struct StatisticsPanel: View {
     }
 
     private func syncLiveToday(_ snapshot: Snapshot?) {
-        guard let snapshot, snapshot.accountID == account.id, snapshot.day == todayDay else { return }
-        let existingFlags = (rows[todayDay]?.issues ?? []).filter { $0 == "迟到" || $0 == "早退" }
-        rows[todayDay] = StatisticsDay(snapshot, today: todayDay, flags: existingFlags)
+        guard var snapshot, snapshot.accountID == account.id, snapshot.day == todayDay else { return }
+        let existing = rows[todayDay]
+        let existingFlags = (existing?.issues ?? []).filter { $0 == "迟到" || $0 == "早退" }
+        if existing?.cached == false {
+            if snapshot.punches[.start] == nil { snapshot.punches[.start] = existing?.start }
+            if snapshot.punches[.end] == nil { snapshot.punches[.end] = existing?.end }
+        }
+        rows[todayDay] = StatisticsDay(snapshot, today: todayDay, flags: existingFlags, plannedEnd: existing?.overtimeStart)
     }
 
     private func durationText(_ seconds: Int?, numberSize: CGFloat, unitSize: CGFloat) -> Text {
@@ -183,7 +187,15 @@ struct StatisticsPanel: View {
     private func averageCaption(_ values: [Int]) -> String {
         guard !values.isEmpty else { return "暂无完整记录" }
         let avg = values.reduce(0, +) / values.count
-        return "出勤 \(values.count) 天 · 日均 \(StatisticsFormat.inlineDuration(avg))"
+        return "完整打卡 \(values.count) 天 · 日均 \(StatisticsFormat.inlineDuration(avg))"
+    }
+
+    private func coverageCaption(rows: [StatisticsDay], weeks: [[String]], includeBreaks: Bool = true) -> String {
+        let synced = weeks.filter(isFetched).count
+        let cached = rows.filter(\.cached).count
+        let noBreaks = rows.filter { $0.work != nil && $0.breakDeducted == nil }.count
+        let coverage = "已同步 \(synced)/\(weeks.count) 周 · 缓存 \(cached) 天"
+        return includeBreaks ? coverage + " · 未扣休息 \(noBreaks) 天" : coverage
     }
 
     private func overtimeCaption(_ values: [Int]) -> String {
@@ -219,103 +231,97 @@ struct StatisticsPanel: View {
         let weekWorks = week.compactMap(\.work)
         let monthWorks = days.compactMap(\.work)
         let monthOvertimes = days.compactMap(\.overtime)
-        let bgColor = scheme == .dark ? Color(nsColor: .windowBackgroundColor) : Color(red: 0.952, green: 0.961, blue: 0.98)
 
         GeometryReader { proxy in
             let layout = LayoutMetrics(size: proxy.size)
-            ZStack {
-                bgColor.ignoresSafeArea()
-                VStack(spacing: layout.px(12)) {
-                    toolbar(layout: layout)
-                    HStack(spacing: layout.px(12)) {
-                        metric(
-                            isCurrentWeek ? "本周工时" : "所选周工时",
-                            weekWorks,
-                            caption: averageCaption(weekWorks),
-                            symbol: "clock.fill",
-                            color: accent,
-                            layout: layout
-                        )
-                        metric(
-                            isCurrentMonth ? "本月工时" : "\(monthNumber)月工时",
-                            monthWorks,
-                            caption: averageCaption(monthWorks),
-                            symbol: "calendar",
-                            color: .teal,
-                            layout: layout
-                        )
-                        metric(
-                            isCurrentMonth ? "本月加班" : "\(monthNumber)月加班",
-                            monthOvertimes,
-                            caption: overtimeCaption(monthOvertimes),
-                            symbol: "moon.stars.fill",
-                            color: .orange,
-                            layout: layout
-                        )
-                    }
-                    if let error {
-                        HStack(spacing: layout.px(10)) {
-                            Label(
-                                failedWeeks > 1
-                                    ? "\(error)（\(failedWeeks) 周未完成），仅显示已获取或缓存的记录。"
-                                    : "\(error)，仅显示已获取或缓存的记录。",
-                                systemImage: "exclamationmark.triangle.fill"
-                            )
-                            .foregroundStyle(.orange)
-                            .font(.system(size: layout.px(12.5)))
-                            .lineLimit(2)
-                            Spacer()
-                            Button("重试") { revision += 1 }
-                                .buttonStyle(ScaledStatisticsButtonStyle(scale: layout.scale, tint: .orange))
-                                .disabled(loading)
-                                .fixedSize()
-                        }
-                        .padding(.horizontal, layout.px(14))
-                        .padding(.vertical, layout.px(9))
-                        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: layout.px(10)))
-                        .overlay { RoundedRectangle(cornerRadius: layout.px(10)).stroke(Color.orange.opacity(0.22)) }
-                    }
-                    HStack(alignment: .top, spacing: layout.px(12)) {
-                        calendarView(layout: layout)
-                        VStack(spacing: layout.px(12)) {
-                            detail(layout: layout)
-                            anomalies(layout: layout)
-                        }
-                        .frame(width: layout.sidebarWidth)
-                        .frame(maxHeight: .infinity)
-                    }
-                    .frame(maxHeight: .infinity)
-                    Text("北京时间 · 周一至周日 · 工时扣除已知休息时段，无排班缓存的日期将在明细中标注。加班按确认卡点或打卡结果中的计划时间估算，缺少依据时不计入。")
-                        .font(.system(size: layout.px(11.5)))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(spacing: layout.px(10)) {
+                toolbar(layout: layout)
+                HStack(spacing: layout.px(12)) {
+                    metric(
+                        isCurrentWeek ? "本周工时" : "所选周工时",
+                        weekWorks,
+                        caption: averageCaption(weekWorks),
+                        coverage: coverageCaption(rows: week, weeks: selectedWeekDays.isEmpty ? [] : [selectedWeekDays]),
+                        symbol: "clock.fill",
+                        color: palette.brandPrimary,
+                        layout: layout
+                    )
+                    metric(
+                        isCurrentMonth ? "本月工时" : "\(monthNumber)月工时",
+                        monthWorks,
+                        caption: averageCaption(monthWorks),
+                        coverage: coverageCaption(rows: days, weeks: monthWeeks),
+                        symbol: "calendar",
+                        color: palette.teal,
+                        layout: layout
+                    )
+                    metric(
+                        isCurrentMonth ? "本月打卡加班估算" : "\(monthNumber)月打卡加班估算",
+                        monthOvertimes,
+                        caption: overtimeCaption(monthOvertimes),
+                        coverage: coverageCaption(rows: days, weeks: monthWeeks, includeBreaks: false),
+                        symbol: "moon.stars.fill",
+                        color: palette.overtime,
+                        layout: layout
+                    )
                 }
-                .padding(layout.px(16))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if let error {
+                    HStack(spacing: layout.px(10)) {
+                        Label(
+                            failedWeeks > 1
+                                ? "\(error)（\(failedWeeks) 周未完成），仅显示已获取或缓存的记录。"
+                                : "\(error)，仅显示已获取或缓存的记录。",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .foregroundStyle(palette.warning)
+                        .font(.system(size: layout.px(12.5)))
+                        .lineLimit(2)
+                        Spacer()
+                        Button("重试") { revision += 1 }
+                            .buttonStyle(TactileActionButtonStyle(variant: .tinted(palette.warning), compact: true, scale: layout.scale))
+                            .disabled(loading)
+                            .fixedSize()
+                    }
+                    .padding(.horizontal, layout.px(14))
+                    .padding(.vertical, layout.px(9))
+                    .bentoCard(cornerRadius: layout.px(12), tint: palette.warning)
+                }
+                HStack(alignment: .top, spacing: layout.px(12)) {
+                    calendarView(layout: layout)
+                    VStack(spacing: layout.px(12)) {
+                        detail(layout: layout)
+                        anomalies(layout: layout)
+                    }
+                    .frame(width: layout.sidebarWidth)
+                    .frame(maxHeight: .infinity)
+                }
+                .frame(maxHeight: .infinity)
+                Text("北京时间 · 周一至周日 · 工时扣除已知休息时段，无排班缓存的日期将在明细中标注。工作日加班按确认卡点或计划下班时间估算，已知休息日按完整打卡时段估算。")
+                    .font(.system(size: layout.px(11.5)))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .padding(.horizontal, layout.px(14))
+            .padding(.top, 0)
+            .padding(.bottom, layout.px(12))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 960, minHeight: 680)
+        .frame(minWidth: 960, minHeight: 650)
         .task(id: key) { await load() }
         .onChange(of: model.snapshot) { _, newValue in syncLiveToday(newValue) }
     }
 
     private func toolbar(layout: LayoutMetrics) -> some View {
-        HStack(spacing: layout.px(12)) {
-            Image(systemName: "chart.bar.fill")
-                .font(.system(size: layout.px(18)))
-                .foregroundStyle(.white)
-                .frame(width: layout.px(38), height: layout.px(38))
-                .background(accent.gradient, in: RoundedRectangle(cornerRadius: layout.px(11)))
-            VStack(alignment: .leading, spacing: layout.px(2)) {
-                Text("考勤统计")
-                    .font(.system(size: layout.px(20), weight: .bold))
-                Text(account.label)
-                    .font(.system(size: layout.px(12.5)))
-                    .lineLimit(1)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(minWidth: 0, alignment: .leading)
+        HStack(spacing: layout.px(10)) {
+            DesktopPageIcon(
+                symbol: "chart.bar.fill",
+                size: layout.px(28),
+                cornerRadius: layout.px(8),
+                iconSize: layout.px(13.5)
+            )
+            Text("考勤统计")
+                .font(.system(size: layout.px(17), weight: .bold, design: .rounded))
+                .lineLimit(1)
             Spacer()
             if loading {
                 HStack(spacing: layout.px(6)) {
@@ -332,19 +338,12 @@ struct StatisticsPanel: View {
                 }
                 .fixedSize()
             }
-            Button {
-                openOvertime(String(WorkClock.day(month.first).prefix(7)), days)
-            } label: {
-                Label("加班申请", systemImage: "moon.stars.fill")
-            }
-            .buttonStyle(ScaledStatisticsButtonStyle(scale: layout.scale, tint: .orange))
-            .fixedSize()
             Button("今天") { selected = today }
-                .buttonStyle(ScaledStatisticsButtonStyle(scale: layout.scale))
+                .buttonStyle(TactileActionButtonStyle(variant: .secondary, scale: layout.scale))
                 .disabled(selectedDay == todayDay)
                 .fixedSize()
-            Button { revision += 1 } label: { Label("刷新", systemImage: "arrow.clockwise") }
-                .buttonStyle(ScaledStatisticsButtonStyle(scale: layout.scale))
+            Button { refreshMonth() } label: { Label("刷新", systemImage: "arrow.clockwise") }
+                .buttonStyle(TactileActionButtonStyle(variant: .secondary, scale: layout.scale))
                 .disabled(loading).keyboardShortcut("r")
                 .fixedSize()
         }
@@ -354,6 +353,7 @@ struct StatisticsPanel: View {
         _ title: String,
         _ values: [Int],
         caption: String,
+        coverage: String,
         symbol: String,
         color: Color,
         layout: LayoutMetrics
@@ -377,14 +377,22 @@ struct StatisticsPanel: View {
                     .monospacedDigit()
                     .lineLimit(1)
                     .help(caption)
+                Text(coverage)
+                    .font(.system(size: layout.px(10.5)))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
             Spacer(minLength: layout.px(4))
+            let iconShape = RoundedRectangle(cornerRadius: layout.px(11), style: .continuous)
             Image(systemName: symbol)
-                .font(.system(size: layout.px(18)))
+                .font(.system(size: layout.px(18), weight: .semibold))
                 .foregroundStyle(color)
                 .frame(width: layout.px(38), height: layout.px(38))
-                .background(color.opacity(0.12), in: Circle())
-        }.statisticsCard(padding: layout.px(14), radius: layout.px(14))
+                .background { iconShape.fill(color.opacity(dark ? 0.16 : 0.11)) }
+                .overlay { iconShape.strokeBorder(color.opacity(0.24), lineWidth: 0.75) }
+        }
+        .padding(layout.px(14))
+        .bentoCard(cornerRadius: layout.px(15), tint: color)
     }
 
     private func calendarView(layout: LayoutMetrics) -> some View {
@@ -395,23 +403,23 @@ struct StatisticsPanel: View {
         return VStack(spacing: layout.px(10)) {
             HStack(spacing: layout.px(10)) {
                 Button { move(-1) } label: { Image(systemName: "chevron.left") }
-                    .buttonStyle(ScaledStatisticsButtonStyle(scale: layout.scale, iconOnly: true))
+                    .buttonStyle(TactileActionButtonStyle(variant: .secondary, scale: layout.scale, iconOnly: true))
                     .help("上个月").keyboardShortcut("[", modifiers: .command)
                     .fixedSize()
                 Text(StatisticsFormat.monthTitle(for: page.first))
-                    .font(.system(size: layout.px(17), weight: .semibold))
+                    .font(.system(size: layout.px(17), weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .fixedSize()
                 Button { move(1) } label: { Image(systemName: "chevron.right") }
-                    .buttonStyle(ScaledStatisticsButtonStyle(scale: layout.scale, iconOnly: true))
+                    .buttonStyle(TactileActionButtonStyle(variant: .secondary, scale: layout.scale, iconOnly: true))
                     .disabled(page.first >= StatisticsMonth(containing: today).first)
                     .help("下个月").keyboardShortcut("]", modifiers: .command)
                     .fixedSize()
                 Spacer()
                 HStack(spacing: layout.px(10)) {
-                    legend("完整", .green, layout: layout)
-                    legend("在岗", accent, layout: layout)
-                    legend("异常", .orange, layout: layout)
+                    legend("完整", palette.success, layout: layout)
+                    legend("在岗", palette.brandPrimary, layout: layout)
+                    legend("异常", palette.warning, layout: layout)
                 }
                 .fixedSize()
             }
@@ -429,6 +437,7 @@ struct StatisticsPanel: View {
                     let rowDays = rowDates.map(WorkClock.day)
                     let isSelectedRow = rowDays.contains(selectedDay)
                     let isRowLoading = rowDays.first.map { loadingWeeks.contains($0) } ?? false
+                    let rowShape = RoundedRectangle(cornerRadius: layout.px(11), style: .continuous)
                     HStack(spacing: layout.px(5)) {
                         ForEach(0..<7, id: \.self) { col in
                             let date = rowDates[col]
@@ -443,16 +452,23 @@ struct StatisticsPanel: View {
                         }
                     }
                     .padding(layout.px(3))
-                    .background(
-                        isSelectedRow ? accent.opacity(scheme == .dark ? 0.14 : 0.065) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: layout.px(11))
-                    )
+                    .background {
+                        if isSelectedRow {
+                            rowShape.fill(palette.brandPrimary.opacity(dark ? 0.14 : 0.075))
+                        }
+                    }
+                    .overlay {
+                        if isSelectedRow {
+                            rowShape.strokeBorder(palette.brandPrimary.opacity(dark ? 0.24 : 0.14), lineWidth: 0.5)
+                        }
+                    }
                     .frame(maxHeight: .infinity)
                 }
             }
         }
+        .padding(layout.px(14))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .statisticsCard(padding: layout.px(14), radius: layout.px(14))
+        .bentoCard(cornerRadius: layout.px(16))
     }
 
     private func legend(_ title: String, _ color: Color, layout: LayoutMetrics) -> some View {
@@ -479,9 +495,9 @@ struct StatisticsPanel: View {
         let hovered = hoveredDay == day && !isFuture
 
         let dotColor: Color? = {
-            if issue { return active ? Color(red: 1.0, green: 0.82, blue: 0.4) : .orange }
-            if item?.work != nil { return active ? Color(red: 0.55, green: 0.96, blue: 0.68) : .green }
-            if inProgress { return active ? .white.opacity(0.9) : accent }
+            if issue { return active ? Color(hex: 0xFDE047) : palette.warning }
+            if item?.work != nil { return active ? Color(hex: 0x6EE7B7) : palette.success }
+            if inProgress { return active ? .white.opacity(0.92) : palette.brandPrimary }
             return nil
         }()
 
@@ -494,12 +510,11 @@ struct StatisticsPanel: View {
             return " "
         }()
 
-        let cellBackground: Color = {
-            if active { return accent }
-            if hovered { return accent.opacity(scheme == .dark ? 0.24 : 0.12) }
-            if isFuture { return Color.secondary.opacity(0.025) }
-            if !inMonth { return Color.secondary.opacity(0.03) }
-            return Color.secondary.opacity(0.065)
+        let cellShape = RoundedRectangle(cornerRadius: layout.px(10), style: .continuous)
+        let nonActiveFill: Color = {
+            if hovered { return palette.brandPrimary.opacity(dark ? 0.22 : 0.11) }
+            if isFuture || !inMonth { return palette.pillFill.opacity(0.45) }
+            return palette.pillFill
         }()
 
         return Button { selected = date } label: {
@@ -515,21 +530,43 @@ struct StatisticsPanel: View {
                     .minimumScaleFactor(0.88)
                     .foregroundStyle(
                         active ? Color.white.opacity(0.92)
-                        : issue ? Color.orange
-                        : inProgress ? accent
+                        : issue ? palette.warning
+                        : inProgress ? brandTextColor
                         : Color.secondary
                     )
             }
             .foregroundStyle(
                 active ? Color.white
-                : isToday ? accent
+                : isToday ? brandTextColor
                 : isWeekend ? Color.primary.opacity(0.68)
                 : Color.primary
             )
             .padding(.horizontal, layout.px(3))
             .padding(.vertical, layout.px(4))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(cellBackground, in: RoundedRectangle(cornerRadius: layout.px(9)))
+            .background {
+                if active {
+                    ZStack {
+                        cellShape.fill(
+                            LinearGradient(
+                                colors: [palette.brandPrimary, palette.brandSecondary],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        cellShape.fill(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.18), .clear],
+                                startPoint: .top,
+                                endPoint: .center
+                            )
+                        )
+                    }
+                    .shadow(color: palette.brandPrimary.opacity(dark ? 0.34 : 0.24), radius: 6, x: 0, y: 2)
+                } else {
+                    cellShape.fill(nonActiveFill)
+                }
+            }
             .overlay(alignment: .topTrailing) {
                 if let dotColor {
                     Circle()
@@ -539,12 +576,15 @@ struct StatisticsPanel: View {
                 }
             }
             .overlay {
-                if isToday && !active {
-                    RoundedRectangle(cornerRadius: layout.px(9))
-                        .stroke(accent, lineWidth: max(1.5, layout.px(1.5)))
+                if active {
+                    cellShape.strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75)
+                } else if isToday {
+                    cellShape.strokeBorder(palette.brandPrimary, lineWidth: max(1.5, layout.px(1.5)))
+                } else if inMonth && !isFuture {
+                    cellShape.strokeBorder(palette.pillBorder, lineWidth: 0.5)
                 }
             }
-            .contentShape(Rectangle())
+            .contentShape(cellShape)
         }
         .buttonStyle(.plain)
         .disabled(isFuture)
@@ -559,41 +599,39 @@ struct StatisticsPanel: View {
         let row = rows[day]
         let hasIssue = row?.issues.isEmpty == false
         let statusText = row?.status ?? (loading ? "同步中" : error == nil ? "无记录" : "待确认")
+        let detailTint: Color? = hasIssue ? palette.warning : (row?.work != nil ? palette.success : nil)
+        let statusColor: Color = hasIssue
+            ? palette.warning
+            : row?.work != nil ? palette.success
+            : row?.status == "待补全" ? palette.brandPrimary
+            : Color.secondary
 
         return VStack(spacing: layout.px(11)) {
             HStack(alignment: .center, spacing: layout.px(8)) {
                 Text(StatisticsFormat.detailDateTitle(for: selected, relativeTo: today))
-                    .font(.system(size: layout.px(15.5), weight: .semibold))
+                    .font(.system(size: layout.px(15.5), weight: .semibold, design: .rounded))
                     .lineLimit(1)
                 Spacer()
                 Text(statusText)
-                    .font(.system(size: layout.px(12), weight: .medium))
-                    .foregroundStyle(
-                        hasIssue ? Color.orange
-                        : row?.work != nil ? Color.green
-                        : row?.status == "待补全" ? accent
-                        : Color.secondary
-                    )
+                    .font(.system(size: layout.px(12), weight: .semibold))
+                    .foregroundStyle(statusColor)
                     .padding(.horizontal, layout.px(9))
                     .padding(.vertical, layout.px(3))
-                    .background(
-                        (hasIssue ? Color.orange
-                         : row?.work != nil ? Color.green
-                         : row?.status == "待补全" ? accent
-                         : Color.secondary).opacity(0.12),
-                        in: Capsule()
-                    )
+                    .background { Capsule().fill(statusColor.opacity(dark ? 0.16 : 0.10)) }
+                    .overlay { Capsule().strokeBorder(statusColor.opacity(0.28), lineWidth: 0.6) }
                     .lineLimit(1)
                     .fixedSize()
             }
             HStack(alignment: .top, spacing: layout.px(12)) {
-                clockTimeField("上班打卡", date: row?.start, nextDay: false, layout: layout)
-                clockTimeField("下班打卡", date: row?.end, nextDay: row?.endNextDay == true, layout: layout)
+                clockTimeField("上班打卡", symbol: "sunrise.fill", iconTint: palette.startPunchAccent, date: row?.start, nextDay: false, layout: layout)
+                clockTimeField("下班打卡", symbol: "sunset.fill", iconTint: palette.endPunchAccent, date: row?.end, nextDay: row?.endNextDay == true, layout: layout)
             }
-            Divider()
+            Rectangle()
+                .fill(palette.divider)
+                .frame(height: 0.5)
             HStack(alignment: .top, spacing: layout.px(12)) {
                 durationField("工作时长", seconds: row?.work, layout: layout)
-                durationField("加班时长", seconds: row?.overtime, layout: layout)
+                durationField("打卡加班估算", seconds: row?.overtime, layout: layout)
             }
             if row?.work != nil {
                 HStack(spacing: layout.px(5)) {
@@ -610,23 +648,33 @@ struct StatisticsPanel: View {
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if let overtime = row?.overtime, overtime > 0 {
-                Button {
-                    openOvertime(day, days)
-                } label: {
-                    Label("申请当日加班", systemImage: "moon.stars.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(ScaledStatisticsButtonStyle(scale: layout.scale, tint: .orange))
-            }
-        }.statisticsCard(padding: layout.px(14), radius: layout.px(14))
+        }
+        .padding(layout.px(14))
+        .bentoCard(cornerRadius: layout.px(15), tint: detailTint)
     }
 
-    private func clockTimeField(_ name: String, date: Date?, nextDay: Bool, layout: LayoutMetrics) -> some View {
+    private func clockTimeField(
+        _ name: String,
+        symbol: String,
+        iconTint: Color,
+        date: Date?,
+        nextDay: Bool,
+        layout: LayoutMetrics
+    ) -> some View {
         VStack(alignment: .leading, spacing: layout.px(4)) {
-            Text(name)
-                .font(.system(size: layout.px(12.5)))
-                .foregroundStyle(.secondary)
+            HStack(spacing: layout.px(5)) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: layout.px(5), style: .continuous)
+                        .fill(iconTint.opacity(dark ? 0.18 : 0.12))
+                    Image(systemName: symbol)
+                        .font(.system(size: layout.px(9.5), weight: .semibold))
+                        .foregroundStyle(iconTint)
+                }
+                .frame(width: layout.px(18), height: layout.px(18))
+                Text(name)
+                    .font(.system(size: layout.px(12.5), weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
             HStack(alignment: .firstTextBaseline, spacing: layout.px(5)) {
                 clockTimeText(date, layout: layout)
                     .lineLimit(1)
@@ -634,11 +682,12 @@ struct StatisticsPanel: View {
                     .textSelection(.enabled)
                 if nextDay && date != nil {
                     Text("次日")
-                        .font(.system(size: layout.px(10.5), weight: .medium))
-                        .foregroundStyle(accent)
+                        .font(.system(size: layout.px(10.5), weight: .semibold))
+                        .foregroundStyle(brandTextColor)
                         .padding(.horizontal, layout.px(5.5))
                         .padding(.vertical, layout.px(2))
-                        .background(accent.opacity(0.12), in: Capsule())
+                        .background { Capsule().fill(palette.brandPrimary.opacity(dark ? 0.18 : 0.12)) }
+                        .overlay { Capsule().strokeBorder(palette.brandPrimary.opacity(0.28), lineWidth: 0.5) }
                         .fixedSize()
                 }
             }
@@ -680,6 +729,7 @@ struct StatisticsPanel: View {
                         ForEach(flagged.reversed(), id: \.day) { item in
                             let isSelected = selectedDay == item.day
                             let isHovered = hoveredAnomaly == item.day
+                            let rowShape = RoundedRectangle(cornerRadius: layout.px(8), style: .continuous)
                             Button {
                                 if let date = WorkClock.date("00:00", on: item.day) { selected = date }
                             } label: {
@@ -692,20 +742,27 @@ struct StatisticsPanel: View {
                                         .foregroundStyle(.secondary)
                                     Spacer()
                                     Text(item.status)
-                                        .font(.system(size: layout.px(13)))
-                                        .foregroundStyle(.orange)
+                                        .font(.system(size: layout.px(13), weight: .medium))
+                                        .foregroundStyle(palette.warning)
                                         .lineLimit(1)
                                     Image(systemName: "chevron.right")
                                         .font(.system(size: layout.px(11.5)))
                                         .foregroundStyle(.secondary)
-                                }.padding(layout.px(9))
-                                    .background(
-                                        isSelected ? accent.opacity(0.14)
-                                        : isHovered ? accent.opacity(0.07)
-                                        : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: layout.px(7))
+                                }
+                                .padding(layout.px(9))
+                                .background {
+                                    rowShape.fill(
+                                        isSelected ? palette.brandPrimary.opacity(dark ? 0.18 : 0.11)
+                                        : isHovered ? palette.brandPrimary.opacity(dark ? 0.10 : 0.06)
+                                        : Color.clear
                                     )
-                                    .contentShape(Rectangle())
+                                }
+                                .overlay {
+                                    if isSelected {
+                                        rowShape.strokeBorder(palette.brandPrimary.opacity(0.28), lineWidth: 0.75)
+                                    }
+                                }
+                                .contentShape(rowShape)
                             }
                             .buttonStyle(.plain)
                             .onHover { inside in hoveredAnomaly = inside ? item.day : (hoveredAnomaly == item.day ? nil : hoveredAnomaly) }
@@ -714,54 +771,15 @@ struct StatisticsPanel: View {
                 }
             }
         }
+        .padding(layout.px(14))
         .frame(minHeight: layout.px(140), maxHeight: .infinity, alignment: .top)
-        .statisticsCard(padding: layout.px(14), radius: layout.px(14))
-    }
-}
-
-private struct ScaledStatisticsButtonStyle: ButtonStyle {
-    let scale: CGFloat
-    var iconOnly = false
-    var tint: Color? = nil
-
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.colorScheme) private var scheme
-    @State private var hovered = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        let baseFill: Color = if let tint {
-            tint.opacity(hovered ? 0.24 : 0.14)
-        } else {
-            Color.primary.opacity(scheme == .dark ? (hovered ? 0.14 : 0.09) : (hovered ? 0.09 : 0.055))
-        }
-        let strokeColor: Color = if let tint {
-            tint.opacity(0.28)
-        } else {
-            Color.primary.opacity(scheme == .dark ? 0.14 : 0.08)
-        }
-        return configuration.label
-            .font(.system(size: 13 * scale, weight: .medium))
-            .foregroundStyle(tint ?? Color.primary)
-            .padding(.horizontal, iconOnly ? 0 : 12 * scale)
-            .padding(.vertical, iconOnly ? 0 : 6 * scale)
-            .frame(
-                width: iconOnly ? 30 * scale : nil,
-                height: iconOnly ? 28 * scale : nil
-            )
-            .background(baseFill, in: RoundedRectangle(cornerRadius: 8 * scale))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8 * scale)
-                    .stroke(strokeColor, lineWidth: 1)
-            }
-            .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.72 : 1.0)
-            .contentShape(RoundedRectangle(cornerRadius: 8 * scale))
-            .onHover { hovered = $0 }
+        .bentoCard(cornerRadius: layout.px(15))
     }
 }
 
 private struct LayoutMetrics {
     static let baseWidth: CGFloat = 960
-    static let baseHeight: CGFloat = 680
+    static let baseHeight: CGFloat = 660
 
     let scale: CGFloat
     let sidebarWidth: CGFloat
@@ -771,8 +789,8 @@ private struct LayoutMetrics {
         let height = max(size.height, Self.baseHeight)
         let s = min(max(min(width / Self.baseWidth, height / Self.baseHeight), 1.0), 2.0)
         scale = s
-        let outerPad = 16 * s
-        let gap = 12 * s
+        let outerPad = 14 * s
+        let gap = 10 * s
         let available = max(0, width - outerPad * 2 - gap)
         let minSidebar = 320 * s
         let maxSidebar = max(minSidebar, available - 580 * s)
@@ -780,12 +798,4 @@ private struct LayoutMetrics {
     }
 
     func px(_ base: CGFloat) -> CGFloat { base * scale }
-}
-
-private extension View {
-    func statisticsCard(padding cardPadding: CGFloat = 14, radius: CGFloat = 14) -> some View {
-        padding(cardPadding)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: radius))
-            .overlay { RoundedRectangle(cornerRadius: radius).stroke(Color.primary.opacity(0.07)) }
-    }
 }

@@ -284,6 +284,7 @@ def windows_installers(work, assets, repo, tag, run_id, head):
     command("gh", "run", "watch", run_id, "--repo", repo, "--exit-status")
     artifacts = api(f"{endpoint}/artifacts")["artifacts"]
     installers = []
+    manifests = []
     for edition in EDITIONS:
         name = f"DingTick-{tag}-windows-x64-{edition}-setup.exe"
         installer = assets / name
@@ -302,13 +303,27 @@ def windows_installers(work, assets, repo, tag, run_id, head):
         if f"sha256:{sha256(archive)}" != artifact["digest"]:
             raise RuntimeError(f"GitHub's SHA256 differs for {artifact['name']}")
         with zipfile.ZipFile(archive) as package:
-            if package.namelist() != [name]:
+            signature = name + ".sig"
+            if sorted(package.namelist()) not in ([name], [name, signature]):
                 raise RuntimeError(f"Unexpected files in {artifact['name']}")
             staged = installer.with_suffix(".part")
             with package.open(name) as source, staged.open("wb") as destination:
                 shutil.copyfileobj(source, destination)
             staged.replace(installer)
-    return installers
+            if signature in package.namelist():
+                manifest = assets / f"windows-x64-{edition}.json"
+                metadata = {
+                    "version": tag[1:],
+                    "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                    "signature": package.read(signature).decode("ascii").strip(),
+                }
+                if not metadata["signature"]:
+                    raise RuntimeError(f"Empty updater signature for {name}")
+                manifest.write_text(json.dumps(metadata, indent=2) + "\n")
+                manifests.append(manifest)
+    if manifests and len(manifests) != len(EDITIONS):
+        raise RuntimeError("Windows updater signatures must cover both editions")
+    return installers + manifests
 
 
 def publish(repo, tag, head, dws_tag, files, draft):

@@ -6,6 +6,14 @@ public struct StatisticsDay: Sendable {
     public let end: Date?
     public let endNextDay: Bool
     public let overtimeStart: Date?
+    public let isRestDay: Bool?
+    public let cached: Bool
+
+    public var observedOvertimeStart: Date? {
+        guard let start else { return nil }
+        if isRestDay == true { return start }
+        return overtimeStart.map { max(start, $0) }
+    }
     public let work: Int?
     public let overtime: Int?
     public let breakDeducted: Int?
@@ -21,6 +29,12 @@ public struct StatisticsDay: Sendable {
         let confirmed = snapshot.target.flatMap { $0.source == .reference ? nil : $0.time }
         let baselineEnd = confirmed ?? plannedEnd
         overtimeStart = baselineEnd
+        self.cached = cached
+        switch snapshot.schedule {
+        case .rest: isRestDay = true
+        case .work: isRestDay = false
+        case .pending: isRestDay = plannedEnd == nil ? nil : false
+        }
         var problems = flags
         if let a, let b, b > a {
             problems.removeAll { $0 == "缺卡" }
@@ -40,7 +54,8 @@ public struct StatisticsDay: Sendable {
                 breakDeducted = nil
             }
             work = Int(seconds)
-            overtime = baselineEnd.map { max(0, Int(b.timeIntervalSince(max(a, $0)))) }
+            overtime = (snapshot.schedule == .rest ? a : baselineEnd.map { max(a, $0) })
+                .map { max(0, Int(b.timeIntervalSince($0))) }
         } else {
             work = nil
             overtime = nil

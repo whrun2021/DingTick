@@ -104,6 +104,7 @@ pub struct OverlayDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PunchRecordDto {
+    pub recorded_at_ms: Option<i64>,
     pub status_text: String,
     pub detail_text: Option<String>,
     pub is_recorded: bool,
@@ -766,6 +767,7 @@ impl AppState {
             let detail_text = punch_detail(kind);
             if let Some(t) = snap.and_then(|s| s.punches.get(&kind).copied()) {
                 return PunchRecordDto {
+                    recorded_at_ms: Some(t),
                     status_text: clock::clock_time(t),
                     detail_text,
                     is_recorded: true,
@@ -775,6 +777,7 @@ impl AppState {
             let checked = snap.and_then(|s| s.punches_checked_at_ms).is_some();
             if !checked {
                 return PunchRecordDto {
+                    recorded_at_ms: None,
                     status_text: "待同步".to_string(),
                     detail_text,
                     is_recorded: false,
@@ -782,6 +785,7 @@ impl AppState {
                 };
             }
             PunchRecordDto {
+                recorded_at_ms: None,
                 status_text: if self.punch_issue.is_none() {
                     "未打卡"
                 } else {

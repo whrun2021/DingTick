@@ -61,6 +61,7 @@ export function FloatingPill({ state, onTogglePanel }: FloatingPillProps) {
   const palette = getSkinPalette(state.skin);
   const phase = getPhaseStyle(state.timer, state.skin);
   const label = state.timer.timeText ?? state.timer.title;
+  const isTimerText = state.timer.timeText !== null;
 
   return (
     <div
@@ -86,7 +87,11 @@ export function FloatingPill({ state, onTogglePanel }: FloatingPillProps) {
         aria-label={`叮刻，${state.timer.accessibilityText}`}
       >
         <PhaseGlyph timer={state.timer} size={13} style={{ color: phase.accent }} />
-        <span className="text-[12.5px] font-semibold tabular-nums tracking-tight whitespace-nowrap">
+        <span
+          className={`text-[12.5px] font-semibold tracking-tight whitespace-nowrap ${
+            isTimerText ? "font-timer-mono" : "tabular-nums"
+          }`}
+        >
           {label}
         </span>
       </button>

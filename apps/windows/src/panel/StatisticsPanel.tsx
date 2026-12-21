@@ -10,15 +10,28 @@ import {
   Info,
   MoonStar,
   RefreshCw,
+  Sunrise,
+  Sunset,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { isTauriRuntime, openOvertime } from "../bridge/client";
+import { isTauriRuntime } from "../bridge/client";
+import {
+  BRAND_ICON_STYLE,
+  BTN_SECONDARY,
+  BTN_WARNING,
+  DESKTOP_COLORS,
+  DESKTOP_PALETTE,
+  SELECTED_PILL_STYLE,
+  glassCardStyle,
+  statusPillStyle,
+} from "../skins/desktopTheme";
 
 interface Day {
   day: string;
   start: string | null;
   end: string | null;
   endNextDay?: boolean;
+  restDay?: boolean;
   work: number | null;
   overtime: number | null;
   breakDeducted?: number | null;
@@ -29,8 +42,9 @@ interface Day {
 interface Props {
   accountId: string;
   today: string;
-  accountLabel: string;
   liveSyncKey?: string;
+  active: boolean;
+  selectedMonthRef: { current: string };
 }
 
 // Use UTC arithmetic on Beijing date keys so the computer's local timezone cannot shift a day.
@@ -134,7 +148,7 @@ function totalSeconds(values: number[]): number | null {
 function averageCaption(values: number[]): string {
   if (!values.length) return "暂无完整记录";
   const avg = Math.floor(values.reduce((a, b) => a + b, 0) / values.length);
-  return `出勤 ${values.length} 天 · 日均 ${inlineDuration(avg)}`;
+  return `完整打卡 ${values.length} 天 · 日均 ${inlineDuration(avg)}`;
 }
 
 function overtimeCaption(values: number[], isCurrentMonth: boolean): string {
@@ -173,7 +187,7 @@ function DurationDisplay({
         >
           <span className="font-semibold" style={{ fontSize: sc(numberPx) }}>{seg.value}</span>
           <span
-            className="font-medium text-slate-500 dark:text-slate-400"
+            className="font-medium text-slate-400/80"
             style={{ fontSize: sc(unitPx), marginLeft: sc(2) }}
           >
             {seg.unit}
@@ -208,15 +222,19 @@ function ClockTimeDisplay({
       <span className="inline-flex items-baseline tabular-nums select-text">
         <span className="font-semibold" style={{ fontSize: sc(numberPx) }}>{parts.hm}</span>
         {parts.sec && (
-          <span className="font-normal text-slate-500 dark:text-slate-400" style={{ fontSize: sc(secPx) }}>
+          <span className="font-normal text-slate-400/80" style={{ fontSize: sc(secPx) }}>
             {parts.sec}
           </span>
         )}
       </span>
       {nextDay && (
         <span
-          className="shrink-0 rounded-full font-medium leading-none bg-indigo-500/12 text-indigo-600 dark:text-indigo-400"
-          style={{ fontSize: sc(10.5), padding: `${sc(2)} ${sc(5.5)}` }}
+          className="shrink-0 rounded-full font-semibold leading-none"
+          style={{
+            ...statusPillStyle(DESKTOP_COLORS.brandBright),
+            fontSize: sc(10.5),
+            padding: `${sc(2)} ${sc(5.5)}`,
+          }}
         >
           次日
         </span>
@@ -250,14 +268,13 @@ async function readDays(accountId: string, start: string | null, today: string):
     });
 }
 
-export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }: Props) {
+export function StatisticsPanel({ accountId, today, liveSyncKey, active, selectedMonthRef }: Props) {
   const [selected, select] = useState(today);
   const [rows, setRows] = useState<Record<string, Day>>({});
   const [loading, setLoading] = useState(true);
   const [loadingWeeks, setLoadingWeeks] = useState<Set<string>>(() => new Set());
-  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
-  const [error, setError] = useState("");
-  const [failedWeeks, setFailedWeeks] = useState(0);
+  const [failures, setFailures] = useState<Record<string, string>>({});
+  const [retry, retryMissing] = useState(0);
   const [revision, refresh] = useState(0);
   const viewportRef = useRef<HTMLDivElement>(null);
 
@@ -287,6 +304,7 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
   }, []);
 
   const month = selected.slice(0, 7);
+  selectedMonthRef.current = month;
   const todayMonth = today.slice(0, 7);
   const first = month + "-01";
   const [year, number] = month.split("-").map(Number);
@@ -301,6 +319,13 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
   );
 
   const days = dates.map(day => rows[day]).filter(Boolean);
+  const weeks = gridWeeks.map(group => group[0]).filter(w => w <= today);
+  const missingWeeks = weeks.filter(w => failures[w]);
+  const failedWeeks = missingWeeks.length;
+  const error = failures[missingWeeks[0]];
+  const synced = weeks.filter(w => fetchedWeeksRef.current.has(w)).length;
+  const cached = days.filter(d => !fetchedWeeksRef.current.has(monday(d.day)));
+  const gross = days.filter(d => d.work != null && d.breakDeducted == null);
   const selectedMonday = monday(selected);
   const isCurrentWeek = selectedMonday === monday(today);
   const isCurrentMonth = month === todayMonth;
@@ -310,6 +335,7 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
 
   // Keyboard shortcut: Ctrl+R / Cmd+R to refresh
   useEffect(() => {
+    if (!active) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "r") {
         event.preventDefault();
@@ -318,7 +344,7 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [loading]);
+  }, [active, loading]);
 
   // Sync live punch/schedule updates for today without triggering a full reload
   useEffect(() => {
@@ -351,6 +377,7 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
     const forceRefresh = revision !== loadedRevisionRef.current;
     if (forceRefresh) {
       fetchedWeeksRef.current.clear();
+      setFailures({});
       loadedRevisionRef.current = revision;
     }
 
@@ -372,16 +399,11 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
         }
       }
 
-      const weeks: string[] = [];
-      for (let day = monday(first); day <= last && day <= today; day = shift(day, 7)) {
-        weeks.push(day);
-      }
       const pending = weeks.filter(w => forceRefresh || !fetchedWeeksRef.current.has(w));
       if (!pending.length) {
         if (!cancelled) {
           setLoading(false);
           setLoadingWeeks(new Set());
-          setProgress(null);
         }
         return;
       }
@@ -393,13 +415,10 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
       ];
 
       setLoading(true);
-      setError("");
-      setFailedWeeks(0);
+      setFailures(prev => Object.fromEntries(Object.entries(prev).filter(([w]) => !pending.includes(w))));
       setLoadingWeeks(new Set(ordered));
-      setProgress({ done: 0, total: ordered.length });
 
       let cursor = 0;
-      let completed = 0;
       const concurrency = Math.min(3, ordered.length);
 
       async function worker() {
@@ -417,13 +436,10 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
             }));
           } catch (err) {
             if (!cancelled) {
-              setFailedWeeks(c => c + 1);
-              setError(prev => prev || String(err));
+              setFailures(prev => ({ ...prev, [start]: String(err) || "同步失败" }));
             }
           } finally {
             if (!cancelled) {
-              completed += 1;
-              setProgress({ done: completed, total: ordered.length });
               setLoadingWeeks(prev => {
                 const next = new Set(prev);
                 next.delete(start);
@@ -438,13 +454,12 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
       if (!cancelled) {
         setLoading(false);
         setLoadingWeeks(new Set());
-        setProgress(null);
       }
     }
 
     void load();
     return () => { cancelled = true; };
-  }, [first, last, accountId, today, revision]);
+  }, [first, last, accountId, today, revision, retry]);
 
   function move(delta: number) {
     const max = new Date(Date.UTC(year, number + delta, 0)).getUTCDate();
@@ -462,78 +477,89 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
       seconds: totalSeconds(weekWorks),
       caption: averageCaption(weekWorks),
       icon: Clock,
-      tone: "bg-indigo-500/10 text-indigo-500",
+      tint: DESKTOP_COLORS.brandPrimary,
     },
     {
       label: isCurrentMonth ? "本月工时" : `${monthNumberPrefix(number)}工时`,
       seconds: totalSeconds(monthWorks),
       caption: averageCaption(monthWorks),
       icon: CalendarDays,
-      tone: "bg-teal-500/10 text-teal-500",
+      tint: DESKTOP_COLORS.teal,
     },
     {
-      label: isCurrentMonth ? "本月加班" : `${monthNumberPrefix(number)}加班`,
+      label: (isCurrentMonth ? "本月" : monthNumberPrefix(number)) + "加班估算",
       seconds: totalSeconds(monthOvertimes),
       caption: overtimeCaption(monthOvertimes, isCurrentMonth),
       icon: MoonStar,
-      tone: "bg-orange-500/10 text-orange-500",
+      tint: DESKTOP_PALETTE.overtime,
     },
   ];
 
-  const cardClass = "bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-700";
-  const cardStyle = { padding: sc(14), borderRadius: sc(14) };
-  const muted = "text-slate-500 dark:text-slate-400";
-  const buttonClass = "shrink-0 whitespace-nowrap cursor-pointer font-medium bg-slate-200/80 dark:bg-slate-800 hover:brightness-95 disabled:opacity-40 disabled:cursor-default transition-all";
-  const buttonStyle = { fontSize: sc(13), padding: `${sc(6)} ${sc(12)}`, borderRadius: sc(8) };
+  const cardStyle = { padding: sc(14), borderRadius: sc(15) };
+  const secondaryText = "text-slate-300/75";
+  const muted = "text-slate-400/75";
+  const buttonStyle = { fontSize: sc(12.5), padding: `${sc(5)} ${sc(11)}`, borderRadius: sc(8) };
   const navButtonStyle = { width: sc(30), height: sc(28), borderRadius: sc(8) };
 
   const currentHasIssue = !!current?.issues.length;
   const currentInProgress = !currentHasIssue && current?.work == null && current?.status === "待补全";
   const currentStatusText = current?.status ?? (loading ? "同步中" : error ? "待确认" : "无记录");
-  const currentBadgeTone = currentHasIssue
-    ? "bg-orange-500/12 text-orange-600 dark:text-orange-400"
+  const currentBadgeColor = currentHasIssue
+    ? DESKTOP_PALETTE.warning
     : current?.work != null
-      ? "bg-green-500/12 text-green-600 dark:text-green-400"
+      ? DESKTOP_PALETTE.success
       : currentInProgress
-        ? "bg-indigo-500/12 text-indigo-600 dark:text-indigo-400"
-        : "bg-slate-500/10 text-slate-500 dark:text-slate-400";
+        ? DESKTOP_COLORS.brandBright
+        : "#94A3B8";
+  const detailTint = currentHasIssue
+    ? DESKTOP_PALETTE.warning
+    : current?.work != null
+      ? DESKTOP_PALETTE.success
+      : undefined;
 
   return (
     <div
       ref={viewportRef}
-      className="h-screen w-screen overflow-auto bg-[#f3f5fa] dark:bg-slate-950 text-slate-800 dark:text-slate-100 tabular-nums"
+      className="h-full w-full overflow-auto bg-transparent text-[#F8FAFC] tabular-nums"
       style={{ fontSize: sc(13) }}
     >
       <main
         className="min-h-[680px] h-full min-w-[960px] w-full flex flex-col"
-        style={{ padding: sc(16), gap: sc(12) }}
+        style={{ padding: `${sc(10)} ${sc(14)} ${sc(12)}`, gap: sc(10) }}
       >
-        <header className="flex items-center shrink-0" style={{ gap: sc(12) }}>
+        <header className="flex items-center shrink-0" style={{ gap: sc(10) }}>
           <span
-            className="shrink-0 grid place-items-center bg-linear-to-br from-indigo-400 to-indigo-600 text-white"
-            style={{ width: sc(38), height: sc(38), borderRadius: sc(11) }}
+            className="shrink-0 grid place-items-center text-white"
+            style={{ ...BRAND_ICON_STYLE, width: sc(28), height: sc(28), borderRadius: sc(8) }}
           >
-            <ChartColumn style={{ width: sc(19), height: sc(19) }} />
+            <ChartColumn style={{ width: sc(14), height: sc(14) }} />
           </span>
-          <div className="min-w-0 flex-1">
-            <h1 className="font-bold leading-tight" style={{ fontSize: sc(20) }}>考勤统计</h1>
-            <p className={muted + " truncate"} style={{ fontSize: sc(12.5), marginTop: sc(2) }}>{accountLabel}</p>
+          <h1 className="min-w-0 flex-1 font-bold leading-tight text-[#F8FAFC] truncate" style={{ fontSize: sc(17) }}>
+            考勤统计
+          </h1>
+          <div className={muted + " flex shrink-0 flex-col items-end"} style={{ fontSize: sc(12) }}>
+            <span role="status">{loading ? "同步中" : "已同步"} {synced}/{weeks.length} 周</span>
+            <div className="flex gap-2">
+              <button
+                className="enabled:underline enabled:cursor-pointer enabled:hover:text-[#F8FAFC] disabled:opacity-60"
+                disabled={!gross.length}
+                title="定位未扣休息的首日"
+                onClick={() => select(gross[0].day)}
+              >
+                未扣休息 {gross.length} 天
+              </button>
+              <button
+                className="enabled:underline enabled:cursor-pointer enabled:hover:text-[#F8FAFC] disabled:opacity-60"
+                disabled={!cached.length}
+                title="定位缓存记录"
+                onClick={() => select(cached[0].day)}
+              >
+                缓存 {cached.length} 天
+              </button>
+            </div>
           </div>
-          {loading && progress && progress.total > 1 && (
-            <span className={muted + " shrink-0 whitespace-nowrap"} style={{ fontSize: sc(12) }}>
-              同步中 {progress.done}/{progress.total}
-            </span>
-          )}
           <button
-            className="shrink-0 whitespace-nowrap cursor-pointer font-medium bg-orange-500/15 text-orange-600 dark:text-orange-400 hover:bg-orange-500/25 transition-all flex items-center"
-            style={{ ...buttonStyle, gap: sc(5) }}
-            onClick={() => void openOvertime(month)}
-          >
-            <MoonStar style={{ width: sc(13.5), height: sc(13.5) }} />
-            加班申请
-          </button>
-          <button
-            className={buttonClass}
+            className={BTN_SECONDARY}
             style={buttonStyle}
             disabled={selected === today}
             onClick={() => select(today)}
@@ -541,7 +567,7 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
             今天
           </button>
           <button
-            className={buttonClass + " flex items-center"}
+            className={BTN_SECONDARY + " flex items-center"}
             style={{ ...buttonStyle, gap: sc(6) }}
             disabled={loading}
             onClick={() => refresh(v => v + 1)}
@@ -551,14 +577,14 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
         </header>
 
         <section className="grid grid-cols-3 shrink-0" style={{ gap: sc(12) }}>
-          {metrics.map(({ label, seconds, caption, icon: Icon, tone }) => (
+          {metrics.map(({ label, seconds, caption, icon: Icon, tint }) => (
             <div
               key={label}
-              className={cardClass + " flex items-center justify-between"}
-              style={{ ...cardStyle, gap: sc(10) }}
+              className="flex items-center justify-between"
+              style={{ ...glassCardStyle(tint), ...cardStyle, gap: sc(10) }}
             >
               <div className="min-w-0">
-                <div className={muted + " font-medium truncate"} style={{ fontSize: sc(13) }}>{label}</div>
+                <div className={secondaryText + " font-medium truncate"} style={{ fontSize: sc(13) }}>{label}</div>
                 <div style={{ marginTop: sc(3) }}>
                   <DurationDisplay seconds={seconds} numberPx={24} unitPx={13} />
                 </div>
@@ -571,8 +597,13 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
                 </div>
               </div>
               <span
-                className={`${tone} rounded-full grid place-items-center shrink-0`}
-                style={{ width: sc(38), height: sc(38) }}
+                className="grid place-items-center shrink-0"
+                style={{
+                  ...statusPillStyle(tint),
+                  width: sc(38),
+                  height: sc(38),
+                  borderRadius: sc(11),
+                }}
               >
                 <Icon style={{ width: sc(18), height: sc(18) }} />
               </span>
@@ -583,11 +614,20 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
         {error && (
           <div
             role="alert"
-            className="shrink-0 flex items-center justify-between bg-orange-500/10 border border-orange-500/25 text-orange-600 dark:text-orange-400"
-            style={{ gap: sc(10), padding: `${sc(9)} ${sc(14)}`, borderRadius: sc(10), fontSize: sc(12.5) }}
+            className="shrink-0 flex items-center justify-between text-[#FBBF24]"
+            style={{
+              ...glassCardStyle(DESKTOP_PALETTE.warning),
+              gap: sc(10),
+              padding: `${sc(9)} ${sc(14)}`,
+              borderRadius: sc(12),
+              fontSize: sc(12.5),
+            }}
           >
             <span className="flex items-center min-w-0 truncate" style={{ gap: sc(8) }}>
               <AlertTriangle style={{ width: sc(14), height: sc(14) }} className="shrink-0" />
+              <button className="shrink-0 cursor-pointer underline" onClick={() => select(missingWeeks[0] < first ? first : missingWeeks[0])}>
+                定位 {missingWeeks[0].slice(5)} 所在周
+              </button>
               <span className="truncate">
                 {failedWeeks > 1
                   ? `${error}（${failedWeeks} 周未完成），仅显示已获取或缓存的记录。`
@@ -595,12 +635,12 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
               </span>
             </span>
             <button
-              className="shrink-0 cursor-pointer bg-orange-500/15 hover:bg-orange-500/25 font-medium disabled:opacity-40"
+              className={BTN_WARNING}
               style={{ fontSize: sc(12.5), padding: `${sc(5)} ${sc(11)}`, borderRadius: sc(7) }}
               disabled={loading}
-              onClick={() => refresh(v => v + 1)}
+              onClick={() => retryMissing(v => v + 1)}
             >
-              重试
+              重试缺段
             </button>
           </div>
         )}
@@ -612,21 +652,24 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
             gridTemplateColumns: `minmax(0, 1fr) minmax(${sc(320)}, 32%)`,
           }}
         >
-          <section className={cardClass + " flex flex-col min-h-0"} style={{ ...cardStyle, gap: sc(10) }}>
+          <section
+            className="flex flex-col min-h-0"
+            style={{ ...glassCardStyle(), ...cardStyle, borderRadius: sc(16), gap: sc(10) }}
+          >
             <div className="flex items-center shrink-0" style={{ gap: sc(10) }}>
               <button
-                className={buttonClass + " grid place-items-center"}
+                className={BTN_SECONDARY + " grid place-items-center"}
                 style={navButtonStyle}
                 onClick={() => move(-1)}
                 aria-label="上个月"
               >
                 <ChevronLeft style={{ width: sc(14), height: sc(14) }} />
               </button>
-              <strong className="font-semibold whitespace-nowrap" style={{ fontSize: sc(17) }}>
+              <strong className="font-semibold whitespace-nowrap text-[#F8FAFC]" style={{ fontSize: sc(17) }}>
                 {monthTitle(year, number)}
               </strong>
               <button
-                className={buttonClass + " grid place-items-center"}
+                className={BTN_SECONDARY + " grid place-items-center"}
                 style={navButtonStyle}
                 disabled={month >= todayMonth}
                 onClick={() => move(1)}
@@ -635,17 +678,17 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
                 <ChevronRight style={{ width: sc(14), height: sc(14) }} />
               </button>
               <div
-                className={`ml-auto flex items-center shrink-0 whitespace-nowrap ${muted}`}
+                className={`ml-auto flex items-center shrink-0 whitespace-nowrap ${secondaryText}`}
                 style={{ gap: sc(10), fontSize: sc(12) }}
               >
                 <span className="flex items-center" style={{ gap: sc(5) }}>
-                  <span className="rounded-full bg-green-500" style={{ width: sc(7), height: sc(7) }} />完整
+                  <span className="rounded-full" style={{ width: sc(7), height: sc(7), background: DESKTOP_PALETTE.success }} />完整
                 </span>
                 <span className="flex items-center" style={{ gap: sc(5) }}>
-                  <span className="rounded-full bg-indigo-500" style={{ width: sc(7), height: sc(7) }} />在岗
+                  <span className="rounded-full" style={{ width: sc(7), height: sc(7), background: DESKTOP_COLORS.brandPrimary }} />在岗
                 </span>
                 <span className="flex items-center" style={{ gap: sc(5) }}>
-                  <span className="rounded-full bg-orange-400" style={{ width: sc(7), height: sc(7) }} />异常
+                  <span className="rounded-full" style={{ width: sc(7), height: sc(7), background: DESKTOP_PALETTE.warning }} />异常
                 </span>
               </div>
             </div>
@@ -653,7 +696,7 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
               {Array.from("一二三四五六日", (d, idx) => (
                 <span
                   key={d}
-                  className={`font-medium ${idx >= 5 ? "text-slate-400 dark:text-slate-500" : muted}`}
+                  className={`font-medium ${idx >= 5 ? "text-slate-500/80" : muted}`}
                   style={{ fontSize: sc(13.5) }}
                 >
                   {d}
@@ -668,8 +711,8 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
                 return (
                   <div
                     key={weekStart}
-                    className={"grid grid-cols-7 flex-1 min-h-0 transition-colors "
-                      + (isSelectedRow ? "bg-indigo-500/8 dark:bg-indigo-400/12" : "")}
+                    className={"grid grid-cols-7 flex-1 min-h-0 border transition-colors "
+                      + (isSelectedRow ? "bg-[#0A84FF]/[0.13] border-[#0A84FF]/24" : "border-transparent")}
                     style={{ gap: sc(5), padding: sc(3), borderRadius: sc(11) }}
                   >
                     {weekDays.map((day, colIdx) => {
@@ -682,16 +725,16 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
                       const active = day === selected;
                       const isToday = day === today;
                       const tone = active
-                        ? "bg-indigo-600 text-white"
-                        : inMonth
-                          ? "bg-slate-100/90 dark:bg-slate-800/90 enabled:hover:bg-indigo-100 dark:enabled:hover:bg-indigo-900/70"
-                          : "bg-slate-100/45 dark:bg-slate-800/45 enabled:hover:bg-indigo-100/70 dark:enabled:hover:bg-indigo-900/50";
-                      const dotClass = issue
-                        ? (active ? "bg-amber-300" : "bg-orange-400")
+                        ? "text-white"
+                        : inMonth && !isFuture
+                          ? "bg-white/[0.055] border border-white/[0.08] text-[#F8FAFC] enabled:hover:bg-[#0A84FF]/18 enabled:hover:border-[#0A84FF]/32"
+                          : "bg-white/[0.025] border border-white/[0.04] text-slate-300 enabled:hover:bg-[#0A84FF]/14";
+                      const dotColor = issue
+                        ? (active ? "#FDE047" : DESKTOP_PALETTE.warning)
                         : row?.work != null
-                          ? (active ? "bg-emerald-300" : "bg-green-500")
+                          ? (active ? "#6EE7B7" : DESKTOP_PALETTE.success)
                           : inProgress
-                            ? (active ? "bg-white/90" : "bg-indigo-500")
+                            ? (active ? "rgba(255,255,255,0.92)" : DESKTOP_COLORS.brandPrimary)
                             : "";
                       const subtitle = row?.work != null
                         ? compactDuration(row.work)
@@ -719,20 +762,29 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
                           style={{
                             gap: sc(2.5),
                             padding: `${sc(4)} ${sc(3)}`,
-                            borderRadius: sc(9),
-                            boxShadow: isToday && !active ? `inset 0 0 0 max(1.5px, ${sc(1.5)}) rgb(99 102 241)` : undefined,
+                            borderRadius: sc(10),
+                            ...(active ? SELECTED_PILL_STYLE : {}),
+                            ...(isToday && !active
+                              ? { boxShadow: `inset 0 0 0 max(1.5px, ${sc(1.5)}) ${DESKTOP_COLORS.brandPrimary}` }
+                              : {}),
                           }}
                         >
-                          {dotClass && (
+                          {dotColor && (
                             <span
-                              className={`absolute rounded-full ${dotClass}`}
-                              style={{ width: sc(6.5), height: sc(6.5), top: sc(5), right: sc(5) }}
+                              className="absolute rounded-full"
+                              style={{
+                                width: sc(6.5),
+                                height: sc(6.5),
+                                top: sc(5),
+                                right: sc(5),
+                                background: dotColor,
+                              }}
                             />
                           )}
                           <span
                             className={"font-semibold leading-tight "
-                              + (!active && isToday ? "text-indigo-600 dark:text-indigo-400"
-                                : !active && isWeekend ? "text-slate-500 dark:text-slate-400" : "")}
+                              + (!active && isToday ? "text-[#60A5FA]"
+                                : !active && isWeekend ? "text-slate-300/70" : "")}
                             style={{ fontSize: sc(17) }}
                           >
                             {dayNum}
@@ -740,9 +792,9 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
                           <span
                             className={"font-medium leading-tight max-w-full truncate min-h-[1em] "
                               + (active ? "text-white/90"
-                                : issue ? "text-orange-500"
-                                  : inProgress ? "text-indigo-500 dark:text-indigo-400"
-                                    : muted)}
+                                : issue ? "text-[#FBBF24]"
+                                  : inProgress ? "text-[#60A5FA]"
+                                    : "text-slate-400/80")}
                             style={{ fontSize: sc(12.5), paddingInline: sc(2) }}
                           >
                             {subtitle}
@@ -757,25 +809,53 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
           </section>
 
           <aside className="grid grid-rows-[auto_minmax(0,1fr)] min-h-0" style={{ gap: sc(12) }}>
-            <section className={cardClass} style={cardStyle}>
+            <section style={{ ...glassCardStyle(detailTint), ...cardStyle }}>
               <div className="flex items-center justify-between" style={{ gap: sc(8), marginBottom: sc(11) }}>
-                <strong className="font-semibold truncate" style={{ fontSize: sc(15.5) }}>
+                <strong className="font-semibold truncate text-[#F8FAFC]" style={{ fontSize: sc(15.5) }}>
                   {detailDateTitle(selected, today)}
                 </strong>
                 <span
-                  className={"shrink-0 rounded-full font-medium " + currentBadgeTone}
-                  style={{ fontSize: sc(12), padding: `${sc(3)} ${sc(9)}` }}
+                  className="shrink-0 rounded-full font-semibold"
+                  style={{ ...statusPillStyle(currentBadgeColor), fontSize: sc(12), padding: `${sc(3)} ${sc(9)}` }}
                 >
                   {currentStatusText}
                 </span>
               </div>
               <div className="grid grid-cols-2" style={{ columnGap: sc(12), rowGap: sc(11) }}>
                 <div className="min-w-0">
-                  <div className={muted} style={{ fontSize: sc(12.5), marginBottom: sc(3) }}>上班打卡</div>
+                  <div className={"flex items-center " + secondaryText} style={{ fontSize: sc(12.5), marginBottom: sc(4), gap: sc(5) }}>
+                    <span
+                      className="grid place-items-center shrink-0"
+                      style={{
+                        width: sc(18),
+                        height: sc(18),
+                        borderRadius: sc(5),
+                        background: `${DESKTOP_PALETTE.startPunchAccent}28`,
+                        color: DESKTOP_PALETTE.startPunchAccent,
+                      }}
+                    >
+                      <Sunrise style={{ width: sc(10), height: sc(10) }} />
+                    </span>
+                    上班打卡
+                  </div>
                   <ClockTimeDisplay raw={rowOrNull(current?.start)} numberPx={17.5} secPx={12} />
                 </div>
                 <div className="min-w-0">
-                  <div className={muted} style={{ fontSize: sc(12.5), marginBottom: sc(3) }}>下班打卡</div>
+                  <div className={"flex items-center " + secondaryText} style={{ fontSize: sc(12.5), marginBottom: sc(4), gap: sc(5) }}>
+                    <span
+                      className="grid place-items-center shrink-0"
+                      style={{
+                        width: sc(18),
+                        height: sc(18),
+                        borderRadius: sc(5),
+                        background: `${DESKTOP_PALETTE.endPunchAccent}28`,
+                        color: DESKTOP_PALETTE.endPunchAccent,
+                      }}
+                    >
+                      <Sunset style={{ width: sc(10), height: sc(10) }} />
+                    </span>
+                    下班打卡
+                  </div>
                   <ClockTimeDisplay
                     raw={rowOrNull(current?.end)}
                     nextDay={!!current?.endNextDay}
@@ -784,23 +864,23 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
                   />
                 </div>
                 <div
-                  className="min-w-0 border-t border-slate-200 dark:border-slate-700"
+                  className="min-w-0 border-t border-white/[0.10]"
                   style={{ paddingTop: sc(11) }}
                 >
-                  <div className={muted} style={{ fontSize: sc(12.5), marginBottom: sc(3) }}>工作时长</div>
+                  <div className={secondaryText} style={{ fontSize: sc(12.5), marginBottom: sc(3) }}>工作时长</div>
                   <DurationDisplay seconds={current?.work} numberPx={17.5} unitPx={12} selectable />
                 </div>
                 <div
-                  className="min-w-0 border-t border-slate-200 dark:border-slate-700"
+                  className="min-w-0 border-t border-white/[0.10]"
                   style={{ paddingTop: sc(11) }}
                 >
-                  <div className={muted} style={{ fontSize: sc(12.5), marginBottom: sc(3) }}>加班时长</div>
+                  <div className={secondaryText} style={{ fontSize: sc(12.5), marginBottom: sc(3) }}>加班估算</div>
                   <DurationDisplay seconds={current?.overtime} numberPx={17.5} unitPx={12} selectable />
                 </div>
               </div>
               {current?.work != null && (
                 <div
-                  className={"border-t border-slate-200/70 dark:border-slate-700/70 flex items-center " + muted}
+                  className={"border-t border-white/[0.10] flex items-center " + muted}
                   style={{ marginTop: sc(10), paddingTop: sc(8), gap: sc(5), fontSize: sc(12) }}
                 >
                   {current.breakDeducted != null ? (
@@ -820,25 +900,14 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
                   )}
                 </div>
               )}
-              {current?.overtime != null && current.overtime > 0 && (
-                <button
-                  type="button"
-                  onClick={() => void openOvertime(selected)}
-                  className="w-full cursor-pointer font-medium bg-orange-500/14 text-orange-600 dark:text-orange-400 hover:bg-orange-500/22 transition-all flex items-center justify-center"
-                  style={{ marginTop: sc(10), padding: `${sc(7)} ${sc(10)}`, borderRadius: sc(8), gap: sc(6), fontSize: sc(12.5) }}
-                >
-                  <MoonStar style={{ width: sc(13), height: sc(13) }} />
-                  申请当日加班
-                </button>
-              )}
             </section>
 
             <section
-              className={cardClass + " flex flex-col flex-1 min-h-0 overflow-hidden"}
-              style={{ ...cardStyle, gap: sc(10), minHeight: sc(140) }}
+              className="flex flex-col flex-1 min-h-0 overflow-hidden"
+              style={{ ...glassCardStyle(), ...cardStyle, gap: sc(10), minHeight: sc(140) }}
             >
               <div className="flex justify-between items-center shrink-0">
-                <strong className="font-semibold" style={{ fontSize: sc(15.5) }}>缺卡与异常</strong>
+                <strong className="font-semibold text-[#F8FAFC]" style={{ fontSize: sc(15.5) }}>缺卡与异常</strong>
                 <span className={muted} style={{ fontSize: sc(13) }}>{anomalies.length} 天</span>
               </div>
               {!anomalies.length ? (
@@ -851,16 +920,16 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
                     <button
                       key={row.day}
                       onClick={() => select(row.day)}
-                      className={"flex w-full items-center justify-between cursor-pointer hover:bg-indigo-500/10 transition-colors "
-                        + (row.day === selected ? "bg-indigo-500/12" : "")}
-                      style={{ gap: sc(8), padding: sc(9), borderRadius: sc(7) }}
+                      className={"flex w-full items-center justify-between cursor-pointer border transition-colors hover:bg-[#0A84FF]/12 "
+                        + (row.day === selected ? "bg-[#0A84FF]/16 border-[#0A84FF]/30" : "border-transparent")}
+                      style={{ gap: sc(8), padding: sc(9), borderRadius: sc(8) }}
                     >
                       <span className="flex items-center shrink-0" style={{ gap: sc(6) }}>
-                        <span className="font-medium" style={{ fontSize: sc(13.5) }}>{anomalyDateLabel(row.day)}</span>
+                        <span className="font-medium text-[#F8FAFC]" style={{ fontSize: sc(13.5) }}>{anomalyDateLabel(row.day)}</span>
                         <span className={muted} style={{ fontSize: sc(12) }}>{weekdayLabel(row.day)}</span>
                       </span>
                       <span className="inline-flex items-center min-w-0" style={{ gap: sc(4) }}>
-                        <span className="text-orange-500 truncate" style={{ fontSize: sc(13) }}>{row.status}</span>
+                        <span className="text-[#FBBF24] font-medium truncate" style={{ fontSize: sc(13) }}>{row.status}</span>
                         <ChevronRight style={{ width: sc(12), height: sc(12) }} className={muted + " shrink-0"} />
                       </span>
                     </button>
@@ -872,7 +941,7 @@ export function StatisticsPanel({ accountId, today, accountLabel, liveSyncKey }:
         </div>
 
         <footer className={muted + " shrink-0"} style={{ fontSize: sc(11.5) }}>
-          北京时间 · 周一至周日 · 工时扣除已知休息时段，无排班缓存的日期将在明细中标注。加班按确认卡点或打卡结果中的计划时间估算，缺少依据时不计入。
+          北京时间 · 周一至周日 · 工时扣除已知休息时段，无排班缓存的日期将在明细中标注。休息日按完整打卡估算加班，其他按确认或计划卡点估算，申请时另行折算。
         </footer>
       </main>
     </div>

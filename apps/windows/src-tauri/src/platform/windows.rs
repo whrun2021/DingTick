@@ -10,9 +10,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     DrawTextW, EnumDisplayMonitors, FillRect, GdiFlush, GetDC, GetMonitorInfoW, ReleaseDC,
     SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_NOCLIP, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
-    FW_BOLD, HBITMAP, HDC, HFONT, HGDIOBJ, HMONITOR, MONITORINFO, OUT_DEFAULT_PRECIS, RGBQUAD,
-    TRANSPARENT,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_NOCLIP, DT_SINGLELINE, DT_VCENTER, FF_MODERN,
+    FF_SWISS, FIXED_PITCH, FW_BOLD, HBITMAP, HDC, HFONT, HGDIOBJ, HMONITOR, MONITORINFO,
+    OUT_DEFAULT_PRECIS, RGBQUAD, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::{
@@ -288,6 +288,7 @@ unsafe fn draw_mask(
     width: u32,
     height: u32,
     typeface: &str,
+    pitch_and_family: u32,
     text: &str,
     font_height: i32,
 ) {
@@ -315,7 +316,7 @@ unsafe fn draw_mask(
         OUT_DEFAULT_PRECIS as u32,
         CLIP_DEFAULT_PRECIS as u32,
         ANTIALIASED_QUALITY as u32,
-        (DEFAULT_PITCH as u32) | (FF_SWISS as u32),
+        pitch_and_family,
         face.as_ptr(),
     );
 
@@ -358,7 +359,8 @@ unsafe fn render_countdown_into_dib(
         dc,
         diameter,
         diameter,
-        "Bahnschrift",
+        "Consolas",
+        (FIXED_PITCH as u32) | (FF_MODERN as u32),
         &seconds.to_string(),
         -((diameter as f32 * 0.47).round() as i32),
     );
@@ -458,6 +460,7 @@ unsafe fn build_overlay_window(
                 ww,
                 wh,
                 "Microsoft YaHei UI",
+                (DEFAULT_PITCH as u32) | (FF_SWISS as u32),
                 text,
                 -(wh as i32 * 16 / 38),
             );

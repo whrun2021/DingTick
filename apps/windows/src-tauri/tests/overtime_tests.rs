@@ -6,7 +6,9 @@ use dingtick_windows_lib::core::overtime::{
     OvertimeValidationError, FORECAST_PLACEHOLDER_REASON,
 };
 use dingtick_windows_lib::core::statistics::StatisticsDay;
-use dingtick_windows_lib::dingtalk::overtime::{CommandRunner, OvertimeService, SubmitOutcome};
+use dingtick_windows_lib::dingtalk::overtime::{
+    CommandRunner, OvertimeService, SubmissionLedger, SubmitOutcome,
+};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -781,7 +783,7 @@ async fn reject_tampering_and_lock_unconfirmed_result() {
                 verify,
             )
             .await;
-        assert_eq!(h.records.is_empty(), verify);
+        assert!(h.records.iter().any(|r| r.status == "PENDING"));
     }
 }
 #[test]
@@ -925,7 +927,7 @@ async fn pending_requires_complete_coverage_of_initiation() {
                 )
                 .await;
             assert_eq!(h.history_truncated, truncated);
-            assert_eq!(h.records.iter().any(|r| r.status == "PENDING"), truncated);
+            assert!(h.records.iter().any(|r| r.status == "PENDING"));
             let mut covered = false;
             for args in commands
                 .lock()
@@ -1028,19 +1030,26 @@ async fn explicit_rejection_releases_reservation_and_uncertain_receipt_locks_it(
         DingTalkError::Denied
     );
     for (response, uncertain) in [
-        (Err(DingTalkError::Denied), false),
+        (Err(DingTalkError::Denied), true),
         (Ok(br#"{"code":"PermissionDenied"}"#.to_vec()), false),
         (
             Ok(br#"{"success":false,"code":"PermissionDenied"}"#.to_vec()),
             false,
         ),
         (Ok(br#"{"ok":false,"error":"timeout"}"#.to_vec()), true),
-        (Err(DingTalkError::Authentication), false),
-        (Err(DingTalkError::CommandFailed), false),
+        (Err(DingTalkError::Authentication), true),
+        (Err(DingTalkError::CommandFailed), true),
         (
             Ok(br#"{"result":{"success":false,"instanceId":"ignore"}}"#.to_vec()),
             false,
         ),
+        (Ok(br#"{"code":503}"#.to_vec()), true),
+        (Ok(br#"{"ok":false,"message":"HTTP 500"}"#.to_vec()), true),
+        (
+            Ok(br#"{"error":{"code":"ServiceUnavailable"}}"#.to_vec()),
+            true,
+        ),
+        (Ok(br#"{"code":"InternalError"}"#.to_vec()), true),
         (Err(DingTalkError::Offline), true),
         (Err(DingTalkError::Timeout), true),
         (Err(DingTalkError::UnexpectedResponse), true),
@@ -1163,7 +1172,204 @@ async fn structured_receipt_controls_reservation_and_retry() {
                 .iter()
                 .filter(|args| args.iter().any(|a| a == "create-instance"))
                 .count();
-            assert_eq!(attempts, if expected == "rejected" { 2 } else { 1 }, "{receipt}");
+            assert_eq!(
+                attempts,
+                if expected == "rejected" { 2 } else { 1 },
+                "{receipt}"
+            );
         }
     }
+}
+
+#[tokio::test]
+async fn durable_preflight_survives_crash_empty_history_and_restart() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let file = dir.join("reservations.json");
+    let snap = confirmation();
+    let account = demo_account();
+    let code = &snap.schema.process_code;
+    let since = || clock::parse_absolute("2026-12-10 09:00").unwrap();
+    let (runner, _) = MockRunner::new(|args| {
+        assert!(args.iter().any(|a| a == "create-instance"));
+        // This runner is called only after a durable reservation, before a receipt.
+        let raw = std::fs::read_to_string(&file).unwrap();
+        assert!(!raw.contains(&snap.reason) && !raw.contains("title") && !raw.contains("form"));
+        let rows: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(rows[0].as_object().unwrap().len(), 6);
+        assert!(rows[0]["instance"].is_null());
+        std::fs::copy(&file, dir.join("crash.json")).unwrap();
+        Err(DingTalkError::CommandFailed)
+    });
+    let svc = OvertimeService::shared(runner, &SubmissionLedger::open(Some(file.clone())))
+        .with_clock(since);
+    assert_eq!(
+        svc.submit_confirmed(&account, code, &snap.context.dept_id, &snap, false)
+            .await
+            .unwrap(),
+        SubmitOutcome::PendingVerification
+    );
+    drop(svc);
+    for path in [file.clone(), dir.join("crash.json")] {
+        let (runner, cmds) = MockRunner::new(|args| {
+            assert!(args.iter().any(|a| a == "list-initiated"));
+            Ok(br#"{"result":{"processInstanceList":[],"hasMore":false}}"#.to_vec())
+        });
+        let svc =
+            OvertimeService::shared(runner, &SubmissionLedger::open(Some(path))).with_clock(since);
+        for verify in [false, true] {
+            cmds.lock().unwrap().clear();
+            let h = svc
+                .history(
+                    &account,
+                    code,
+                    "2026-06-01T00:00:00+08:00",
+                    "2026-06-30T23:59:59+08:00",
+                    verify,
+                )
+                .await;
+            assert_eq!(h.records[0].status, "PENDING");
+            assert!(h.overlaps(&snap.draft));
+            assert!(cmds.lock().unwrap().iter().any(|args| {
+                let at = |key: &str| {
+                    clock::parse_absolute(&args[args.iter().position(|v| v == key).unwrap() + 1])
+                        .unwrap()
+                };
+                (at("--start")..at("--end")).contains(&since())
+            }));
+            assert!(svc
+                .submit_confirmed(&account, code, &snap.context.dept_id, &snap, false)
+                .await
+                .is_err());
+        }
+    }
+    let (runner, _) = MockRunner::new(|args| {
+        if args.iter().any(|a| a == "detail") {
+            return Ok(load_fixture("detail-applied.json"));
+        }
+        Ok(br#"{"result":{"processInstanceList":[{"processInstanceId":"INST-DEMO-001","status":"RUNNING"}],"hasMore":false}}"#.to_vec())
+    });
+    let svc = OvertimeService::shared(runner, &SubmissionLedger::open(Some(file.clone())));
+    let h = svc
+        .fetch_applied_records(
+            &account,
+            code,
+            "2026-06-01T00:00:00+08:00",
+            "2026-06-30T23:59:59+08:00",
+        )
+        .await;
+    assert_eq!(h.records[0].status, "SUBMITTED");
+    let (runner, _) = MockRunner::new(|_| {
+        Ok(br#"{"result":{"processInstanceList":[{"processInstanceId":"INST-DEMO-001","status":"REJECTED"}],"hasMore":false}}"#.to_vec())
+    });
+    let svc = OvertimeService::shared(runner, &SubmissionLedger::open(Some(file.clone())));
+    assert!(svc
+        .submit_confirmed(&account, code, &snap.context.dept_id, &snap, false)
+        .await
+        .is_err());
+    let h = svc
+        .fetch_applied_records(
+            &account,
+            code,
+            "2026-06-01T00:00:00+08:00",
+            "2026-06-30T23:59:59+08:00",
+        )
+        .await;
+    assert!(!h.overlaps(&snap.draft));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn storage_failure_prevents_dispatch_and_known_success_survives_reopen() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let f = dir.join("ledger.json");
+    std::fs::write(&f, "corrupt").unwrap();
+    let snap = confirmation();
+    let account = demo_account();
+    let code = &snap.schema.process_code;
+    for path in [None, Some(f.clone()), Some(f.join("invalid"))] {
+        let (runner, cmds) = MockRunner::new(|_| Ok(vec![]));
+        let svc = OvertimeService::shared(runner, &SubmissionLedger::open(path));
+        assert!(svc
+            .submit_confirmed(&account, code, &snap.context.dept_id, &snap, false)
+            .await
+            .is_err());
+        assert!(cmds.lock().unwrap().is_empty());
+    }
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "corrupt");
+    std::fs::remove_file(&f).unwrap();
+    for response in [
+        br#"{"code":"InvalidParameter"}"#.to_vec(),
+        br#"{"instanceId":"known"}"#.to_vec(),
+    ] {
+        let (runner, cmds) = MockRunner::new(move |_| Ok(response.clone()));
+        let svc = OvertimeService::shared(runner, &SubmissionLedger::open(Some(f.clone())));
+        let _ = svc
+            .submit_confirmed(&account, code, &snap.context.dept_id, &snap, false)
+            .await;
+        assert_eq!(cmds.lock().unwrap().len(), 1);
+    }
+    let (runner, cmds) = MockRunner::new(|_| Ok(vec![]));
+    let svc = OvertimeService::shared(runner, &SubmissionLedger::open(Some(f.clone())));
+    assert!(svc
+        .submit_confirmed(&account, code, &snap.context.dept_id, &snap, false)
+        .await
+        .is_err());
+    assert!(cmds.lock().unwrap().is_empty());
+    assert!(std::fs::read_to_string(&f).unwrap().contains("known"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn candidate_eligibility_tracks_complete_punches_and_rest_schedule() {
+    let day = "2026-06-10";
+    let at = |time| clock::date_on_day(time, day).unwrap();
+    let mut rule = OvertimeRule::fallback();
+    rule.rest_day.step_value = 0.25;
+    let mut snap = Snapshot::new("corp:user", day);
+    let stats = |s: &Snapshot| StatisticsDay::from_snapshot(s, day, vec![], Some(at("18:00")));
+    let list = |s: &Snapshot, r: &OvertimeRule| {
+        overtime::collect_candidates(&[stats(s)], None, at("22:00"), r, &BTreeMap::new())
+    };
+    snap.punches.insert(Punch::End, at("21:00"));
+    assert!(list(&snap, &rule).is_empty());
+    snap.punches.insert(Punch::Start, at("21:30"));
+    assert!(list(&snap, &rule).is_empty());
+    snap.punches.insert(Punch::Start, at("19:30"));
+    assert_eq!(list(&snap, &rule)[0].start_ms, at("19:30"));
+    assert_eq!(stats(&snap).overtime, Some(90 * 60));
+    snap.punches.insert(Punch::End, at("19:55"));
+    assert!(list(&snap, &rule).is_empty());
+    snap.punches.insert(Punch::End, at("20:00"));
+    assert_eq!(list(&snap, &rule).len(), 1);
+    rule.work_day.step_value = 1.;
+    assert!(list(&snap, &rule).is_empty());
+    snap.schedule = Schedule::Rest;
+    snap.punches.insert(Punch::Start, at("09:15"));
+    assert_eq!(stats(&snap).overtime, Some(645 * 60));
+    assert_eq!(list(&snap, &rule)[0].breakdown.rounded_hours, 10.75);
+    let mut stale = snap.clone();
+    stale.punches.remove(&Punch::End);
+    stale.schedule = Schedule::Work(Shift {
+        start_ms: at("09:00"),
+        end_ms: at("18:00"),
+        adjusted_end_ms: Some(at("18:00")),
+        class_id: None,
+    });
+    let result = overtime::collect_candidates(
+        &[stats(&snap)],
+        Some(&stale),
+        at("22:00"),
+        &rule,
+        &BTreeMap::new(),
+    );
+    assert_eq!(result[0].end_ms, at("20:00"));
+    assert!(!result[0].is_live_ongoing);
+    assert_eq!(
+        overtime::parse_overtime_rule(br#"{"durationSettings":{"workDay":{}}}"#)
+            .unwrap()
+            .source,
+        OvertimeRuleSource::Partial
+    );
 }

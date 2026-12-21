@@ -13,7 +13,20 @@
   }
 }
 
+.dark-glass-window,
+.dark-glass-window body,
+.dark-glass-window #root {
+  color-scheme: dark;
+  background: #0f1219;
+  color: #F8FAFC;
+}
+
 .tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-timer-mono {
+  font-family: "Cascadia Mono", "Consolas", "SF Mono", "Menlo", "Monaco", ui-monospace, "Courier New", monospace;
   font-variant-numeric: tabular-nums;
 }
 
@@ -39,4 +52,22 @@
 @keyframes preview-pulse {
   from { opacity: 0.95; }
   to { opacity: 0.38; }
+}
+
+.update-indeterminate {
+  width: 40%;
+  opacity: 0.78;
+  transform: translateX(75%);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .update-indeterminate {
+    opacity: 1;
+    animation: update-slide 1.25s cubic-bezier(0.32, 0.72, 0, 1) infinite;
+  }
+}
+
+@keyframes update-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(250%); }
 }

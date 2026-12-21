@@ -13,22 +13,21 @@ struct DingTickApp: App {
             AttendancePanel(
                 model: delegate.model,
                 preview: delegate.preview,
-                openStatistics: {
-                    delegate.statistics.show(model: delegate.model) { day, preloaded in
-                        delegate.overtime.show(model: delegate.model, initialDay: day, preloadedDays: preloaded)
-                    }
-                },
-                openOvertime: { day in
-                    delegate.overtime.show(model: delegate.model, initialDay: day)
-                }
+                openWorkbench: { delegate.workbench.show(model: delegate.model) }
             )
-            .background(MenuWindowAnchor(controller: delegate.statistics, overtimeController: delegate.overtime))
+            .background(MenuWindowAnchor(controller: delegate.workbench))
         } label: {
             let timer = delegate.model.timer
-            HStack(spacing: 5) {
-                MenuBarGlyph.menuBarIcon(for: timer)
-                if timer != .disconnected {
-                    Text(timer.timeText ?? timer.title).monospacedDigit()
+            Group {
+                if let timeText = timer.timeText {
+                    Image(nsImage: MenuBarGlyph.menuBarLabel(for: timer, timeText: timeText))
+                } else {
+                    HStack(spacing: 5) {
+                        MenuBarGlyph.menuBarIcon(for: timer)
+                        if timer != .disconnected {
+                            Text(timer.title)
+                        }
+                    }
                 }
             }
             .accessibilityElement(children: .ignore)
@@ -40,8 +39,7 @@ struct DingTickApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     let model = AppModel()
-    let statistics = StatisticsWindowController()
-    let overtime = OvertimeWindowController()
+    let workbench = StatisticsWindowController()
     private let overlay = AttendanceOverlayController()
     private var timer: Timer?
     private var sleeping = false
@@ -75,10 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard model.account != nil else { return true }
-        statistics.show(model: model) { day, preloaded in
-            self.overtime.show(model: self.model, initialDay: day, preloadedDays: preloaded)
-        }
+        workbench.show(model: model)
         return false
     }
 

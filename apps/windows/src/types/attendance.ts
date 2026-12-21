@@ -56,6 +56,7 @@ export interface OverlayDto {
 }
 
 export interface PunchRecordDto {
+  recordedAtMs?: number | null;
   statusText: string;
   detailText: string | null;
   isRecorded: boolean;

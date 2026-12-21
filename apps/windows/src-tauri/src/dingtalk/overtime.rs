@@ -2,11 +2,136 @@ use crate::core::{
     clock,
     overtime::{HistoryState, OvertimeHistory},
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+type Entries = BTreeMap<(String, String), Vec<(AppliedOvertimeRecord, i64)>>;
+
+// Disk never holds reasons, other form fields, approvers, titles or a local token.
+// An absent instance ID is an unresolved reservation, including a crash during dispatch.
+#[derive(Serialize, Deserialize)]
+struct Reservation {
+    account: String,
+    process: String,
+    start: i64,
+    end: i64,
+    initiated: i64,
+    instance: Option<String>,
+}
+
 #[derive(Clone, Default)]
-pub struct SubmissionLedger(Arc<Mutex<BTreeMap<(String, String), Vec<(AppliedOvertimeRecord, i64)>>>>);
+pub struct SubmissionLedger {
+    entries: Arc<Mutex<Entries>>,
+    path: Option<PathBuf>,
+    unavailable: bool,
+}
+
+impl SubmissionLedger {
+    // Default is memory-only for injected test runners. Production always uses open().
+    pub fn open(path: Option<PathBuf>) -> Self {
+        let Some(path) = path else {
+            return Self {
+                unavailable: true,
+                ..Self::default()
+            };
+        };
+        let mut entries = Entries::new();
+        let read = || -> io::Result<Vec<Reservation>> {
+            match std::fs::read(&path) {
+                Ok(raw) => Ok(serde_json::from_slice(&raw)?),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+                Err(e) => Err(e),
+            }
+        };
+        let unavailable = || Self {
+            unavailable: true,
+            ..Self::default()
+        };
+        let Ok(rows) = read() else {
+            return unavailable();
+        };
+        for r in rows {
+            if r.account.trim().is_empty()
+                || r.process.trim().is_empty()
+                || r.start >= r.end
+                || r.end.saturating_sub(r.start) > 31 * 86_400_000
+                || [r.start, r.end, r.initiated]
+                    .iter()
+                    .any(|&ms| chrono::DateTime::from_timestamp_millis(ms).is_none())
+                || r.instance.as_ref().is_some_and(|id| id.trim().is_empty())
+            {
+                return unavailable();
+            }
+            let status = if r.instance.is_some() {
+                "SUBMITTED"
+            } else {
+                "PENDING"
+            };
+            entries.entry((r.account, r.process)).or_default().push((
+                AppliedOvertimeRecord {
+                    start_ms: r.start,
+                    end_ms: r.end,
+                    day: clock::day(r.start),
+                    instance_id: r
+                        .instance
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                    status: status.into(),
+                    title: None,
+                },
+                r.initiated,
+            ));
+        }
+        Self {
+            entries: Arc::new(Mutex::new(entries)),
+            path: Some(path),
+            unavailable: false,
+        }
+    }
+
+    pub fn available(&self) -> bool {
+        !self.unavailable
+    }
+
+    fn persist(&self, entries: &Entries) -> io::Result<()> {
+        if self.unavailable {
+            return Err(io::Error::other("加班记录不可用"));
+        }
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut rows = vec![];
+        for ((account, process), records) in entries {
+            for (r, initiated) in records {
+                rows.push(Reservation {
+                    account: account.clone(),
+                    process: process.clone(),
+                    start: r.start_ms,
+                    end: r.end_ms,
+                    initiated: *initiated,
+                    instance: (r.status == "SUBMITTED").then(|| r.instance_id.clone()),
+                });
+            }
+        }
+        let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = std::fs::File::create_new(&tmp)?;
+        let result = (|| {
+            file.write_all(&serde_json::to_vec(&rows)?)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        result
+    }
+}
 
 use std::future::Future;
 use std::pin::Pin;
@@ -38,7 +163,13 @@ pub enum SubmitOutcome {
 }
 
 fn submission_outcome(data: Result<Vec<u8>, DingTalkError>) -> Result<SubmitOutcome, String> {
-    let error = match data.and_then(|raw| overtime::creation_receipt(&raw)) {
+    // A runner failure carries no structured rejection. The server may have accepted the request.
+    let raw = match data {
+        Ok(raw) => raw,
+        Err(DingTalkError::MissingCLI) => return Err(DingTalkError::MissingCLI.to_string()),
+        Err(_) => return Ok(SubmitOutcome::PendingVerification),
+    };
+    let error = match overtime::creation_receipt(&raw) {
         Ok(Some(instance_id)) => return Ok(SubmitOutcome::Submitted { instance_id }),
         Ok(None) => return Ok(SubmitOutcome::PendingVerification),
         Err(error) => error,
@@ -195,38 +326,47 @@ impl<R: CommandRunner> OvertimeService<R> {
         end_iso: &str,
         verify: bool,
     ) -> OvertimeHistory {
-        let (Some(start), Some(end)) = (clock::parse_absolute(start_iso), clock::parse_absolute(end_iso))
-        else {
+        let (Some(start), Some(end)) = (
+            clock::parse_absolute(start_iso),
+            clock::parse_absolute(end_iso),
+        ) else {
             return OvertimeHistory::default();
         };
         let month = &clock::day(start)[..7];
         let key = (account.id.clone(), process_code.to_string());
-        let pending: Vec<_> = self
+        let day = 86_400_000;
+        let tracked: Vec<_> = self
             .ledger
-            .0
+            .entries
             .lock()
             .unwrap()
             .get(&key)
             .into_iter()
             .flatten()
-            .filter(|(r, _)| verify && r.status == "PENDING" && r.day.starts_with(month))
+            .filter(|(r, _)| r.end_ms > start && r.start_ms < end + 31 * day)
             .cloned()
             .collect();
         // An application can be initiated before or after the overtime month.
         let now = (self.now)();
-        let day = 86_400_000;
-        let mut lower = start - 35 * day;
-        let mut upper = (now + day).min(end + 35 * day);
-        for (_, since) in &pending {
-            lower = lower.min(since - 300_000);
-            upper = upper.max(now + 300_000).max(since + 300_000);
+        // Cover late backfills even on ordinary reload. Query initiation windows first,
+        // without walking every intervening month for an old application.
+        let lower = start - 35 * day;
+        let upper = (now + day).min(end + 35 * day);
+        let mut windows = BTreeSet::new();
+        for (_, since) in &tracked {
+            if verify || !(lower..upper).contains(since) {
+                let anchor = since.div_euclid(day) * day;
+                windows.insert((anchor - day, anchor + 2 * day));
+            }
         }
+        if lower < upper {
+            windows.insert((lower, upper));
+        }
+        let mut inactive = BTreeSet::new();
         let mut seen = BTreeSet::new();
         let mut history = OvertimeHistory::default();
         let (mut failed, mut listed) = (false, false);
-        let mut from = lower;
-        while from < upper && !history.history_truncated {
-            let to = upper.min(from + 119 * day);
+        for (from, to) in windows {
             let mut cursor = "0".to_owned();
             for index in 0..5 {
                 let raw = self
@@ -256,6 +396,7 @@ impl<R: CommandRunner> OvertimeService<R> {
                 };
                 listed = true;
                 failed |= page.incomplete;
+                inactive.extend(page.inactive_ids);
                 for (id, status, _, _) in page.items {
                     if !seen.insert(id.clone()) {
                         continue;
@@ -267,9 +408,14 @@ impl<R: CommandRunner> OvertimeService<R> {
                             Duration::from_secs(12),
                         )
                         .await;
-                    if let Some((records, bad)) =
-                        raw.ok().and_then(|v| overtime::history_detail(&v, &id, &status))
+                    if let Some((records, bad)) = raw
+                        .ok()
+                        .and_then(|v| overtime::history_detail(&v, &id, &status))
                     {
+                        // Only an explicitly inactive detail returns an empty, complete result.
+                        if !bad && records.is_empty() {
+                            inactive.insert(id.clone());
+                        }
                         failed |= bad;
                         history.records.extend(records);
                     } else {
@@ -279,11 +425,15 @@ impl<R: CommandRunner> OvertimeService<R> {
                 if !page.more {
                     break;
                 }
-                history.history_truncated = index == 4;
-                cursor = page.cursor.unwrap_or_else(|| ((index + 1) * 20).to_string());
+                history.history_truncated |= index == 4;
+                cursor = page
+                    .cursor
+                    .unwrap_or_else(|| ((index + 1) * 20).to_string());
             }
-            from = to;
         }
+        history
+            .records
+            .retain(|r| !inactive.contains(&r.instance_id));
         let empty = history.records.is_empty();
         history.boundary_records = history
             .records
@@ -303,37 +453,40 @@ impl<R: CommandRunner> OvertimeService<R> {
         } else {
             HistoryState::VerifiedWithRecords
         };
-        let mut ledger = self.ledger.0.lock().unwrap();
-        let entries = ledger.entry(key).or_default();
-        if history.complete() {
-            for (record, since) in pending {
-                if !(lower..from).contains(&since) {
-                    continue;
-                }
-                let Some(index) = entries.iter().position(|(r, _)| r == &record) else {
-                    continue;
-                };
-                entries.remove(index);
-                if let Some(found) = history
-                    .records
-                    .iter()
-                    .find(|r| r.start_ms == record.start_ms && r.end_ms == record.end_ms)
-                {
-                    entries.push((
-                        AppliedOvertimeRecord {
-                            status: "SUBMITTED".into(),
-                            ..found.clone()
-                        },
-                        since,
-                    ));
-                }
+        let mut ledger = self.ledger.entries.lock().unwrap();
+        let entries = ledger.entry(key.clone()).or_default();
+        let previous = entries.clone();
+        entries.retain(|(r, _)| r.status != "SUBMITTED" || !inactive.contains(&r.instance_id));
+        for (entry, _) in entries.iter_mut().filter(|(r, _)| r.status == "PENDING") {
+            // A complete but empty list is not proof of rejection (replication lag).
+            if let Some(found) = history.records.iter().chain(&history.boundary_records).find(|r| {
+                r.start_ms == entry.start_ms
+                    && r.end_ms == entry.end_ms
+                    && !r.instance_id.trim().is_empty()
+            }) {
+                entry.instance_id.clone_from(&found.instance_id);
+                entry.status = "SUBMITTED".into();
             }
         }
-        for (entry, _) in entries.iter() {
-            history.records.retain(|r| {
-                r.instance_id != entry.instance_id || r.start_ms != entry.start_ms || r.end_ms != entry.end_ms
+        let changed = *entries != previous;
+        if self.ledger.unavailable || (changed && self.ledger.persist(&ledger).is_err()) {
+            ledger.insert(key.clone(), previous);
+            history.state = HistoryState::Unknown;
+        }
+        for (entry, _) in &ledger[&key] {
+            let records = if entry.day.starts_with(month) {
+                &mut history.records
+            } else if entry.end_ms > start && entry.start_ms < end + 31 * day {
+                &mut history.boundary_records
+            } else {
+                continue;
+            };
+            records.retain(|r| {
+                r.instance_id != entry.instance_id
+                    || r.start_ms != entry.start_ms
+                    || r.end_ms != entry.end_ms
             });
-            history.records.insert(0, entry.clone());
+            records.insert(0, entry.clone());
         }
         if history.state == HistoryState::VerifiedEmpty && !history.records.is_empty() {
             history.state = HistoryState::VerifiedWithRecords
@@ -398,9 +551,12 @@ impl<R: CommandRunner> OvertimeService<R> {
         let (start_ms, end_ms) = confirmation.draft.parsed_interval().ok_or("时间无效")?;
         let token = uuid::Uuid::new_v4().to_string();
         {
-            let mut ledger = self.ledger.0.lock().unwrap();
+            let mut ledger = self.ledger.entries.lock().unwrap();
             let entries = ledger.entry(key.clone()).or_default();
-            if let Some((r, _)) = entries.iter().find(|(r, _)| r.overlaps(&confirmation.draft)) {
+            if let Some((r, _)) = entries
+                .iter()
+                .find(|(r, _)| r.overlaps(&confirmation.draft))
+            {
                 return Err(format!(
                     "与在途或已受理时段重叠：{} – {}",
                     clock::format_date_time(r.start_ms),
@@ -418,6 +574,12 @@ impl<R: CommandRunner> OvertimeService<R> {
                 },
                 (self.now)(),
             ));
+            if self.ledger.persist(&ledger).is_err() {
+                ledger.get_mut(&key).unwrap().pop();
+                return Err(
+                    "无法安全保存加班防重记录，未发送申请。请检查本地数据和磁盘权限。".into(),
+                );
+            }
         }
         let data = self
             .run_profile(
@@ -438,18 +600,27 @@ impl<R: CommandRunner> OvertimeService<R> {
             )
             .await;
         let outcome = submission_outcome(data);
-        let mut ledger = self.ledger.0.lock().unwrap();
-        let entries = ledger.entry(key).or_default();
+        let mut ledger = self.ledger.entries.lock().unwrap();
+        let entries = ledger.entry(key.clone()).or_default();
         if let Some(index) = entries.iter().position(|(r, _)| r.instance_id == token) {
+            let mut reserved = entries[index].clone();
             match &outcome {
                 Ok(SubmitOutcome::Submitted { instance_id }) => {
                     entries[index].0.status = "SUBMITTED".into();
                     entries[index].0.instance_id = instance_id.clone();
                 }
-                Ok(SubmitOutcome::PendingVerification) => entries[index].0.status = "PENDING".into(),
+                Ok(SubmitOutcome::PendingVerification) => {
+                    entries[index].0.status = "PENDING".into()
+                }
                 Err(_) => {
                     entries.remove(index);
                 }
+            }
+            if self.ledger.persist(&ledger).is_err() && outcome.is_err() {
+                // Retain the preflight lock if durable release failed.
+                reserved.0.status = "PENDING".into();
+                ledger.entry(key).or_default().push(reserved);
+                return Ok(SubmitOutcome::PendingVerification);
             }
         }
         outcome
@@ -471,10 +642,13 @@ impl<R: CommandRunner> OvertimeService<R> {
         match self.runner.run_command(&full, timeout).await {
             Ok(data) => Ok(data),
             Err(err)
-                if matches!(
-                    err,
-                    DingTalkError::Authentication | DingTalkError::CommandFailed | DingTalkError::Denied
-                ) =>
+                if !args.starts_with(&["oa", "approval", "create-instance"])
+                    && matches!(
+                        err,
+                        DingTalkError::Authentication
+                            | DingTalkError::CommandFailed
+                            | DingTalkError::Denied
+                    ) =>
             {
                 if let Ok(status) = self
                     .runner

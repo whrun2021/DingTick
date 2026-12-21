@@ -10,6 +10,8 @@
     {"errcode":-1,"errmsg":"connection reset"},
     {"ok":false,"error":"deadline exceeded"},
     {"code":"IOError"},
+    {"errcode":503},
+    {"success":false,"error":{"code":"InternalError"}},
     {"success":false,"error":{"message":"I/O interrupted"}},
     "PermissionDenied",
     "{\"code\":\"InvalidParameter\"",

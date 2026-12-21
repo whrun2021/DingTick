@@ -1,13 +1,23 @@
 import AppKit
+import CoreText
 import SwiftUI
 import DingTickCore
 
 enum MenuBarGlyph {
-    enum Kind {
+    enum Kind: Equatable, Sendable {
         case morning
         case evening
         case overtime
     }
+
+    private struct MenuBarLabelCacheKey: Equatable {
+        let customKind: Kind?
+        let symbolName: String
+        let text: String
+        let pointSize: CGFloat
+    }
+
+    private static var cachedMenuBarLabel: (key: MenuBarLabelCacheKey, image: NSImage)?
 
     private static let morningImage = renderTemplateImage(drawMorning)
     private static let eveningImage = renderTemplateImage(drawEvening)
@@ -33,6 +43,82 @@ enum MenuBarGlyph {
         } else {
             Image(systemName: timer.symbol)
         }
+    }
+
+    static func menuBarLabel(for timer: AttendanceTimer, timeText: String) -> NSImage {
+        let customKind = customKind(for: timer)
+        let symbolName = timer.symbol
+        let pointSize = NSFont.menuBarFont(ofSize: 0).pointSize
+        let key = MenuBarLabelCacheKey(
+            customKind: customKind,
+            symbolName: symbolName,
+            text: timeText,
+            pointSize: pointSize
+        )
+        if let cached = cachedMenuBarLabel, cached.key == key {
+            return cached.image
+        }
+
+        let font = NSFont.monospacedSystemFont(ofSize: pointSize, weight: .medium)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: timeText, attributes: attrs))
+        let textWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        let capHeight = font.capHeight
+        let height: CGFloat = 18
+
+        let iconWidth: CGFloat
+        let spacing: CGFloat
+        if customKind != nil {
+            iconWidth = 18
+            spacing = 3.5
+        } else if let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: pointSize, weight: .medium)) {
+            iconWidth = ceil(symbol.size.width)
+            spacing = 5
+        } else {
+            iconWidth = 15
+            spacing = 5
+        }
+
+        let totalWidth = ceil(iconWidth + spacing + textWidth)
+        let image = NSImage(size: NSSize(width: totalWidth, height: height), flipped: false) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return true }
+
+            if let kind = customKind {
+                ctx.saveGState()
+                ctx.translateBy(x: 0, y: height)
+                ctx.scaleBy(x: 1, y: -1)
+                NSColor.black.setStroke()
+                NSColor.black.setFill()
+                drawCustom(kind)
+                ctx.restoreGState()
+            } else if let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: pointSize, weight: .medium)) {
+                let symbolSize = symbol.size
+                symbol.draw(
+                    in: NSRect(
+                        x: (iconWidth - symbolSize.width) / 2,
+                        y: (height - symbolSize.height) / 2,
+                        width: symbolSize.width,
+                        height: symbolSize.height
+                    )
+                )
+            }
+
+            let drawFont = NSFont.monospacedSystemFont(ofSize: pointSize, weight: .medium)
+            let drawAttrs: [NSAttributedString.Key: Any] = [.font: drawFont, .foregroundColor: NSColor.black]
+            let drawLine = CTLineCreateWithAttributedString(NSAttributedString(string: timeText, attributes: drawAttrs))
+            let baselineY = (height - capHeight) / 2
+            ctx.saveGState()
+            ctx.textMatrix = .identity
+            ctx.textPosition = CGPoint(x: iconWidth + spacing, y: baselineY)
+            CTLineDraw(drawLine, ctx)
+            ctx.restoreGState()
+            return true
+        }
+        image.isTemplate = true
+        cachedMenuBarLabel = (key, image)
+        return image
     }
 
     @ViewBuilder
@@ -69,6 +155,14 @@ enum MenuBarGlyph {
     }
 
     // MARK: - Native Linear Glyphs (18x18pt, flipped top-left origin)
+
+    nonisolated private static func drawCustom(_ kind: Kind) {
+        switch kind {
+        case .morning: drawMorning()
+        case .evening: drawEvening()
+        case .overtime: drawOvertime()
+        }
+    }
 
     nonisolated private static func drawMorning() {
         let horizonY: CGFloat = 13.0

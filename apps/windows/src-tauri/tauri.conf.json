@@ -3,6 +3,13 @@
   "productName": "叮刻",
   "version": "0.7.0",
   "identifier": "com.dingtick.windows",
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "requireSignedVersion": true,
+      "windows": { "installMode": "passive" }
+    }
+  },
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",

@@ -114,13 +114,34 @@ jobs:
 
       - name: Build Tauri NSIS installer
         working-directory: apps/windows
-        run: npm run tauri -- build --bundles nsis
+        shell: pwsh
+        env:
+          DINGTICK_UPDATER_PUBLIC_KEY: ${{ vars.DINGTICK_UPDATER_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (!$env:DINGTICK_UPDATER_PUBLIC_KEY -and !$env:TAURI_SIGNING_PRIVATE_KEY) {
+            Write-Warning "Updater signing is not configured. Only manual updates will be available."
+            npm run tauri -- build --bundles nsis
+          } else {
+            if (!$env:DINGTICK_UPDATER_PUBLIC_KEY -or !$env:TAURI_SIGNING_PRIVATE_KEY) {
+              throw "Both updater keys are required for signed releases"
+            }
+            $override = @{
+              bundle = @{ createUpdaterArtifacts = $true }
+              plugins = @{ updater = @{ pubkey = $env:DINGTICK_UPDATER_PUBLIC_KEY.Trim() } }
+            }
+            $config = Join-Path $env:RUNNER_TEMP "updater.json"
+            $override | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM $config
+            npm run tauri -- build --bundles nsis --config $config
+          }
 
       - name: Collect NSIS installer
         shell: pwsh
         env:
           INPUT_TAG: ${{ inputs.tag }}
           EDITION: ${{ matrix.edition }}
+          UPDATER_KEY: ${{ vars.DINGTICK_UPDATER_PUBLIC_KEY }}
         run: |
           $ErrorActionPreference = "Stop"
           if ($env:INPUT_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
@@ -133,10 +154,13 @@ jobs:
           New-Item -ItemType Directory -Path "dist/windows" -Force | Out-Null
           $name = "DingTick-$env:INPUT_TAG-windows-x64-$env:EDITION-setup.exe"
           Copy-Item -LiteralPath $installers[0].FullName -Destination "dist/windows/$name"
+          if ($env:UPDATER_KEY) {
+            Copy-Item -LiteralPath ($installers[0].FullName + ".sig") -Destination "dist/windows/$name.sig"
+          }
 
       - name: Upload Windows release artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-windows-x64-${{ matrix.edition }}
-          path: dist/windows/*.exe
+          path: dist/windows/*.exe*
           if-no-files-found: error

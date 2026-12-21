@@ -26,22 +26,21 @@
 
 | 能力 | 主命令 | 降级 / 兜底 |
 | --- | --- | --- |
-| 企业加班规则 | `dws --profile <id> attendance +get-complex-overtime-setting --users <userId> --format json` | 接口不可用或无权限时降级默认规则（`startTime=30m`、`roundType=floor`、`stepValue=0.5h`、`overtimeRedressBy=vacation`），UI 标注「企业规则」或「默认规则」 |
+| 企业加班规则 | `dws --profile <id> attendance +get-complex-overtime-setting --users <userId> --format json` | 接口不可用或无权限时降级默认规则（`startTime=30m`、`roundType=floor`、`stepValue=0.5h`、`overtimeRedressBy=vacation`），UI 标注企业规则、部分回退或默认规则 |
 | 部门 ID | `dws --profile <id> contact user get-self --format json`（取 `result[0].orgEmployeeModel.depts[0].deptId`，兼容数组/对象） | 回退 `contact user get --ids <userId> --format json`，再失败标明部门未知，刷新核实后才能提交 |
 | 双路模板发现 | `dws --profile <id> attendance +get-approve-template --type overtime --format json` | 返回为空时回退 `dws --profile <id> oa +search-forms --query 加班 --format json`；多模板按 `profile` 持久化记住选择 |
 | 表单 Schema | `dws --profile <id> oa approval form-schema --process-code <code> --format json` | 遇 `DDBizSuite`、宜搭表单、必填附件/图片或不支持必填控件时进入降级模式，提供 `submitUrl` 或官方 AppLink |
 | 本月已提交防重 | `dws --profile <id> oa approval list-initiated --process-code <code> --start <monthStartISO> --end <extendedEndISO> --cursor 0 --limit 20 --format json` + 对非终止/非拒绝单据调用 `oa approval detail --instance-id <id> --format json` | 核验失败、截断或缺少有效区间时提醒用户勾选确认 |
 | 审批流预演 | `dws --profile <id> oa approval forecast-process --process-code <code> --dept-id <deptId> --form-values '<json>' --format json` | 检测 `targetSelect && required` 时提示暂不支持自动选人并引导「在钉钉打开」 |
-| 用户确认提交 | `dws --profile <id> oa approval create-instance --process-code <code> --dept-id <deptId> --form-values '<json>' --yes --format json` | 无可靠回执时锁定区间，须主动核实完整历史 |
+| 用户确认提交 | `dws --profile <id> oa approval create-instance --process-code <code> --dept-id <deptId> --form-values '<json>' --yes --format json` | 发起前持久化账号、模板、时段和发起时间。有实例编号时同时保存编号。超时、无可靠回执或强退重启后继续保护原时段。空列表、截断及查询失败均不能解除保护 |
 
-`dws v1.0.73` 按发起时间查询，从月初查到月末后 35 天与明天二者中的较早时间，每段不超过 120 天。按 `result.hasMore` 翻页，每段最多 5 页，每页 20 条。按实例去重并复核详情状态，保留 `formValueVOS` 中时间控件的每行区间。以北京时间起日归月，按分钟判断半开区间重叠，重叠禁止提交，同日分段需显式确认。历史状态为 `verifiedEmpty`、`verifiedWithRecords`、`partial` 或 `unknown`。编辑后必须重新预演，正式提交时从快照重建并校验表单。单次区间最多 31 天。
+`dws v1.0.73` 按发起时间查询，从月初查到月末后 35 天与明天二者中的较早时间，每段不超过 120 天。按 `result.hasMore` 翻页，每段最多 5 页，每页 20 条。按实例去重并复核详情状态，保留 `formValueVOS` 中时间控件的每行区间。本地提交记录超出常规查询范围时，另查发起时间附近的历史。查到对应申请后更新回执，收到明确拒绝或已知实例明确撤销后解除保护。以北京时间起日归月，按分钟判断半开区间重叠，重叠禁止提交，同日分段需显式确认。历史状态为 `verifiedEmpty`、`verifiedWithRecords`、`partial` 或 `unknown`。编辑后必须重新预演，正式提交时从快照重建并校验表单。单次区间最多 31 天。
 
 ### 2.3 候选筛选与时长计算
 
-- **候选筛选**：扫描本月考勤打卡记录及今日实时加班状态，取：
-  - `开始时间` = 已确认下班卡点（优先 `adjustedEnd`，其次 `manualEnd`，再次打卡结果中的 `OffDuty.baseCheckTime` / `planCheckTime`），格式 `yyyy-MM-dd HH:mm`；
-  - `结束时间` = 实际下班打卡时间（`OffDuty.userCheckTime`；今日未打下班卡时取当前时间），格式 `yyyy-MM-dd HH:mm`，支持跨午夜。
-  - 计算 `rawMinutes = floor((end - start) / 60s)`（按分钟精度与表单一致），仅保留 `rawMinutes >= startTime` 的记录以过滤正常下班波动噪声。
+- **候选筛选**：工作日开始时间取实际上班卡与下班基准中的较晚者，基准优先用确认卡点，再使用打卡结果的计划下班时间。明确排班休息日按完整打卡时段计算。排班未知时标明暂按工作日计算，法定假日按表单明确选择的类型核算。
+  - 结束时间优先使用实际下班卡。今日有上班卡但还没有下班卡时，可以手动选择标有截止时间的暂估候选。缺卡历史和反序打卡不生成候选，仍可手工填写。
+  - 选用对应日类型的规则，以分钟精度计算。仅保留达到起算门槛且扣除、取整后时长大于零的候选。考勤统计展示打卡估算，申请页另展示企业规则折算结果。
 - **扣除与取整**：
   - 将规则中的 `skipTimeByFrames` 展开到覆盖 `start` 至 `end` 的每一天（跨午夜自动展开相邻日），先合并重叠扣除时段，再与 `[start, end]` 求交集得到 `skippedMinutes`；
   - `effectiveMinutes = max(0, rawMinutes - skippedMinutes)`；

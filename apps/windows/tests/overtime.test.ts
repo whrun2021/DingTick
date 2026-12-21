@@ -7,6 +7,9 @@ import {
   syncDay,
   historyReview,
   draftRule,
+  defaultSelectValues,
+  manualDraft,
+  updateRuleDefaults,
   hasEdits,
   submissionResult,
   parseBeijingDateTime,
@@ -407,4 +410,47 @@ test("native rejections stay editable and only the explicit uncertain outcome lo
   for (const receipt of [{ status: "pending_verification" }, { status: "submitted", instanceId: "synthetic" }]) {
     assert.deepEqual(await submissionResult(Promise.resolve(receipt)), receipt);
   }
+});
+
+test("rule defaults follow the day unless the user chose a compensation option", () => {
+  const day = "2026-06-10";
+  const extra = { id: "unknown", label: "项目", required: true, options: ["甲", "乙"] };
+  const schema = { ...classicSchema, selectFields: [...classicSchema.selectFields, extra] };
+  const selectValues = defaultSelectValues(schema, demoRule.workDay);
+  assert.equal(selectValues["项目"], undefined);
+  const draft = { day, startText: day + " 18:00", endText: day + " 20:00", reason: "模拟", selectValues, extraTextValues: {} };
+  assert.equal(serializeOvertimeFormValues(draft, schema, false).ok, false);
+  assert.equal(draftRule(draft, demoRule, [day]), demoRule.restDay);
+  draft.selectValues["是否法定假日"] = "是";
+  const active = draftRule(draft, demoRule, [day]);
+  assert.equal(active, demoRule.holiday);
+  assert.equal(updateRuleDefaults(draft, schema, active, new Set()).selectValues["加班核算方式"], "申请加班费");
+  const kept = updateRuleDefaults(draft, schema, active, new Set(["加班核算方式"]));
+  assert.equal(kept.selectValues["加班核算方式"], "申请调休");
+  assert.equal(kept.needsReview, true);
+});
+
+test("a daily estimate retains actual times and explains ineligible or missing records", () => {
+  const day = "2026-06-10";
+  const at = (hm: string) => parseBeijingDateTime(day + " " + hm);
+  const hint = { day, startMs: at("09:00"), overtimeStartMs: at("18:00"), endMs: at("18:25"), status: "已完成" };
+  const short = manualDraft(day, hint, classicSchema, demoRule.workDay);
+  assert.equal(short.draft.startText, day + " 18:00");
+  assert.equal(short.draft.endText, day + " 18:25");
+  assert.match(short.message, /25.*30/);
+  const deducted = manualDraft(day, { ...hint, overtimeStartMs: at("20:00"), endMs: at("20:30") }, classicSchema, demoRule.workDay);
+  assert.match(deducted.message, /为零/);
+  const missing = manualDraft(day, undefined, null, demoRule.workDay);
+  assert.match(missing.message, /未取得考勤/);
+  assert.equal(missing.draft.startText.trim(), day);
+});
+
+test("overlap suppresses the unrelated split-period prompt", () => {
+  const day = "2026-06-10";
+  const startText = day + " 18:00", endText = day + " 21:00";
+  const record = { day, startMs: parseBeijingDateTime(startText)!, endMs: parseBeijingDateTime(endText)!, status: "SUBMITTED", title: null, instanceId: "example" };
+  const review = historyReview({ state: "verifiedWithRecords", records: [record], historyTruncated: false },
+    { day, startText, endText, reason: "", selectValues: {}, extraTextValues: {} });
+  assert.match(review.conflict, /重叠/);
+  assert.equal(review.warning, "");
 });

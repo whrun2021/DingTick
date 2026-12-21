@@ -186,7 +186,7 @@ private final class CountdownDial: NSView {
             ring.lineWidth = d * 0.032
             ring.path = path
         }
-        number.font = .monospacedDigitSystemFont(ofSize: d * 0.47, weight: .semibold)
+        number.font = .monospacedSystemFont(ofSize: d * 0.47, weight: .semibold)
         number.frame = NSRect(x: 0, y: (d - number.intrinsicContentSize.height) / 2,
                               width: d, height: number.intrinsicContentSize.height)
         CATransaction.commit()

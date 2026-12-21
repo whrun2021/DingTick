@@ -11,6 +11,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::Mutex;
 
 use crate::core::clock;
@@ -647,6 +648,10 @@ async fn set_autostart(
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OvertimeContextDto {
+    attendance_days: Vec<StatisticsDay>,
+    work_days: Vec<String>,
+    rest_days: Vec<String>,
+    ledger_available: bool,
     rule: OvertimeRule,
     dept_id: String,
     templates: Vec<OvertimeTemplate>,
@@ -661,6 +666,7 @@ struct OvertimeContextDto {
 
 #[derive(Default)]
 struct OvertimeSession {
+    rest_days: Vec<String>,
     generation: u64,
     context: Option<overtime::SubmissionContext>,
     schema: Option<OvertimeFormSchema>,
@@ -779,7 +785,7 @@ async fn overtime_load_context(
         cursor += 7 * 86_400_000;
     }
 
-    let mut load_error = None;
+    let mut load_error = (!ctx.overtime_ledger.available()).then(|| "无法读取防重记录，已暂停提交。请检查本地数据后重启。".to_string());
     let templates = match templates_res {
         Ok(list) => {
             if list.is_empty() {
@@ -829,9 +835,14 @@ async fn overtime_load_context(
         (None, OvertimeHistory::default())
     };
 
+    // Use the same schedule snapshot for candidate generation, display and native validation.
+    let work_days = cached.iter().filter(|s| matches!(s.schedule,Schedule::Work(_)))
+        .map(|s|s.day.clone()).collect();
+    let rest_days: Vec<_> = cached.iter().filter(|s| s.schedule == Schedule::Rest)
+        .map(|s| s.day.clone()).collect();
     let days_vec: Vec<StatisticsDay> = stats_by_day.into_values().collect();
     let today_snap = if today.starts_with(&month) {
-        live_snapshot.as_ref()
+        live_snapshot.as_ref().filter(|_| attendance_errors.is_empty())
     } else {
         None
     };
@@ -851,6 +862,7 @@ async fn overtime_load_context(
         }
         session.schema = schema.clone().filter(|s| s.process_code == *code);
         session.rule = Some(rule.clone());
+        session.rest_days = rest_days.clone();
         session.context = Some(overtime::SubmissionContext {
             account_id: account_id.clone(),
             corp_id: account_id.split(':').next().unwrap_or_default().into(),
@@ -871,6 +883,10 @@ async fn overtime_load_context(
     let candidates = overtime::collect_candidates(&days_vec, today_snap, now_ms, &rule, &applied_by_day);
 
     Ok(OvertimeContextDto {
+        attendance_days: days_vec,
+        work_days,
+        rest_days,
+        ledger_available: ctx.overtime_ledger.available(),
         rule,
         dept_id,
         templates,
@@ -1028,6 +1044,8 @@ async fn overtime_submit_confirmed(
             .any(|(k, v)| k.contains("假日") && v == "是")
         {
             &rules.holiday
+        } else if s.rest_days.contains(&confirmation.day) {
+            &rules.rest_day
         } else {
             &rules.work_day
         };
@@ -1050,6 +1068,129 @@ async fn overtime_submit_confirmed(
         .await
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateRuntimeInfo {
+    arch: &'static str,
+    bundled_dws: Option<bool>,
+    edition: Option<&'static str>,
+    updater_configured: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateProgressEvent {
+    phase: &'static str,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+}
+
+#[tauri::command]
+fn update_runtime_info(ctx: State<'_, Arc<RuntimeContext>>) -> UpdateRuntimeInfo {
+    let updater_configured = !option_env!("DINGTICK_UPDATER_PUBLIC_KEY")
+        .unwrap_or("")
+        .trim()
+        .is_empty();
+    let bundled_dws = ctx
+        .resource_dir
+        .as_ref()
+        .map(|resources| resources.join("dws.exe").is_file());
+    let edition = if cfg!(all(windows, target_arch = "x86_64")) && updater_configured {
+        bundled_dws.map(|bundled| if bundled { "with-dws" } else { "without-dws" })
+    } else {
+        None
+    };
+    UpdateRuntimeInfo {
+        arch: std::env::consts::ARCH,
+        bundled_dws,
+        edition,
+        updater_configured,
+    }
+}
+
+#[tauri::command]
+fn update_edition(ctx: State<'_, Arc<RuntimeContext>>) -> Option<&'static str> {
+    if !cfg!(all(windows, target_arch = "x86_64"))
+        || option_env!("DINGTICK_UPDATER_PUBLIC_KEY").unwrap_or("").trim().is_empty()
+    {
+        return None;
+    }
+    let resources = ctx.resource_dir.as_ref()?;
+    Some(if resources.join("dws.exe").is_file() { "with-dws" } else { "without-dws" })
+}
+
+#[tauri::command]
+async fn install_update(
+    window: tauri::WebviewWindow,
+    ctx: State<'_, Arc<RuntimeContext>>,
+    version: String,
+) -> Result<(), String> {
+    if window.label() != "statistics" || version.split('.').count() != 3
+        || !version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("更新请求无效。".into());
+    }
+    let edition = update_edition(ctx.clone()).ok_or("当前安装包仅支持手动更新。")?;
+    // Installation exits the process. Exclude simultaneous submissions and window closure.
+    let _guard = overtime::SubmitLockGuard::try_acquire(&ctx.overtime_submitting)
+        .map_err(|_| "正在提交加班申请或安装更新，请稍后重试。")?;
+    let emit_progress = |phase: &'static str, downloaded_bytes: u64, total_bytes: Option<u64>| {
+        let _ = window.emit(
+            "updater://progress",
+            UpdateProgressEvent {
+                phase,
+                downloaded_bytes,
+                total_bytes,
+            },
+        );
+    };
+    emit_progress("checking", 0, None);
+    let root = format!("https://github.com/whrun2021/DingTick/releases/download/v{version}");
+    let manifest = format!("{root}/windows-x64-{edition}.json");
+    let updater = window.app_handle().updater_builder()
+        .endpoints(vec![manifest.parse().map_err(|_| "更新地址无效。")?])
+        .map_err(|_| "更新配置无效。")?
+        .timeout(std::time::Duration::from_secs(20))
+        .restart_after_install(true)
+        .build()
+        .map_err(|_| "无法初始化在线更新。")?;
+    let mut update = updater.check().await.map_err(|_| "无法获取更新清单，请重试或手动下载。")?
+        .ok_or("没有可安装的新版本。")?;
+    let expected = format!("{root}/DingTick-v{version}-windows-x64-{edition}-setup.exe");
+    if update.version != version || update.download_url.as_str() != expected {
+        return Err("更新清单与安装包不匹配。".into());
+    }
+    update.timeout = Some(std::time::Duration::from_secs(300));
+    emit_progress("downloading", 0, None);
+    let downloaded = std::sync::atomic::AtomicU64::new(0);
+    let total_seen = std::sync::atomic::AtomicU64::new(0);
+    let mut last_emit = std::time::Instant::now();
+    let package = update.download(
+        |chunk_length, content_length| {
+            let bytes = downloaded.fetch_add(chunk_length as u64, Ordering::Relaxed)
+                .saturating_add(chunk_length as u64);
+            if let Some(total) = content_length {
+                total_seen.store(total, Ordering::Relaxed);
+            }
+            let done = content_length.is_some_and(|total| bytes >= total);
+            if done || last_emit.elapsed() >= std::time::Duration::from_millis(80) {
+                emit_progress("downloading", bytes, content_length);
+                last_emit = std::time::Instant::now();
+            }
+        },
+        || {
+            let bytes = downloaded.load(Ordering::Relaxed);
+            let total = total_seen.load(Ordering::Relaxed);
+            emit_progress("verifying", bytes, (total > 0).then_some(total));
+        },
+    ).await
+        .map_err(|_| "下载或签名校验失败，请重试或手动下载。")?;
+    let package_len = package.len() as u64;
+    emit_progress("installing", package_len, Some(package_len));
+    ctx.flush_pending_pill_pos(true).await;
+    update.install(package).map_err(|_| "无法启动安装程序，请手动下载。".into())
+}
+
 #[tauri::command]
 async fn open_external_url(url: String) -> Result<(), String> {
     let validated = overtime::validate_external_url(&url)?;
@@ -1059,68 +1200,34 @@ async fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn open_overtime(app: AppHandle, day: Option<String>) -> Result<(), String> {
-    static OPEN: Mutex<()> = Mutex::const_new(());
-    let _guard = OPEN.lock().await;
-    let url = match day.as_deref().filter(|s| !s.is_empty()) {
-        Some(d) => format!("overtime.html?day={d}"),
-        None => "overtime.html".to_string(),
-    };
-    let (window, existed) = match app.get_webview_window("overtime") {
-        Some(window) => (window, true),
-        None => (
-            tauri::WebviewWindowBuilder::new(&app, "overtime", tauri::WebviewUrl::App(url.into()))
-                .title("叮刻 · 加班申请")
-                .inner_size(880.0, 680.0)
-                .min_inner_size(780.0, 600.0)
-                .center()
-                .build()
-                .map_err(|e| e.to_string())?,
-            false,
-        ),
-    };
-    if !existed {
-        let submitting = app.state::<Arc<RuntimeContext>>().overtime_submitting.clone();
-        window.on_window_event(move |event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if submitting.load(Ordering::Acquire) {
-                    api.prevent_close();
-                }
-            }
-        });
-    }
-    if window.is_minimized().map_err(|e| e.to_string())? {
-        window.unminimize().map_err(|e| e.to_string())?;
-    }
-    window.show().map_err(|e| e.to_string())?;
-    window.set_focus().map_err(|e| e.to_string())?;
-    if existed {
-        if let Some(d) = day.filter(|s| !s.is_empty()) {
-            let _ = app.emit("overtime://select-day", d);
-        }
-    }
-    if let Some(panel) = app.get_webview_window("main") {
-        let _ = panel.hide();
-    }
-    Ok(())
-}
-
-#[tauri::command]
 async fn open_statistics(app: AppHandle) -> Result<(), String> {
     // WebView2 creation must happen outside the synchronous tray event callback.
     static OPEN: Mutex<()> = Mutex::const_new(());
     let _guard = OPEN.lock().await;
     let window = match app.get_webview_window("statistics") {
         Some(window) => window,
-        None => tauri::WebviewWindowBuilder::new(
-            &app, "statistics", tauri::WebviewUrl::App("statistics.html".into()),
-        )
-        .title("叮刻 · 考勤统计")
-        .inner_size(1120.0, 780.0)
-        .min_inner_size(960.0, 680.0)
-        .center()
-        .build()
-        .map_err(|e| e.to_string())?,
+        None => {
+            let window = tauri::WebviewWindowBuilder::new(
+                &app, "statistics", tauri::WebviewUrl::App("statistics.html".into()),
+            )
+            .title("叮刻 · 工作台")
+            .inner_size(1296.0, 780.0)
+            .min_inner_size(1136.0, 680.0)
+            .theme(Some(tauri::Theme::Dark))
+            .background_color(tauri::window::Color(15, 18, 25, 255))
+            .center()
+            .build()
+            .map_err(|e| e.to_string())?;
+            let submitting = app.state::<Arc<RuntimeContext>>().overtime_submitting.clone();
+            window.on_window_event(move |event| {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    if submitting.load(Ordering::Acquire) {
+                        api.prevent_close();
+                    }
+                }
+            });
+            window
+        }
     };
     if window.is_minimized().map_err(|e| e.to_string())? {
         window.unminimize().map_err(|e| e.to_string())?;
@@ -1170,6 +1277,9 @@ async fn quit_app(app: AppHandle, ctx: State<'_, Arc<RuntimeContext>>) -> Result
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new()
+            .pubkey(option_env!("DINGTICK_UPDATER_PUBLIC_KEY").unwrap_or("").trim())
+            .build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -1194,6 +1304,9 @@ pub fn run() {
                 .map(|p| p.join("state.json"));
             let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
 
+            let overtime_ledger = crate::dingtalk::overtime::SubmissionLedger::open(
+                store_path.as_ref().map(|p| p.with_file_name("overtime-reservations.json")),
+            );
             let mut initial_state = AppState::load(store_path, autostart_enabled);
             if initial_state.account().is_none()
                 && !DingTalkClient::new(resource_dir.clone()).has_executable()
@@ -1232,7 +1345,7 @@ pub fn run() {
                 pending_pill_pos: std::sync::Mutex::new(None),
                 last_panel_blur_ms: AtomicI64::new(0),
                 overtime_submitting: Arc::new(AtomicBool::new(false)),
-                overtime_ledger: Default::default(),
+                overtime_ledger,
                 overtime_session: Default::default(),
             });
             app.manage(ctx.clone());
@@ -1273,13 +1386,12 @@ pub fn run() {
 
             // Build system tray icon and menu
             let item_panel = MenuItemBuilder::with_id("toggle_panel", "显示/隐藏考勤面板").build(app)?;
-            let item_statistics = MenuItemBuilder::with_id("statistics", "考勤统计").build(app)?;
-            let item_overtime = MenuItemBuilder::with_id("overtime", "加班申请").build(app)?;
+            let item_statistics = MenuItemBuilder::with_id("statistics", "工作台").build(app)?;
             let item_pill = MenuItemBuilder::with_id("toggle_pill", "显示/隐藏悬浮胶囊").build(app)?;
             let item_refresh = MenuItemBuilder::with_id("refresh", "立即刷新考勤").build(app)?;
             let item_quit = MenuItemBuilder::with_id("quit", "退出叮刻").build(app)?;
             let tray_menu = MenuBuilder::new(app)
-                .items(&[&item_panel, &item_statistics, &item_overtime, &item_pill, &item_refresh, &item_quit])
+                .items(&[&item_panel, &item_statistics, &item_pill, &item_refresh, &item_quit])
                 .build()?;
 
             let ctx_menu = ctx.clone();
@@ -1292,20 +1404,8 @@ pub fn run() {
                         "toggle_panel" => toggle_window_visibility(app, "main"),
                         "statistics" => {
                             let handle = app.clone();
-                            let context = ctx_menu.clone();
                             tauri::async_runtime::spawn(async move {
-                                let bound = context.state.lock().await.account().is_some();
-                                if !bound || open_statistics(handle.clone()).await.is_err() {
-                                    show_window(&handle, "main");
-                                }
-                            });
-                        }
-                        "overtime" => {
-                            let handle = app.clone();
-                            let context = ctx_menu.clone();
-                            tauri::async_runtime::spawn(async move {
-                                let bound = context.state.lock().await.account().is_some();
-                                if !bound || open_overtime(handle.clone(), None).await.is_err() {
+                                if open_statistics(handle.clone()).await.is_err() {
                                     show_window(&handle, "main");
                                 }
                             });
@@ -1482,7 +1582,9 @@ pub fn run() {
             dismiss_overlay,
             set_autostart,
             open_statistics,
-            open_overtime,
+            update_runtime_info,
+            update_edition,
+            install_update,
             overtime_load_context,
             overtime_history,
             overtime_draft_changed,
