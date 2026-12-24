@@ -1,4 +1,5 @@
 import type {
+  AppliedOvertimeRecord,
   AttendanceHint,
   OvertimeCandidate,
   OvertimeHistory,
@@ -250,24 +251,24 @@ export function serializeOvertimeFormValues(
   const trimmedReason = draft.reason.trim();
   if (!schema.reasonField) return { ok: false, error: "模板缺少明确的加班原因字段" };
   const reasonLabel = schema.reasonField.label;
-  if (!trimmedReason) {
-    if (forForecast) {
-      map[reasonLabel] = FORECAST_PLACEHOLDER_REASON;
-    } else {
-      return { ok: false, error: "请先由本人填写「加班原因」，系统不会自动代填。" };
-    }
+  if (forForecast) {
+    map[reasonLabel] = FORECAST_PLACEHOLDER_REASON;
+  } else if (!trimmedReason) {
+    return { ok: false, error: "请先由本人填写「加班原因」，系统不会自动代填。" };
   } else {
     map[reasonLabel] = trimmedReason;
   }
 
-  for (const extra of schema.extraTextFields) {
-    const val = (draft.extraTextValues[extra.label] ?? "").trim();
-    if (!val) {
-      if (!forForecast && extra.required) {
-        return { ok: false, error: `请填写必填项「${extra.label}」。` };
+  if (!forForecast) {
+    for (const extra of schema.extraTextFields) {
+      const val = (draft.extraTextValues[extra.label] ?? "").trim();
+      if (!val) {
+        if (extra.required) {
+          return { ok: false, error: `请填写必填项「${extra.label}」。` };
+        }
+      } else {
+        map[extra.label] = val;
       }
-    } else {
-      map[extra.label] = val;
     }
   }
 
@@ -279,6 +280,18 @@ export function serializeOvertimeFormValues(
     sorted[key] = map[key];
   }
   return { ok: true, json: JSON.stringify(sorted) };
+}
+
+export function buildForecastKey(
+  accountId: string,
+  deptId: string,
+  draft: OvertimeDraft,
+  schema: OvertimeFormSchema | null
+): string | null {
+  if (!accountId || !deptId || deptId === "-1" || !schema?.isFullSupport) return null;
+  const serialized = serializeOvertimeFormValues(draft, schema, true);
+  if (!serialized.ok) return null;
+  return JSON.stringify([accountId, schema.processCode, deptId, serialized.json]);
 }
 
 export function buildDingTalkAppLink(corpId: string, processCode: string): string | null {
@@ -534,4 +547,90 @@ export function beginConfirmedSubmit(
 export function invalidateSubmission(current: SubmissionState): SubmissionState {
   if (current.kind === "submitting" || current.kind === "idle") return current;
   return { kind: "idle" };
+}
+
+export type LocalRecordStatusTone = "warning" | "brand" | "success" | "muted";
+
+export function localRecordStatusMeta(status: string): {
+  label: string;
+  tone: LocalRecordStatusTone;
+  inactive: boolean;
+} {
+  switch (status.toUpperCase()) {
+    case "PENDING":
+    case "SENDING":
+      return { label: "待核实", tone: "warning", inactive: false };
+    case "SUBMITTED":
+      return { label: "已提交", tone: "brand", inactive: false };
+    case "RUNNING":
+    case "NEW":
+      return { label: "审批中", tone: "brand", inactive: false };
+    case "COMPLETED":
+      return { label: "已通过", tone: "success", inactive: false };
+    case "INACTIVE":
+      return { label: "已失效", tone: "muted", inactive: true };
+    default:
+      return { label: "已申请", tone: "brand", inactive: false };
+  }
+}
+
+export function formatElapsedDuration(minutes: number): string {
+  const mins = Math.max(0, Math.round(minutes));
+  if (mins === 0) return "";
+  if (mins < 60) return `${mins}m`;
+  if (mins % 60 === 0) return `${mins / 60}h`;
+  return `${Math.floor(mins / 60)}h ${mins % 60}m`;
+}
+
+export function describeRecordSpan(startMs: number, endMs: number): {
+  startDay: string;
+  timeRange: string;
+  isNextDay: boolean;
+  elapsedMinutes: number;
+  elapsedLabel: string;
+} {
+  const startText = formatBeijingDateTime(startMs);
+  const endText = formatBeijingDateTime(endMs);
+  const startDay = startText.slice(0, 10);
+  const endDay = endText.slice(0, 10);
+  const startClock = startText.slice(11, 16);
+  const endClock = endText.slice(11, 16);
+  const dayDiff = Math.round(
+    (Date.parse(`${endDay}T00:00:00Z`) - Date.parse(`${startDay}T00:00:00Z`)) / 86_400_000
+  );
+  const timeRange =
+    dayDiff === 0 || dayDiff === 1
+      ? `${startClock}–${endClock}`
+      : `${startClock}–${endDay.slice(5)} ${endClock}`;
+  const elapsedMinutes = Math.max(0, Math.round((endMs - startMs) / 60_000));
+  return {
+    startDay,
+    timeRange,
+    isNextDay: dayDiff === 1,
+    elapsedMinutes,
+    elapsedLabel: formatElapsedDuration(elapsedMinutes),
+  };
+}
+
+export function summarizeLocalRecords(records: AppliedOvertimeRecord[]): {
+  totalCount: number;
+  activeCount: number;
+  inactiveCount: number;
+  activeMinutes: number;
+  activeDurationLabel: string;
+} {
+  let activeCount = 0;
+  let activeMinutes = 0;
+  for (const record of records) {
+    if (localRecordStatusMeta(record.status).inactive) continue;
+    activeCount += 1;
+    activeMinutes += Math.max(0, Math.round((record.endMs - record.startMs) / 60_000));
+  }
+  return {
+    totalCount: records.length,
+    activeCount,
+    inactiveCount: records.length - activeCount,
+    activeMinutes,
+    activeDurationLabel: formatElapsedDuration(activeMinutes),
+  };
 }

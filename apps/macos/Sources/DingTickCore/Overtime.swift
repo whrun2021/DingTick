@@ -733,26 +733,26 @@ public enum OvertimeSerializer {
 
         let trimmedReason = draft.reason.trimmingCharacters(in: .whitespacesAndNewlines)
         if let reasonField = schema.reasonField {
-            if trimmedReason.isEmpty {
-                if forForecast {
-                    map[reasonField.label] = forecastPlaceholderReason
-                } else {
-                    throw OvertimeValidationError.emptyReason
-                }
+            if forForecast {
+                map[reasonField.label] = forecastPlaceholderReason
+            } else if trimmedReason.isEmpty {
+                throw OvertimeValidationError.emptyReason
             } else {
                 map[reasonField.label] = trimmedReason
             }
         } else { throw OvertimeValidationError.missingRequiredField("加班原因") }
 
-        for extra in schema.extraTextFields {
-            let value = (draft.extraTextValues[extra.label] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if value.isEmpty {
-                if !forForecast && extra.required {
-                    throw OvertimeValidationError.missingRequiredField(extra.label)
+        if !forForecast {
+            for extra in schema.extraTextFields {
+                let value = (draft.extraTextValues[extra.label] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if value.isEmpty {
+                    if extra.required {
+                        throw OvertimeValidationError.missingRequiredField(extra.label)
+                    }
+                    // Optional empty text fields are omitted from payload.
+                } else {
+                    map[extra.label] = value
                 }
-                // Optional empty text fields are omitted from payload.
-            } else {
-                map[extra.label] = value
             }
         }
 
@@ -760,6 +760,18 @@ public enum OvertimeSerializer {
             throw OvertimeValidationError.emptyReason
         }
         return try jsonString(map)
+    }
+
+    public static func forecastKey(
+        accountID: String,
+        deptID: String,
+        draft: OvertimeDraft,
+        schema: OvertimeFormSchema
+    ) -> String? {
+        guard !accountID.isEmpty, !deptID.isEmpty, deptID != "-1", schema.supportLevel.isFull,
+              let formJSON = try? serializeFormValues(draft: draft, schema: schema, forForecast: true)
+        else { return nil }
+        return try? jsonString([accountID, schema.processCode, deptID, formJSON])
     }
 
     public static func buildAppLink(corpID: String, processCode: String) -> URL? {

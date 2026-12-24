@@ -4,7 +4,6 @@ import DingTickCore
 
 struct AttendancePanel: View {
     var model: AppModel
-    let preview: (Punch) -> Void
     let openWorkbench: () -> Void
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -12,7 +11,6 @@ struct AttendancePanel: View {
     @State private var editing = false
     @State private var manualTime = ""
     @State private var manualError = false
-    @State private var showSettings = false
 
     private var effectiveColorScheme: ColorScheme {
         model.skin == .springFestival ? .dark : colorScheme
@@ -28,33 +26,26 @@ struct AttendancePanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if showSettings {
-                settingsHeader
-                panelDivider
+            header
+            panelDivider
+            if let snapshot = model.snapshot {
                 ScrollView(.vertical, showsIndicators: true) {
-                    settings
+                    attendance(snapshot, timer: model.timer)
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 11)
+                        .padding(.vertical, 10)
                 }
-                settingsFooter
             } else {
-                header
-                panelDivider
-                if let snapshot = model.snapshot {
-                    ScrollView(.vertical, showsIndicators: true) {
-                        attendance(snapshot, timer: model.timer)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                    }
-                    footer(snapshot)
-                } else {
-                    ScrollView(.vertical, showsIndicators: true) {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 10) {
                         onboardingCard
-                            .padding(16)
+                        if model.loginStatus != .enabled {
+                            autostartBanner
+                        }
                     }
-                    disconnectedFooter
+                    .padding(16)
                 }
             }
+            quitFooter
         }
         // AppKit can reenter layout if the menu bar window shrinks with its content.
         .frame(width: 400, height: 568)
@@ -115,23 +106,24 @@ struct AttendancePanel: View {
                 .frame(width: 24, height: 24)
                 .shadow(color: iconShadowColor.opacity(0.28), radius: 4, x: 0, y: 1.5)
 
-                HStack(spacing: 5) {
+                VStack(alignment: .leading, spacing: 1) {
                     Text("叮刻")
-                        .font(.system(size: 14, weight: .semibold, design: .rounded))
-                    Text("·")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                        .lineLimit(1)
                     Text(formattedHeaderDate)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 10.5, weight: .medium))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 6)
 
             HStack(spacing: 6) {
+                if model.snapshot != nil && !model.needsReconnect {
+                    headerRefreshButton
+                }
                 Button(action: openWorkbench) {
                     Label("工作台", systemImage: "rectangle.split.2x1")
                 }
@@ -142,6 +134,65 @@ struct AttendancePanel: View {
         }
         .padding(.horizontal, 16)
         .frame(height: 48)
+    }
+
+    private var headerRefreshButton: some View {
+        let urgent = model.overlay != nil
+        return Button {
+            model.refresh(recheckBreaks: true)
+        } label: {
+            Group {
+                if model.syncing {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.75)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+            }
+            .frame(width: 14, height: 14)
+        }
+        .buttonStyle(
+            TactileActionButtonStyle(
+                variant: urgent ? .prominent(accent: phase.accent) : .secondary,
+                compact: true,
+                iconOnly: true
+            )
+        )
+        .disabled(model.syncing || model.connecting)
+        .help(model.syncing ? "同步中…" : (urgent ? "立即同步" : "刷新考勤"))
+        .accessibilityLabel(model.syncing ? "同步中" : (urgent ? "立即同步" : "刷新考勤"))
+    }
+
+    private var quitFooter: some View {
+        VStack(spacing: 0) {
+            panelDivider
+            Button {
+                NSApplication.shared.terminate(nil)
+            } label: {
+                HStack {
+                    Label("退出叮刻", systemImage: "power")
+                    Spacer()
+                    Text("⌘Q")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(palette.pillFill)
+                        }
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(TactileActionButtonStyle(variant: .destructive, fullWidth: true))
+            .keyboardShortcut("q", modifiers: .command)
+            .disabled(model.overtimeSubmitting || model.installingUpdate)
+            .padding(.horizontal, 16)
+            .frame(height: 50)
+            .background(palette.footerBackground)
+        }
     }
 
     private var formattedHeaderDate: String {
@@ -165,6 +216,11 @@ struct AttendancePanel: View {
                 overlayBanner(for: punch)
             }
 
+            if model.loginStatus != .enabled {
+                autostartBanner
+            }
+
+            if let issue = model.databaseIssue { warning(issue) }
             syncStatus(snapshot)
 
             punchCardsRow(snapshot)
@@ -439,6 +495,55 @@ struct AttendancePanel: View {
         .bentoCard(cornerRadius: 14, tint: tint)
     }
 
+    private var autostartBanner: some View {
+        let dark = effectiveColorScheme == .dark
+        let pendingApproval = model.loginStatus == .requiresApproval
+        let tint = palette.warning
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(tint.opacity(dark ? 0.22 : 0.14))
+                    Image(systemName: pendingApproval ? "exclamationmark.shield.fill" : "bolt.badge.clock.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(tint)
+                }
+                .frame(width: 26, height: 26)
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(pendingApproval ? "登录时启动待批准" : "未开启登录时启动")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(pendingApproval ? "请在系统设置中批准叮刻登录项" : "重启后将无法自动预警上班打卡")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                Button(pendingApproval ? "去批准" : "立即开启") {
+                    if pendingApproval {
+                        model.openLoginSettings()
+                    } else {
+                        model.setLogin(true)
+                    }
+                }
+                .buttonStyle(TactileActionButtonStyle(variant: .prominent(accent: tint), compact: true))
+                .fixedSize()
+            }
+
+            if let message = model.loginMessage {
+                warning(message)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .bentoCard(cornerRadius: 14, tint: tint)
+    }
+
     @ViewBuilder
     private func syncStatus(_ snapshot: Snapshot) -> some View {
         if model.needsReconnect {
@@ -462,7 +567,14 @@ struct AttendancePanel: View {
                         warning("打卡记录 · " + error.recoveryMessage)
                     }
                     if model.syncHealth.retryDelay != nil {
-                        Text("将自动重试").font(.caption).foregroundStyle(.secondary)
+                        let hint = if model.canRemindOffline {
+                            "按本地排班提醒，联网后自动核对打卡记录。"
+                        } else if snapshot.schedule == .pending {
+                            "暂无今日排班，无法离线提醒。将自动重试。"
+                        } else {
+                            "将自动重试"
+                        }
+                        Text(hint).font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 .padding(12)
@@ -588,6 +700,26 @@ struct AttendancePanel: View {
                     ),
                     muted: true
                 )
+                if model.loginStatus == .enabled {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "power")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 14)
+                        Text("登录时启动")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.tertiary)
+                        Spacer(minLength: 8)
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(palette.success)
+                                .frame(width: 5.5, height: 5.5)
+                            Text("已开启")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(palette.success)
+                        }
+                    }
+                }
             }
             .padding(.horizontal, 13)
             .padding(.vertical, 9)
@@ -699,139 +831,6 @@ struct AttendancePanel: View {
         manualError = editing
     }
 
-    // MARK: - Footer Dock
-
-    @ViewBuilder
-    private func footerSyncStatus(_ snapshot: Snapshot) -> some View {
-        let scheduleVerified = model.syncHealth.scheduleVerified
-        let punchesVerified = model.syncHealth.punchesVerified
-        let scheduleTime = snapshot.scheduleCheckedAt
-        let punchesTime = snapshot.punchesCheckedAt
-        let schedulePending = !scheduleVerified && (scheduleTime != nil || model.issue != nil)
-        let punchesPending = !punchesVerified && (punchesTime != nil || model.punchIssue != nil)
-        let closeInTime: Bool = {
-            guard let s = scheduleTime, let p = punchesTime else { return false }
-            return abs(s.timeIntervalSince(p)) <= 10
-        }()
-        let tooltip = "排班 " + syncDetailValue(scheduleTime, verified: scheduleVerified, failed: model.issue != nil)
-            + " · 打卡 " + syncDetailValue(punchesTime, verified: punchesVerified, failed: model.punchIssue != nil)
-
-        Group {
-            if scheduleVerified && punchesVerified,
-               let s = scheduleTime, let p = punchesTime, closeInTime {
-                syncSummaryRow(dot: palette.success, title: "已同步", label: WorkClock.time(max(s, p), seconds: true), pending: false)
-            } else if !schedulePending && !punchesPending && scheduleTime == nil && punchesTime == nil {
-                syncSummaryRow(dot: .secondary, title: "尚未同步", label: nil, pending: false)
-            } else if schedulePending && punchesPending && ((scheduleTime == nil && punchesTime == nil) || closeInTime) {
-                let latest: Date? = switch (scheduleTime, punchesTime) {
-                case let (s?, p?): max(s, p)
-                case let (s?, nil): s
-                case let (nil, p?): p
-                case (nil, nil): nil
-                }
-                syncSummaryRow(
-                    dot: palette.warning,
-                    title: nil,
-                    label: latest.map { WorkClock.time($0, seconds: true) },
-                    pending: true
-                )
-            } else {
-                VStack(alignment: .leading, spacing: 3) {
-                    syncLine("排班", scheduleTime, verified: scheduleVerified, failed: model.issue != nil)
-                    syncLine("打卡", punchesTime, verified: punchesVerified, failed: model.punchIssue != nil)
-                }
-            }
-        }
-        .help(tooltip)
-    }
-
-    private func syncSummaryRow(dot: Color, title: String?, label: String?, pending: Bool) -> some View {
-        HStack(spacing: 5) {
-            Circle().fill(dot)
-                .frame(width: 5, height: 5)
-            if let title { Text(title) }
-            if let label { Text(label).monospacedDigit() }
-            if pending { Text("待确认").foregroundStyle(palette.warning) }
-        }
-        .font(.system(size: 11, weight: .medium))
-        .foregroundStyle(.secondary)
-        .lineLimit(1)
-        .accessibilityElement(children: .combine)
-    }
-
-    private func syncLine(_ title: String, _ time: Date?, verified: Bool, failed: Bool) -> some View {
-        let pending = !verified && (time != nil || failed)
-        let label = time.map { WorkClock.time($0, seconds: true) } ?? "尚未同步"
-        return HStack(spacing: 5) {
-            Circle().fill(pending ? palette.warning : verified ? palette.success : Color.secondary)
-                .frame(width: 5, height: 5)
-            Text(title)
-            Text(label).monospacedDigit()
-            if pending { Text("待确认").foregroundStyle(palette.warning) }
-        }
-        .font(.system(size: 11, weight: .medium))
-        .foregroundStyle(.secondary)
-        .lineLimit(1)
-        .accessibilityElement(children: .combine)
-    }
-
-    private func footer(_ snapshot: Snapshot) -> some View {
-        VStack(spacing: 0) {
-            panelDivider
-            HStack(spacing: 8) {
-                footerSyncStatus(snapshot)
-                Spacer()
-                if !model.needsReconnect {
-                    refreshButton(model.syncing ? "同步中" : (model.overlay == nil ? "刷新" : "立即同步"))
-                        .buttonStyle(TactileActionButtonStyle(variant: .prominent(accent: phase.accent)))
-                }
-                settingsButton
-            }
-            .padding(.horizontal, 16)
-            .frame(height: 50)
-            .background(palette.footerBackground)
-        }
-    }
-
-    private var disconnectedFooter: some View {
-        VStack(spacing: 0) {
-            panelDivider
-            HStack {
-                Text("未连接账号")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                settingsButton
-            }
-            .padding(.horizontal, 16)
-            .frame(height: 50)
-            .background(palette.footerBackground)
-        }
-    }
-
-    private func refreshButton(_ title: String) -> some View {
-        Button {
-            model.refresh(recheckBreaks: true)
-        } label: {
-            HStack(spacing: 5) {
-                RefreshGlyph(spinning: model.syncing)
-                Text(title)
-            }
-        }
-        .disabled(model.syncing || model.connecting)
-    }
-
-    private var settingsButton: some View {
-        Button {
-            editing = false
-            manualError = false
-            showSettings = true
-        } label: {
-            Label("设置", systemImage: "gearshape")
-        }
-        .buttonStyle(TactileActionButtonStyle(variant: .secondary))
-    }
-
     // MARK: - Onboarding & Connection
 
     private var onboardingCard: some View {
@@ -871,7 +870,7 @@ struct AttendancePanel: View {
 
     @ViewBuilder
     private var connection: some View {
-        if let accounts = model.accounts, !accounts.isEmpty {
+        if model.showPopoverAccountPicker, let accounts = model.accounts, !accounts.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 Text("选择要绑定的钉钉账号")
                     .font(.callout.weight(.semibold))
@@ -880,7 +879,6 @@ struct AttendancePanel: View {
                         ForEach(accounts) { account in
                             Button {
                                 model.bind(account)
-                                showSettings = false
                             } label: {
                                 HStack {
                                     Image(systemName: "person.crop.circle.fill")
@@ -919,13 +917,13 @@ struct AttendancePanel: View {
                 if model.issue == .missingCLI, model.account == nil { warning(DingTalkError.missingCLI.message) }
                 HStack(spacing: 8) {
                     Button(model.account == nil ? "扫码连接钉钉" : "重新连接钉钉") {
-                        model.discoverAccounts(signIn: true)
+                        model.discoverAccounts(signIn: true, forPopover: true)
                     }
                     .buttonStyle(TactileActionButtonStyle(variant: .prominent(accent: palette.brandPrimary)))
                     .disabled(model.syncing)
 
                     if model.account == nil || model.needsReconnect {
-                        Button("使用已登录账号") { model.discoverAccounts(signIn: false) }
+                        Button("使用已登录账号") { model.discoverAccounts(signIn: false, forPopover: true) }
                             .buttonStyle(TactileActionButtonStyle(variant: .secondary))
                             .disabled(model.syncing)
                     }
@@ -938,193 +936,6 @@ struct AttendancePanel: View {
                     }
                 }
             }
-        }
-    }
-
-    // MARK: - Settings
-
-    private var settingsHeader: some View {
-        HStack {
-            Button {
-                showSettings = false
-            } label: {
-                Label("返回考勤", systemImage: "chevron.left")
-            }
-            .buttonStyle(TactileActionButtonStyle(variant: .secondary, compact: true))
-
-            Spacer()
-
-            Text("设置")
-                .font(.system(size: 14, weight: .semibold, design: .rounded))
-        }
-        .padding(.horizontal, 16)
-        .frame(height: 48)
-    }
-
-    private var settings: some View {
-        let dark = effectiveColorScheme == .dark
-        return VStack(alignment: .leading, spacing: 9) {
-            SkinPickerCard(selectedSkin: model.skin, onSelect: selectSkin)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("钉钉账号")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-
-                if let account = model.account {
-                    HStack(spacing: 8) {
-                        ZStack {
-                            Circle()
-                                .fill(phase.accent.opacity(dark ? 0.20 : 0.14))
-                            Image(systemName: "person.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(phase.accent)
-                        }
-                        .frame(width: 24, height: 24)
-
-                        Text(account.label)
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(.primary)
-                    }
-                } else {
-                    Text("尚未绑定钉钉账号")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-
-                connection
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .bentoCard(cornerRadius: 15)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("提醒与启动")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-
-                HStack {
-                    Label("上班打卡提醒", systemImage: "alarm")
-                        .font(.callout.weight(.medium))
-                    Spacer()
-                    Picker(
-                        "上班打卡提醒",
-                        selection: Binding(
-                            get: { model.startReminderLeadMinutes },
-                            set: { model.setStartReminderLeadMinutes($0) }
-                        )
-                    ) {
-                        ForEach(Snapshot.startReminderLeadOptions, id: \.self) { minutes in
-                            Text(startReminderLeadLabel(minutes)).tag(minutes)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .fixedSize()
-                }
-
-                Text("开机、解锁或到达该时段时，若未打上班卡将触发全屏红光提醒。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                HStack(spacing: 10) {
-                    Button { preview(.start) } label: {
-                        Label("预览上班提醒", systemImage: "sunrise.fill")
-                    }
-                    .buttonStyle(TactileActionButtonStyle(variant: .secondary, fullWidth: true))
-
-                    Button { preview(.end) } label: {
-                        Label("预览下班提醒", systemImage: "sunset.fill")
-                    }
-                    .buttonStyle(TactileActionButtonStyle(variant: .secondary, fullWidth: true))
-                }
-                .disabled(model.overlay != nil)
-
-                Text(model.overlay == nil ? "预览会自动结束，不影响实际提醒。下班预览含 3 秒倒计时。" : "当前正在提醒，结束后可预览。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Rectangle()
-                    .fill(palette.divider)
-                    .frame(height: 0.5)
-
-                HStack {
-                    Label("下班卡点核对通知", systemImage: "bell.badge")
-                        .font(.callout.weight(.medium))
-                    Spacer()
-                    if model.notificationsAllowed {
-                        Text("已开启")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(palette.success)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background {
-                                Capsule().fill(palette.success.opacity(0.14))
-                            }
-                    } else {
-                        Button(model.notifications == .denied ? "打开系统设置" : "允许通知") {
-                            model.requestNotifications()
-                        }
-                        .buttonStyle(TactileActionButtonStyle(variant: .tinted(phase.accent), compact: true))
-                    }
-                }
-
-                if !model.notificationsAllowed {
-                    Text("下班卡点核对通知未开启，开启后可在到点时收到系统通知。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                if let message = model.notificationMessage { warning(message) }
-
-                Rectangle()
-                    .fill(palette.divider)
-                    .frame(height: 0.5)
-
-                Toggle("登录时启动", isOn: Binding(get: { model.startsAtLogin }, set: { model.setLogin($0) }))
-                    .toggleStyle(.switch)
-                    .font(.callout.weight(.medium))
-
-                if model.loginStatus == .requiresApproval {
-                    Button("在系统设置中批准登录项") { model.openLoginSettings() }
-                        .buttonStyle(TactileActionButtonStyle(variant: .tinted(palette.warning), compact: true))
-                }
-                if let message = model.loginMessage { warning(message) }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .bentoCard(cornerRadius: 15)
-
-        }
-    }
-
-    private var settingsFooter: some View {
-        VStack(spacing: 0) {
-            panelDivider
-            Button {
-                NSApplication.shared.terminate(nil)
-            } label: {
-                HStack {
-                    Label("退出叮刻", systemImage: "power")
-                    Spacer()
-                    Text("⌘Q")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background {
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(palette.pillFill)
-                        }
-                }
-                .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(TactileActionButtonStyle(variant: .destructive, fullWidth: true))
-            .keyboardShortcut("q", modifiers: .command)
-            .padding(.horizontal, 16)
-            .frame(height: 50)
-            .background(palette.footerBackground)
         }
     }
 
@@ -1195,10 +1006,17 @@ struct AttendancePanel: View {
         }
     }
 
+    private func syncTimeLabel(_ time: Date) -> String {
+        if time < model.todayStart {
+            return "\(WorkClock.day(time).suffix(5)) \(WorkClock.time(time))"
+        }
+        return WorkClock.time(time, seconds: true)
+    }
+
     private func syncDetailValue(_ time: Date?, verified: Bool, failed: Bool) -> String {
         let pending = !verified && (time != nil || failed)
         guard let time else { return pending ? "待确认" : "尚未同步" }
-        let label = WorkClock.time(time, seconds: true)
+        let label = syncTimeLabel(time)
         return pending ? "\(label) · 待确认" : label
     }
 
@@ -1221,26 +1039,5 @@ struct AttendancePanel: View {
 
     private func clockTime(_ date: Date) -> String {
         WorkClock.time(date, seconds: WorkClock.calendar.component(.second, from: date) != 0)
-    }
-
-    private func startReminderLeadLabel(_ minutes: Int) -> String {
-        if minutes <= 0 { return "上班准点" }
-        if minutes >= 60 && minutes % 60 == 0 { return "提前 \(minutes / 60) 小时" }
-        return "提前 \(minutes) 分钟"
-    }
-}
-
-private struct RefreshGlyph: View {
-    let spinning: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        let shouldSpin = spinning && !reduceMotion
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldSpin)) { timeline in
-            let elapsed = timeline.date.timeIntervalSinceReferenceDate
-            let angle = shouldSpin ? (elapsed.truncatingRemainder(dividingBy: 0.9) / 0.9) * 360 : 0
-            Image(systemName: "arrow.clockwise")
-                .rotationEffect(.degrees(angle))
-        }
     }
 }

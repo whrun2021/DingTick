@@ -1,0 +1,95 @@
+{
+  "errcode": 0,
+  "errorMessage": "ok",
+  "result": {
+    "attachedProcessInstanceIds": [],
+    "businessId": "202606101830000001",
+    "createTime": 1781100000000,
+    "formValueVOS": [
+      {
+        "componentType": "TableField",
+        "name": "明细",
+        "value": "[{\"rowNumber\":\"TableField-DEMO-0\",\"rowValue\":[{\"key\":\"DDDateRangeField-DEMO\",\"label\":\"[\\\"开始时间\\\",\\\"结束时间\\\"]\",\"value\":\"[\\\"2026-06-10 18:30\\\",\\\"2026-06-10 20:30\\\",null]\"}]}]"
+      },
+      {
+        "componentType": "DDSelectField",
+        "name": "加班核算方式",
+        "value": "申请调休"
+      },
+      {
+        "componentType": "TextField",
+        "name": "加班原因",
+        "value": "版本发布联调"
+      },
+      {
+        "componentType": "SignatureField",
+        "name": "申请人签字",
+        "value": "https://down-cdn.dingtalk.com/ddmedia/demo-sign.png"
+      },
+      {
+        "componentType": "DDPhotoField",
+        "name": "现场图片",
+        "value": "[\"https://static.dingtalk.com/a.jpg\",\"https://static.dingtalk.com/b.jpg\"]"
+      },
+      {
+        "componentType": "TextField",
+        "name": "空白备注",
+        "value": ""
+      }
+    ],
+    "operationRecords": [
+      {
+        "activityId": null,
+        "ccUserIds": [],
+        "date": 1781100000000,
+        "remark": null,
+        "result": "NONE",
+        "showName": "提交申请",
+        "type": "START_PROCESS_INSTANCE",
+        "userId": "user_demo_1"
+      },
+      {
+        "activityId": "act_mgr",
+        "ccUserIds": [null],
+        "date": 1781105000000,
+        "remark": "同意调休",
+        "result": "AGREE",
+        "showName": "部门主管",
+        "type": "EXECUTE_TASK_NORMAL",
+        "userId": "user_mgr_1"
+      },
+      {
+        "activityId": "act_cc",
+        "ccUserIds": [null, "u1", "u2"],
+        "date": 1781105100000,
+        "remark": null,
+        "result": "NONE",
+        "showName": "抄送人",
+        "type": "PROCESS_CC",
+        "userId": "user_demo_1"
+      }
+    ],
+    "originatorDeptId": "900101",
+    "originatorDeptName": "研发组",
+    "originatorUserid": "user_demo_1",
+    "processCode": "PROC-DEMO-OT",
+    "processInstanceId": "INST-DEMO-SUB-001",
+    "processInstanceResult": "agree",
+    "processInstanceTitle": "INST-DEMO-SUB-001",
+    "status": "COMPLETED",
+    "tasks": [
+      {
+        "taskId": 2001,
+        "taskResult": "AGREE",
+        "taskStatus": "COMPLETED",
+        "userId": "user_mgr_1"
+      },
+      {
+        "taskId": 2002,
+        "taskResult": "NONE",
+        "taskStatus": "RUNNING",
+        "userId": "user_mgr_2"
+      }
+    ]
+  }
+}

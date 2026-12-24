@@ -587,15 +587,13 @@ pub fn serialize_form_values(
 
     let trimmed_reason = draft.reason.trim();
     if let Some(reason_field) = schema.reason_field.as_ref() {
-        if trimmed_reason.is_empty() {
-            if for_forecast {
-                map.insert(
-                    reason_field.label.clone(),
-                    FORECAST_PLACEHOLDER_REASON.to_string(),
-                );
-            } else {
-                return Err(OvertimeValidationError::EmptyReason);
-            }
+        if for_forecast {
+            map.insert(
+                reason_field.label.clone(),
+                FORECAST_PLACEHOLDER_REASON.to_string(),
+            );
+        } else if trimmed_reason.is_empty() {
+            return Err(OvertimeValidationError::EmptyReason);
         } else {
             map.insert(reason_field.label.clone(), trimmed_reason.to_string());
         }
@@ -603,18 +601,20 @@ pub fn serialize_form_values(
         return Err(OvertimeValidationError::EmptyReason);
     }
 
-    for extra in &schema.extra_text_fields {
-        let val = draft
-            .extra_text_values
-            .get(&extra.label)
-            .map(|s| s.trim())
-            .unwrap_or("");
-        if val.is_empty() {
-            if !for_forecast && extra.required {
-                return Err(OvertimeValidationError::MissingRequiredField(extra.label.clone()));
+    if !for_forecast {
+        for extra in &schema.extra_text_fields {
+            let val = draft
+                .extra_text_values
+                .get(&extra.label)
+                .map(|s| s.trim())
+                .unwrap_or("");
+            if val.is_empty() {
+                if extra.required {
+                    return Err(OvertimeValidationError::MissingRequiredField(extra.label.clone()));
+                }
+            } else {
+                map.insert(extra.label.clone(), val.to_string());
             }
-        } else {
-            map.insert(extra.label.clone(), val.to_string());
         }
     }
 
@@ -802,13 +802,52 @@ pub struct OvertimeSubmissionConfirmation {
     pub summary_text: String,
 }
 
-// Keep the canonical values themselves so that no hash collision can authorize a different draft.
+// Keep the canonical routing values themselves so that no hash collision can authorize a different route.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ForecastCacheKey {
+    account_id: String,
+    corp_id: String,
+    dept_id: String,
+    generation: u64,
+    process_code: String,
+    form: String,
+}
+
+impl ForecastCacheKey {
+    fn new(
+        context: &SubmissionContext,
+        schema: &OvertimeFormSchema,
+        draft: &OvertimeDraft,
+    ) -> Result<Self, String> {
+        let (start, end) = draft.parsed_interval().ok_or("时间无效")?;
+        let normalized = OvertimeDraft {
+            day: clock::day(start),
+            start_text: clock::format_date_time(start),
+            end_text: clock::format_date_time(end),
+            ..draft.clone()
+        };
+        let form = serialize_form_values(&normalized, schema, true).map_err(|e| e.to_string())?;
+        Ok(Self {
+            account_id: context.account_id.clone(),
+            corp_id: context.corp_id.clone(),
+            dept_id: context.dept_id.clone(),
+            generation: context.generation,
+            process_code: schema.process_code.clone(),
+            form,
+        })
+    }
+}
+
+struct CachedForecast {
+    schema: OvertimeFormSchema,
+    forecast: OvertimeForecast,
+}
+
 #[derive(PartialEq, Eq)]
 struct ForecastBinding {
     version: u64,
     context: SubmissionContext,
     schema: OvertimeFormSchema,
-    draft: OvertimeDraft,
     form: String,
     forecast: OvertimeForecast,
 }
@@ -822,18 +861,17 @@ impl ForecastBinding {
         forecast: &OvertimeForecast,
     ) -> Result<Self, String> {
         let (start, end) = draft.parsed_interval().ok_or("时间无效")?;
-        let draft = OvertimeDraft {
+        let normalized = OvertimeDraft {
             day: clock::day(start),
             start_text: clock::format_date_time(start),
             end_text: clock::format_date_time(end),
             ..draft.clone()
         };
-        let form = serialize_form_values(&draft, schema, true).map_err(|e| e.to_string())?;
+        let form = serialize_form_values(&normalized, schema, true).map_err(|e| e.to_string())?;
         Ok(Self {
             version,
             context: context.clone(),
             schema: schema.clone(),
-            draft,
             form,
             forecast: forecast.clone(),
         })
@@ -844,6 +882,7 @@ impl ForecastBinding {
 pub struct DraftGate {
     version: u64,
     preview: Option<ForecastBinding>,
+    cache: BTreeMap<ForecastCacheKey, CachedForecast>,
 }
 
 impl DraftGate {
@@ -856,6 +895,20 @@ impl DraftGate {
 
     pub fn clear(&mut self) {
         self.preview = None;
+    }
+
+    pub fn cached_preview(
+        &self,
+        context: &SubmissionContext,
+        schema: &OvertimeFormSchema,
+        draft: &OvertimeDraft,
+    ) -> Result<Option<OvertimeForecast>, String> {
+        let key = ForecastCacheKey::new(context, schema, draft)?;
+        Ok(self
+            .cache
+            .get(&key)
+            .filter(|entry| entry.schema == *schema)
+            .map(|entry| entry.forecast.clone()))
     }
 
     pub fn check_version(&self, version: u64) -> Result<(), String> {
@@ -875,6 +928,16 @@ impl DraftGate {
     ) -> Result<(), String> {
         self.check_version(version)?;
         self.clear();
+        if forecast.success {
+            let key = ForecastCacheKey::new(context, schema, draft)?;
+            self.cache.insert(
+                key,
+                CachedForecast {
+                    schema: schema.clone(),
+                    forecast: forecast.clone(),
+                },
+            );
+        }
         if forecast.success
             && !forecast.has_required_self_select
             && !forecast

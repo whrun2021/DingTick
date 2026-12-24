@@ -1,5 +1,13 @@
 export type SkinId = "default" | "christmas" | "springFestival";
 
+export type WeekStartDay = "monday" | "sunday";
+
+export interface CacheSummaryDto {
+  statisticsDays: number;
+  overtimeRecords: number;
+  hasOvertimePreview: boolean;
+}
+
 export type TargetSource = "dingtalk" | "manual" | "reference";
 
 export type TimerPhase =
@@ -100,6 +108,8 @@ export interface AppStateDto {
   scheduleVerified: boolean;
   punchesVerified: boolean;
   autoRetry: boolean;
+  offlineReminders: boolean;
+  databaseIssue: string | null;
   startPunch: PunchRecordDto;
   endPunch: PunchRecordDto;
   timer: TimerDisplayDto;
@@ -108,4 +118,7 @@ export interface AppStateDto {
   autostartEnabled: boolean;
   pillVisible: boolean;
   startReminderLeadMinutes: number;
+  weekStartDay: WeekStartDay;
+  cacheRevision: number;
+  overtimeCacheRevision: number;
 }

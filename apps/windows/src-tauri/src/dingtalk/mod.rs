@@ -1,3 +1,4 @@
+pub mod approvals;
 pub mod overtime;
 
 use sha2::{Digest, Sha256};
@@ -7,8 +8,8 @@ use std::time::Duration;
 use tokio::process::Command;
 use uuid::Uuid;
 
-use crate::core::model::{Account, BreakInterval, DingTalkError, Punch, Schedule};
-use crate::core::response;
+use crate::core::model::{Account, BreakInterval, DingTalkError, Punch, Schedule, Snapshot};
+use crate::core::{clock, response};
 
 #[cfg(windows)]
 const EXE_NAME: &str = "dws.exe";
@@ -101,22 +102,30 @@ impl DingTalkClient {
     }
 
     pub async fn schedule(&self, account: &Account, day: &str) -> Result<Schedule, DingTalkError> {
-        let data = self
-            .read(
-                &[
-                    "schedule",
-                    "get",
-                    "--users",
-                    &account.user_id,
-                    "--start",
-                    day,
-                    "--end",
-                    day,
-                ],
-                account,
-            )
-            .await?;
+        let data = self.schedule_range(account, day, day).await?;
         response::schedule(&data, &account.user_id, day)
+    }
+
+    pub async fn upcoming_schedules(
+        &self,
+        account: &Account,
+        now_ms: i64,
+    ) -> Result<Vec<Snapshot>, DingTalkError> {
+        let days: Vec<_> = (1..=7).map(|i| clock::day(now_ms + i * 86_400_000)).collect();
+        let data = self.schedule_range(account, &days[0], &days[days.len() - 1]).await?;
+        response::upcoming_schedules(&data, account, &days, now_ms)
+    }
+
+    async fn schedule_range(
+        &self,
+        account: &Account,
+        start: &str,
+        end: &str,
+    ) -> Result<Vec<u8>, DingTalkError> {
+        self.read(
+            &["schedule", "get", "--users", &account.user_id, "--start", start, "--end", end],
+            account,
+        ).await
     }
 
     pub async fn punch_history(&self, account: &Account, start: &str, end: &str) -> Result<Vec<u8>, DingTalkError> {
@@ -180,7 +189,13 @@ impl DingTalkClient {
         let Some(ref raw_exe) = self.executable else {
             return Err(DingTalkError::MissingCLI);
         };
-        let exe = self.resolve_runtime_executable(raw_exe)?;
+        let exe = {
+            let raw_exe = raw_exe.clone();
+            let res_dir = self.resource_dir.clone();
+            tokio::task::spawn_blocking(move || Self::resolve_runtime_executable_in(res_dir.as_deref(), &raw_exe))
+                .await
+                .map_err(|_| DingTalkError::CommandFailed)??
+        };
 
         let mut cmd = Command::new(&exe);
         cmd.args(args)
@@ -269,8 +284,11 @@ impl DingTalkClient {
         Ok(stdout)
     }
 
-    fn resolve_runtime_executable(&self, exe: &Path) -> Result<PathBuf, DingTalkError> {
-        let Some(ref res_dir) = self.resource_dir else {
+    fn resolve_runtime_executable_in(
+        resource_dir: Option<&Path>,
+        exe: &Path,
+    ) -> Result<PathBuf, DingTalkError> {
+        let Some(res_dir) = resource_dir else {
             return Ok(exe.to_path_buf());
         };
         let bundled = res_dir.join(EXE_NAME);
@@ -307,9 +325,11 @@ impl DingTalkClient {
 
         let staging = cache_dir.join(format!("{}.tmp", Uuid::new_v4()));
         std::fs::copy(exe, &staging).map_err(|_| DingTalkError::CommandFailed)?;
-        if std::fs::rename(&staging, &installed).is_err() && !installed.is_file() {
+        if std::fs::rename(&staging, &installed).is_err() {
             let _ = std::fs::remove_file(&staging);
-            return Err(DingTalkError::CommandFailed);
+            if !installed.is_file() {
+                return Err(DingTalkError::CommandFailed);
+            }
         }
         Ok(installed)
     }
@@ -357,14 +377,21 @@ pub fn classify_error(error: &str) -> DingTalkError {
         "connection reset",
         "dial tcp",
         "network_error",
+        "network is down",
+        "no route to host",
+        "unreachable network",
+        "temporary failure in name resolution",
+        "network connection was lost",
         "网络不可用",
+        "网络连接失败",
+        "无网络连接",
     ]
     .iter()
     .any(|needle| error.contains(needle))
     {
         return DingTalkError::Offline;
     }
-    if ["timeout", "deadline exceeded", "超时"]
+    if ["timeout", "timed out", "deadline exceeded", "超时"]
         .iter()
         .any(|needle| error.contains(needle))
     {

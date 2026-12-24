@@ -181,6 +181,8 @@ public struct Snapshot: Codable, Equatable, Sendable {
     public var breaksCheckedAt: Date?
     public var punches: [Punch: Date] = [:]
     public var punchesCheckedAt: Date?
+    public var statisticsFlags: [String]?
+    public var statisticsPlannedEnd: Date?
     public var manualEnd: Date?
     public var sent: Set<Punch> = []
     private var dismissedOverlays: Set<Punch>?
@@ -231,6 +233,13 @@ public struct Snapshot: Codable, Equatable, Sendable {
             && punches[.end] == nil
             && now >= shift.start.addingTimeInterval(-leadSeconds)
             && now < target.time
+    }
+
+    public func canRemindOffline(at now: Date, scheduleError: DingTalkError?, punchError: DingTalkError?) -> Bool {
+        let errors = [scheduleError, punchError].compactMap { $0 }
+        guard !errors.isEmpty, errors.allSatisfy({ $0 == .offline || $0 == .timeout }),
+              let scheduleCheckedAt, scheduleCheckedAt <= now, let shift else { return false }
+        return day == WorkClock.day(now) && day == WorkClock.day(shift.start)
     }
 
     public func overlay(
@@ -371,10 +380,7 @@ public struct StartCheckState: Equatable, Sendable {
         leadMinutes: Int = Snapshot.defaultStartReminderLeadMinutes
     ) {
         handledWindowLeadMinutes = Snapshot.clampedStartReminderLeadMinutes(leadMinutes)
-        isAlertActive = false
-        isCheckPending = true
-        remainingQuickRetries = Self.maxQuickRetries
-        nextQuickRetryAt = nil
+        requestCheck()
     }
 
     public mutating func handleLeadMinutesChanged(
@@ -430,11 +436,12 @@ public struct StartCheckState: Equatable, Sendable {
             conclusive = !punchesOnly && scheduleError == nil && punchesVerified
         }
 
-        if conclusive {
-            isAlertActive = needsReminder
-            if needsReminder {
-                handledWindowLeadMinutes = clamped
-            }
+        // A dated shift is enough for a local reminder. Keep sync verification separate.
+        let offline = snapshot.canRemindOffline(at: now, scheduleError: scheduleError, punchError: punchError)
+        isAlertActive = needsReminder && (conclusive || offline)
+        if isAlertActive { handledWindowLeadMinutes = clamped }
+        // Before the window, release the check so a retry delay cannot block entry.
+        if conclusive || (offline && !needsReminder) {
             isCheckPending = false
             remainingQuickRetries = 0
             nextQuickRetryAt = nil

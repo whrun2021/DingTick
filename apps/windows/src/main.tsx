@@ -51,9 +51,6 @@ function MainApp() {
       onBindAccount={(accountId) => bridge.bindAccount(accountId).then(setState)}
       onHideAccounts={() => bridge.hideAccounts().then(setState)}
       onSetSkin={(skin) => bridge.setSkin(skin).then(setState)}
-      onSetStartReminderLeadMinutes={(minutes) =>
-        bridge.setStartReminderLeadMinutes(minutes).then(setState)
-      }
       onConfirmManualEnd={async (hhmm) => {
         const res = await bridge.confirmManualEnd(hhmm);
         setState(res.state);
@@ -62,7 +59,6 @@ function MainApp() {
       onClearManualEnd={() => bridge.clearManualEnd().then(setState)}
       onDismissOverlay={() => bridge.dismissOverlay().then(setState)}
       onSetAutostart={(enabled) => bridge.setAutostart(enabled).then(setState)}
-      onTogglePill={() => bridge.togglePill().then(setState)}
       onQuit={() => {
         bridge.quitApp();
       }}

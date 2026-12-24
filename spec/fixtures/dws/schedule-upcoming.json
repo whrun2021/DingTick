@@ -1,0 +1,23 @@
+{
+  "ok": true,
+  "result": {
+    "schedules": [
+      {
+        "userId": "me", "workDate": "2026-12-09", "classId": 42,
+        "checkPoints": [
+          {"checkType": "OnDuty", "checkDateTime": "09:00"},
+          {"checkType": "OffDuty", "checkDateTime": "18:00", "changedCheckTime": "18:10"}
+        ]
+      },
+      {"userId": "me", "workDate": "2026-12-10", "isRest": true},
+      {"userId": "me", "workDate": "2026-12-11", "checkType": "OnDuty", "checkDateTime": "09:00"},
+      {"userId": "other", "workDate": "2026-12-11", "checkType": "OffDuty", "checkDateTime": "17:30"},
+      {"userId": "other", "workDate": "2026-12-12", "isRest": true},
+      {"userId": "me", "isRest": true},
+      {"userId": "me", "OnDuty": {"planCheckTime": "08:00"}, "OffDuty": {"planCheckTime": "17:00"}},
+      {"userId": "me", "checkType": "OnDuty", "planCheckTime": "2026-12-15 08:30:00"},
+      {"userId": "me", "checkType": "OffDuty", "planCheckTime": "2026-12-15 17:30:00"},
+      {"userId": "me", "workDate": "2026-12-16", "isRest": true}
+    ]
+  }
+}

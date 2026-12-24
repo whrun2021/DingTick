@@ -193,7 +193,8 @@ nonisolated enum UpdateChecker {
     static func install(
         _ installer: Installer,
         version: String,
-        onProgress: @escaping @MainActor (InstallProgress) -> Void = { _ in }
+        onProgress: @escaping @MainActor (InstallProgress) -> Void = { _ in },
+        onBeforeTerminate: (@MainActor () -> Void)? = nil
     ) async throws {
         let app = Bundle.main.bundleURL
         var original = stat()
@@ -227,6 +228,7 @@ nonisolated enum UpdateChecker {
             throw InstallError.relaunch
         }
         try? FileManager.default.removeItem(at: directory)
+        onBeforeTerminate?()
         NSApp.terminate(nil)
     }
 

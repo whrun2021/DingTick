@@ -1,0 +1,38 @@
+{
+  "success": true,
+  "result": {
+    "hasMore": true,
+    "values": [
+      {
+        "activityId": null,
+        "appType": 0,
+        "formMassage": "是否法定假日:否<br>加班核算方式:申请调休<br>加班原因:版本发布&amp;联调<br>开始时间:2026-06-10 18:30<br>结束时间:2026-06-10 20:30",
+        "originatorId": "user_demo_1",
+        "originatorName": "张演示",
+        "processCreateTime": "1781100000000",
+        "processEndTime": "1781110800000",
+        "processInstanceId": "INST-DEMO-SUB-001",
+        "processType": 0,
+        "status": "COMPLETED",
+        "taskId": null,
+        "title": "张演示提交的加班申请",
+        "url": "https://aflow.dingtalk.com/dingtalk/mobile/homepage.htm?corpid=corp_demo&procInstId=INST-DEMO-SUB-001#approval"
+      },
+      {
+        "activityId": null,
+        "appType": 0,
+        "formMassage": "请假类型:年假<br/>时长:1天",
+        "originatorId": "user_demo_1",
+        "originatorName": "张演示",
+        "processCreateTime": 1781200000000,
+        "processEndTime": null,
+        "processInstanceId": "INST-DEMO-SUB-002",
+        "processType": 0,
+        "status": "RUNNING",
+        "taskId": null,
+        "title": "张演示提交的请假申请",
+        "url": "javascript:alert(1)"
+      }
+    ]
+  }
+}

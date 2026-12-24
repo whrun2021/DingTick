@@ -2,7 +2,7 @@ use crate::core::{
     clock,
     overtime::{HistoryState, OvertimeHistory},
 };
-use serde::{Deserialize, Serialize};
+use crate::records::{RecordsDatabase, Reservation};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -10,28 +10,27 @@ use std::sync::{Arc, Mutex};
 
 type Entries = BTreeMap<(String, String), Vec<(AppliedOvertimeRecord, i64)>>;
 
-// Disk never holds reasons, other form fields, approvers, titles or a local token.
-// An absent instance ID is an unresolved reservation, including a crash during dispatch.
-#[derive(Serialize, Deserialize)]
-struct Reservation {
-    account: String,
-    process: String,
-    start: i64,
-    end: i64,
-    initiated: i64,
-    instance: Option<String>,
+#[derive(Default)]
+struct LedgerState {
+    entries: Entries,
+    revision: i64,
 }
 
 #[derive(Clone, Default)]
 pub struct SubmissionLedger {
-    entries: Arc<Mutex<Entries>>,
+    state: Arc<Mutex<LedgerState>>,
+    database: Option<RecordsDatabase>,
     path: Option<PathBuf>,
     unavailable: bool,
 }
 
 impl SubmissionLedger {
-    // Default is memory-only for injected test runners. Production always uses open().
+    // The legacy writer is kept for standalone clients. The app always supplies a database.
     pub fn open(path: Option<PathBuf>) -> Self {
+        Self::open_with_database(path, None)
+    }
+
+    pub fn open_with_database(path: Option<PathBuf>, database: Option<RecordsDatabase>) -> Self {
         let Some(path) = path else {
             return Self {
                 unavailable: true,
@@ -50,10 +49,15 @@ impl SubmissionLedger {
             unavailable: true,
             ..Self::default()
         };
-        let Ok(rows) = read() else {
-            return unavailable();
+        let (rows, revision) = match database.as_ref().map(|db| db.submissions()).transpose() {
+            Ok(Some(Some((revision, rows)))) => (rows, Some(revision)),
+            Ok(_) => match read() {
+                Ok(rows) => (rows, None),
+                Err(_) => return unavailable(),
+            },
+            Err(_) => return unavailable(),
         };
-        for r in rows {
+        for r in &rows {
             if r.account.trim().is_empty()
                 || r.process.trim().is_empty()
                 || r.start >= r.end
@@ -65,6 +69,11 @@ impl SubmissionLedger {
             {
                 return unavailable();
             }
+        }
+        if revision.is_none() && database.as_ref().is_some_and(|db| db.save_submissions(&rows, None).is_err()) {
+            return unavailable();
+        }
+        for r in rows {
             let status = if r.instance.is_some() {
                 "SUBMITTED"
             } else {
@@ -85,7 +94,8 @@ impl SubmissionLedger {
             ));
         }
         Self {
-            entries: Arc::new(Mutex::new(entries)),
+            state: Arc::new(Mutex::new(LedgerState { entries, revision: revision.unwrap_or(1) })),
+            database,
             path: Some(path),
             unavailable: false,
         }
@@ -95,7 +105,7 @@ impl SubmissionLedger {
         !self.unavailable
     }
 
-    fn persist(&self, entries: &Entries) -> io::Result<()> {
+    fn persist(&self, state: &mut LedgerState) -> io::Result<()> {
         if self.unavailable {
             return Err(io::Error::other("加班记录不可用"));
         }
@@ -106,7 +116,7 @@ impl SubmissionLedger {
             std::fs::create_dir_all(parent)?;
         }
         let mut rows = vec![];
-        for ((account, process), records) in entries {
+        for ((account, process), records) in &state.entries {
             for (r, initiated) in records {
                 rows.push(Reservation {
                     account: account.clone(),
@@ -117,6 +127,11 @@ impl SubmissionLedger {
                     instance: (r.status == "SUBMITTED").then(|| r.instance_id.clone()),
                 });
             }
+        }
+        if let Some(db) = &self.database {
+            db.save_submissions(&rows, Some(state.revision)).map_err(io::Error::other)?;
+            state.revision += 1;
+            return Ok(());
         }
         let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
         let mut file = std::fs::File::create_new(&tmp)?;
@@ -337,9 +352,10 @@ impl<R: CommandRunner> OvertimeService<R> {
         let day = 86_400_000;
         let tracked: Vec<_> = self
             .ledger
-            .entries
+            .state
             .lock()
             .unwrap()
+            .entries
             .get(&key)
             .into_iter()
             .flatten()
@@ -434,6 +450,9 @@ impl<R: CommandRunner> OvertimeService<R> {
         history
             .records
             .retain(|r| !inactive.contains(&r.instance_id));
+        let storage_failed = self.ledger.database.as_ref().is_some_and(|db| {
+            db.record_applications(&account.id, process_code, &history.records, &inactive).is_err()
+        });
         let empty = history.records.is_empty();
         history.boundary_records = history
             .records
@@ -442,7 +461,9 @@ impl<R: CommandRunner> OvertimeService<R> {
             .cloned()
             .collect();
         history.records.retain(|r| r.day.starts_with(month));
-        history.state = if history.history_truncated {
+        history.state = if storage_failed {
+            HistoryState::Unknown
+        } else if history.history_truncated {
             HistoryState::Partial
         } else if !listed || (failed && empty) {
             HistoryState::Unknown
@@ -453,8 +474,8 @@ impl<R: CommandRunner> OvertimeService<R> {
         } else {
             HistoryState::VerifiedWithRecords
         };
-        let mut ledger = self.ledger.entries.lock().unwrap();
-        let entries = ledger.entry(key.clone()).or_default();
+        let mut ledger = self.ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = ledger.entries.entry(key.clone()).or_default();
         let previous = entries.clone();
         entries.retain(|(r, _)| r.status != "SUBMITTED" || !inactive.contains(&r.instance_id));
         for (entry, _) in entries.iter_mut().filter(|(r, _)| r.status == "PENDING") {
@@ -469,11 +490,11 @@ impl<R: CommandRunner> OvertimeService<R> {
             }
         }
         let changed = *entries != previous;
-        if self.ledger.unavailable || (changed && self.ledger.persist(&ledger).is_err()) {
-            ledger.insert(key.clone(), previous);
+        if self.ledger.unavailable || (changed && self.ledger.persist(&mut ledger).is_err()) {
+            ledger.entries.insert(key.clone(), previous);
             history.state = HistoryState::Unknown;
         }
-        for (entry, _) in &ledger[&key] {
+        for (entry, _) in &ledger.entries[&key] {
             let records = if entry.day.starts_with(month) {
                 &mut history.records
             } else if entry.end_ms > start && entry.start_ms < end + 31 * day {
@@ -551,8 +572,8 @@ impl<R: CommandRunner> OvertimeService<R> {
         let (start_ms, end_ms) = confirmation.draft.parsed_interval().ok_or("时间无效")?;
         let token = uuid::Uuid::new_v4().to_string();
         {
-            let mut ledger = self.ledger.entries.lock().unwrap();
-            let entries = ledger.entry(key.clone()).or_default();
+            let mut ledger = self.ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+            let entries = ledger.entries.entry(key.clone()).or_default();
             if let Some((r, _)) = entries
                 .iter()
                 .find(|(r, _)| r.overlaps(&confirmation.draft))
@@ -574,10 +595,10 @@ impl<R: CommandRunner> OvertimeService<R> {
                 },
                 (self.now)(),
             ));
-            if self.ledger.persist(&ledger).is_err() {
-                ledger.get_mut(&key).unwrap().pop();
+            if self.ledger.persist(&mut ledger).is_err() {
+                ledger.entries.get_mut(&key).unwrap().pop();
                 return Err(
-                    "无法安全保存加班防重记录，未发送申请。请检查本地数据和磁盘权限。".into(),
+                    "无法安全保存加班防重记录，未发送申请。请检查磁盘权限或重启后再试。".into(),
                 );
             }
         }
@@ -600,8 +621,8 @@ impl<R: CommandRunner> OvertimeService<R> {
             )
             .await;
         let outcome = submission_outcome(data);
-        let mut ledger = self.ledger.entries.lock().unwrap();
-        let entries = ledger.entry(key.clone()).or_default();
+        let mut ledger = self.ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = ledger.entries.entry(key.clone()).or_default();
         if let Some(index) = entries.iter().position(|(r, _)| r.instance_id == token) {
             let mut reserved = entries[index].clone();
             match &outcome {
@@ -616,10 +637,10 @@ impl<R: CommandRunner> OvertimeService<R> {
                     entries.remove(index);
                 }
             }
-            if self.ledger.persist(&ledger).is_err() && outcome.is_err() {
+            if self.ledger.persist(&mut ledger).is_err() && outcome.is_err() {
                 // Retain the preflight lock if durable release failed.
                 reserved.0.status = "PENDING".into();
-                ledger.entry(key).or_default().push(reserved);
+                ledger.entries.entry(key).or_default().push(reserved);
                 return Ok(SubmitOutcome::PendingVerification);
             }
         }

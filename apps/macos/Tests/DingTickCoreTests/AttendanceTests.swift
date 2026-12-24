@@ -410,6 +410,20 @@ private func schedule(_ json: String) throws -> Schedule {
     #expect(check.shouldRequestWindowEntryCheck(snapshot: snapshot, now: try time("08:30:00"), leadMinutes: 30))
 }
 
+@Test(arguments: [
+    ("Network is down", DingTalkError.offline),
+    ("No route to host", .offline),
+    ("connectex: A socket operation was attempted to an unreachable network", .offline),
+    ("Connection timed out", .timeout),
+    ("网络连接失败", .offline),
+])
+func networkErrorsEnableOfflineRecovery(_ message: String, expected: DingTalkError) {
+    #expect(throws: expected) {
+        try DingTalk.commandOutput(["attendance", "schedule", "get"], success: false,
+                                   stdout: Data(), stderr: Data(message.utf8))
+    }
+}
+
 @Test func cliPinsExactAccountAndSurfacesSyncFailures() async throws {
     let fileManager = FileManager.default
     let directory = fileManager.temporaryDirectory.appending(path: UUID().uuidString)
@@ -588,6 +602,67 @@ func completionUsesActualPunchAndCanBeCalculatedLater(value: String, overtime: I
     #expect(DingTalkError.authentication.recoveryMessage.contains("重新登录"))
 }
 
+@Test(arguments: [DingTalkError.offline, .timeout])
+func cachedShiftRemindsOfflineAndReconcilesOnRecovery(_ error: DingTalkError) throws {
+    var snapshot = try workday()
+    let morning = try time("08:00")
+    snapshot.scheduleCheckedAt = morning.addingTimeInterval(-86_400)
+    var check = StartCheckState()
+    check.requestCheck()
+    check.handleSyncResult(snapshot: snapshot, now: morning.addingTimeInterval(-1),
+                           scheduleError: error, punchError: error, punchesOnly: false)
+    #expect(!check.isAlertActive)
+    #expect(check.shouldRequestWindowEntryCheck(snapshot: snapshot, now: morning))
+    check.requestWindowEntryCheck()
+    check.handleSyncResult(snapshot: snapshot, now: morning, scheduleError: error,
+                           punchError: error, punchesOnly: false)
+    #expect(check.isAlertActive)
+    #expect(snapshot.punchesCheckedAt == nil)
+    #expect(snapshot.overlay(at: morning, startAlertActive: check.isAlertActive) == .start(canDismiss: true))
+
+    check.dismissAlert()
+    check.handleSyncResult(snapshot: snapshot, now: morning, scheduleError: error,
+                           punchError: error, punchesOnly: false)
+    #expect(!check.isAlertActive)
+    #expect(!check.shouldRequestWindowEntryCheck(snapshot: snapshot, now: morning))
+    check.requestCheck()
+    check.handleSyncResult(snapshot: snapshot, now: morning, scheduleError: nil,
+                           punchError: error, punchesOnly: false)
+    #expect(check.isAlertActive)
+    snapshot.punchesCheckedAt = morning
+    snapshot.punches[.start] = morning
+    check.handleSyncResult(snapshot: snapshot, now: morning, scheduleError: nil,
+                           punchError: nil, punchesOnly: true)
+    #expect(!check.isAlertActive)
+    check.requestCheck()
+    check.handleSyncResult(snapshot: snapshot, now: morning, scheduleError: error,
+                           punchError: error, punchesOnly: false)
+    #expect(!check.isAlertActive)
+}
+
+@Test func offlineReminderRequiresADatedWorkShiftAndNetworkErrorsOnly() throws {
+    var snapshot = try workday()
+    let morning = try time("08:30")
+    snapshot.scheduleCheckedAt = morning
+    func alerts(_ value: Snapshot, _ error: DingTalkError?, now: Date) -> Bool {
+        var check = StartCheckState()
+        check.requestCheck()
+        check.handleSyncResult(snapshot: value, now: now, scheduleError: .offline,
+                               punchError: error, punchesOnly: false)
+        return check.isAlertActive
+    }
+    for error in [DingTalkError.authentication, .denied, .missingCLI, .commandFailed, .unexpectedResponse] {
+        #expect(!alerts(snapshot, error, now: morning))
+    }
+    #expect(!alerts(snapshot, .offline, now: morning.addingTimeInterval(86_400)))
+    snapshot.punchesCheckedAt = morning
+    #expect(alerts(snapshot, nil, now: morning))
+    snapshot.schedule = .rest
+    #expect(!alerts(snapshot, .offline, now: morning))
+    snapshot.schedule = .pending
+    #expect(!alerts(snapshot, .offline, now: morning))
+}
+
 @Test func recoveryRequiresCurrentScheduleAndPreservesDismissal() throws {
     var snapshot = try workday(adjustedEnd: "18:00")
     let morning = try time("08:30")
@@ -702,4 +777,126 @@ func completionUsesActualPunchAndCanBeCalculatedLater(value: String, overtime: I
     #expect(StatisticsFormat.detailDateTitle(for: wednesday2025, relativeTo: wednesday2026) == "2025年12月17日 周三")
     #expect(StatisticsFormat.anomalyDateLabel(for: "2026-12-04") == "12月04日")
     #expect(StatisticsFormat.weekdayShort(for: "2026-12-04") == "周五")
+}
+
+@Test func sqliteRetainsHistoricalAttendanceAndKeepsAccountsSeparate() throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appending(path: "records.sqlite3")
+    let db = RecordsDatabase(url: url)
+    let early = try workday()
+    var other = Snapshot(accountID: "other:me", day: day)
+    other.schedule = .rest
+    try db.save([early, other], importing: true)
+    var complete = early
+    complete.punches = [.start: try time("09:40"), .end: try time("20:00")]
+    complete.statisticsFlags = ["迟到"]
+    complete.statisticsPlannedEnd = try time("18:30")
+    complete.breakPeriods = [DateInterval(start: try time("12:00"), end: try time("13:00"))]
+    try db.save([complete, Snapshot(accountID: early.accountID, day: "2027-06-01")])
+    try db.save([early], importing: true)
+
+    let reopened = RecordsDatabase(url: url)
+    let rows = try reopened.snapshots(accountID: early.accountID, from: day, through: day)
+    #expect(rows == [complete])
+    #expect(try reopened.snapshots(accountID: other.accountID, from: day, through: day) == [other])
+    let row = StatisticsDay.fromHistory(try #require(rows.first), today: "2027-06-01", cached: true)
+    #expect(row.issues == ["迟到"] && row.overtime == 5400 && row.breakDeducted == 3600)
+    #expect(try Data(contentsOf: url).starts(with: Data("SQLite format 3".utf8)))
+}
+
+@Test func sqlitePartialShiftRequiresAnAfterDayCheckBeforeReportingMissingPunches() throws {
+    var snapshot = try workday()
+    snapshot.punches = [.start: try time("09:00")]
+    snapshot.statisticsFlags = []
+    snapshot.punchesCheckedAt = try time("12:00")
+    let tomorrow = "2026-12-09"
+    #expect(StatisticsDay.fromHistory(snapshot, today: tomorrow, cached: true).status == "待确认")
+    snapshot.punchesCheckedAt = WorkClock.date("08:00", on: tomorrow)
+    #expect(StatisticsDay.fromHistory(snapshot, today: tomorrow, cached: true).issues == ["缺下班卡"])
+}
+
+@Test func statisticsMonthRespectsWeekStartDay() throws {
+    // 2026-12-01 is Tuesday.
+    let anchor = try #require(WorkClock.date("00:00", on: "2026-12-15"))
+    let mondayMonth = StatisticsMonth(containing: anchor, weekStartDay: .monday)
+    let sundayMonth = StatisticsMonth(containing: anchor, weekStartDay: .sunday)
+
+    #expect(mondayMonth.offset == 1)
+    #expect(WorkClock.day(try #require(mondayMonth.gridDates.first)) == "2026-11-30")
+    #expect(sundayMonth.offset == 2)
+    #expect(WorkClock.day(try #require(sundayMonth.gridDates.first)) == "2026-11-29")
+
+    let mondayWeeks = mondayMonth.weeks(through: anchor)
+    let sundayWeeks = sundayMonth.weeks(through: anchor)
+    #expect(mondayWeeks.first?.first == "2026-11-30")
+    #expect(mondayWeeks.first?.last == "2026-12-06")
+    #expect(sundayWeeks.first?.first == "2026-11-29")
+    #expect(sundayWeeks.first?.last == "2026-12-05")
+
+    #expect(WeekStartDay.monday.weekdayHeaders == ["一", "二", "三", "四", "五", "六", "日"])
+    #expect(WeekStartDay.sunday.weekdayHeaders == ["日", "一", "二", "三", "四", "五", "六"])
+    #expect(WeekStartDay.monday.isWeekendColumn(5) && WeekStartDay.monday.isWeekendColumn(6))
+    #expect(!WeekStartDay.monday.isWeekendColumn(0))
+    #expect(WeekStartDay.sunday.isWeekendColumn(0) && WeekStartDay.sunday.isWeekendColumn(6))
+    #expect(!WeekStartDay.sunday.isWeekendColumn(5))
+}
+
+@Test func clearingCachesProtectsTodayUpcomingSchedulesOtherAccountsAndSubmissionLedger() throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let db = RecordsDatabase(url: dir.appending(path: "records.sqlite3"))
+
+    let today = "2026-12-08"
+    let pastDay = "2026-12-07"
+    let futureDay = "2026-12-09"
+    let account = "org:me"
+    let otherAccount = "org2:me"
+
+    var todaySnap = Snapshot(accountID: account, day: today)
+    todaySnap.manualEnd = try time("19:30")
+    let pastSnap = Snapshot(accountID: account, day: pastDay)
+    let futureSnap = Snapshot(accountID: account, day: futureDay)
+    let otherPastSnap = Snapshot(accountID: otherAccount, day: pastDay)
+    try db.save([pastSnap, todaySnap, futureSnap, otherPastSnap])
+
+    let rule = OvertimeRule(source: .enterprise, workDay: .fallback, restDay: .fallback, holiday: .fallback)
+    let template = OvertimeTemplate(processCode: "PROC-1", name: "加班单", source: .oaSearch, submitUrl: nil)
+    try db.saveOvertimePreview(accountID: account, rule: rule, template: template)
+    try db.saveOvertimePreview(accountID: otherAccount, rule: rule, template: template)
+
+    let record = AppliedOvertimeRecord(
+        start: try time("18:30"), end: try time("20:00"), instanceID: "INST-1", status: "RUNNING"
+    )
+    try db.recordApplications(accountID: account, processCode: "PROC-1", records: [record], inactiveIDs: [])
+    try db.recordApplications(accountID: otherAccount, processCode: "PROC-1", records: [record], inactiveIDs: [])
+
+    // Reserve a pending submission in the anti-duplicate ledger.
+    let submission = RecordsDatabase.Submission(
+        accountID: account, processCode: "PROC-1",
+        start: try time("20:30"), end: try time("21:30"),
+        initiated: try time("20:30"), instanceID: nil
+    )
+    try db.saveSubmissions([submission], replacing: nil)
+
+    let beforeSummary = try db.cacheSummary(accountID: account, beforeDay: today)
+    #expect(beforeSummary == RecordsDatabase.CacheSummary(statisticsDays: 1, overtimeRecords: 1, hasOvertimePreview: true))
+
+    // Clear statistics cache: only past day for `account` is removed; today, future, and other account remain.
+    let removedStats = try db.clearStatisticsCache(accountID: account, beforeDay: today)
+    #expect(removedStats == 1)
+    #expect(try db.snapshots(accountID: account, from: pastDay, through: futureDay).map(\.day) == [today, futureDay])
+    #expect(try db.snapshots(accountID: account, from: today, through: today).first?.manualEnd == todaySnap.manualEnd)
+    #expect(try db.snapshots(accountID: otherAccount, from: pastDay, through: pastDay).count == 1)
+
+    // Clear overtime cache: removes applications & preview for `account`, preserves ledger & other account.
+    let removedOvertime = try db.clearOvertimeCache(accountID: account)
+    #expect(removedOvertime == 2)
+    let afterSummary = try db.cacheSummary(accountID: account, beforeDay: today)
+    #expect(afterSummary == RecordsDatabase.CacheSummary(statisticsDays: 0, overtimeRecords: 0, hasOvertimePreview: false))
+    let preservedLedger = try #require(try db.submissions())
+    #expect(preservedLedger.rows.count == 1)
+    #expect(preservedLedger.rows.first?.accountID == account)
+    let otherSummary = try db.cacheSummary(accountID: otherAccount, beforeDay: today)
+    #expect(otherSummary == RecordsDatabase.CacheSummary(statisticsDays: 1, overtimeRecords: 1, hasOvertimePreview: true))
 }

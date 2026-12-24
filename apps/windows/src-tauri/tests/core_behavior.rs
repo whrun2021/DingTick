@@ -277,6 +277,11 @@ fn skin_and_error_classification_match_contract() {
     assert_eq!(AppSkin::resolve(None), AppSkin::Standard);
 
     assert_eq!(classify_error("dial tcp: no such host"), DingTalkError::Offline);
+    assert_eq!(classify_error("network is down"), DingTalkError::Offline);
+    assert_eq!(classify_error("no route to host"), DingTalkError::Offline);
+    assert_eq!(classify_error("connectex: an unreachable network"), DingTalkError::Offline);
+    assert_eq!(classify_error("网络连接失败"), DingTalkError::Offline);
+    assert_eq!(classify_error("connection timed out"), DingTalkError::Timeout);
     assert_eq!(classify_error("please run dws auth login"), DingTalkError::Authentication);
     assert_eq!(classify_error("context deadline exceeded timeout"), DingTalkError::Timeout);
     assert_eq!(classify_error("accessdenied"), DingTalkError::Denied);
@@ -465,7 +470,7 @@ fn sync_recovery_is_scoped_to_account_and_day() {
 }
 
 #[test]
-fn cached_schedule_cannot_arm_start_after_failed_query() {
+fn undated_schedule_cannot_arm_start_after_failed_query() {
     let day = "2026-12-08";
     let now = clock::date_on_day("08:30", day).unwrap();
     let mut snap = Snapshot::new("corp:me", day);
@@ -482,6 +487,67 @@ fn cached_schedule_cannot_arm_start_after_failed_query() {
     assert!(!check.is_alert_active() && check.is_check_pending());
     check.handle_sync_result(Some(&snap), now, 60, None, None, false);
     assert!(check.is_alert_active());
+}
+
+#[test]
+fn cached_shift_reminds_offline_and_reconciles_on_recovery() {
+    let day = "2026-12-08";
+    let now = clock::date_on_day("08:00", day).unwrap();
+    let mut snap = Snapshot::new("corp:me", day);
+    snap.schedule = Schedule::Work(Shift {
+        start_ms: clock::date_on_day("09:00", day).unwrap(),
+        end_ms: clock::date_on_day("18:00", day).unwrap(),
+        adjusted_end_ms: None,
+        class_id: None,
+    });
+    snap.schedule_checked_at_ms = Some(now - 86_400_000);
+    for error in [DingTalkError::Offline, DingTalkError::Timeout] {
+        let mut snap = snap.clone();
+        let mut check = StartCheckState::default();
+        check.request_check();
+        check.handle_sync_result(Some(&snap), now - 1, 60, Some(error), Some(error), false);
+        assert!(!check.is_alert_active());
+        assert!(check.should_request_window_entry_check(Some(&snap), now, 60));
+        check.request_window_entry_check(60);
+        check.handle_sync_result(Some(&snap), now, 60, Some(error), Some(error), false);
+        assert!(check.is_alert_active());
+        assert_eq!(snap.punches_checked_at_ms, None);
+        assert_eq!(
+            snap.overlay(now, check.is_alert_active(), 60),
+            Some(AttendanceOverlay::Start { can_dismiss: true })
+        );
+        check.dismiss_alert(60);
+        check.handle_sync_result(Some(&snap), now, 60, Some(error), Some(error), false);
+        assert!(!check.is_alert_active());
+        assert!(!check.should_request_window_entry_check(Some(&snap), now, 60));
+        check.request_check();
+        check.handle_sync_result(Some(&snap), now, 60, None, Some(error), false);
+        assert!(check.is_alert_active());
+        snap.punches_checked_at_ms = Some(now);
+        snap.punches.insert(Punch::Start, now);
+        check.handle_sync_result(Some(&snap), now, 60, None, None, true);
+        assert!(!check.is_alert_active());
+        check.request_check();
+        check.handle_sync_result(Some(&snap), now, 60, Some(error), Some(error), false);
+        assert!(!check.is_alert_active());
+    }
+    let alerts = |value: &Snapshot, error, at| {
+        let mut check = StartCheckState::default();
+        check.request_check();
+        check.handle_sync_result(Some(value), at, 60, Some(DingTalkError::Offline), error, false);
+        check.is_alert_active()
+    };
+    for error in [DingTalkError::Authentication, DingTalkError::Denied, DingTalkError::MissingCLI,
+                  DingTalkError::CommandFailed, DingTalkError::UnexpectedResponse] {
+        assert!(!alerts(&snap, Some(error), now));
+    }
+    assert!(!alerts(&snap, Some(DingTalkError::Offline), now + 86_400_000));
+    snap.punches_checked_at_ms = Some(now);
+    assert!(alerts(&snap, None, now));
+    snap.schedule = Schedule::Rest;
+    assert!(!alerts(&snap, Some(DingTalkError::Offline), now));
+    snap.schedule = Schedule::Pending;
+    assert!(!alerts(&snap, Some(DingTalkError::Offline), now));
 }
 
 #[test]

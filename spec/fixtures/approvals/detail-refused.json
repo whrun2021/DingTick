@@ -1,0 +1,32 @@
+{
+  "errcode": 0,
+  "errorMessage": "ok",
+  "result": {
+    "businessId": "202606110900000002",
+    "createTime": 1781140000000,
+    "formValueVOS": [
+      {
+        "componentType": "TextField",
+        "name": "请假事由",
+        "value": "私事"
+      }
+    ],
+    "operationRecords": [
+      {
+        "date": 1781150000000,
+        "remark": "项目上线期间暂缓",
+        "result": "REFUSE",
+        "showName": "直属主管",
+        "type": "EXECUTE_TASK_NORMAL",
+        "userId": "user_mgr_1"
+      }
+    ],
+    "originatorDeptName": "研发组",
+    "originatorUserid": "user_demo_1",
+    "processCode": "PROC-DEMO-LEAVE",
+    "processInstanceId": "INST-DEMO-REF-001",
+    "processInstanceResult": "refuse",
+    "status": "COMPLETED",
+    "tasks": []
+  }
+}

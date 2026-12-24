@@ -21,6 +21,52 @@
   color: #F8FAFC;
 }
 
+:root {
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.week-start-thumb {
+  transition: transform 220ms var(--ease-out);
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .week-start-thumb {
+    transition: none;
+  }
+}
+
+.week-start-option {
+  transition: color 150ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .week-start-option:not([aria-checked="true"]):hover {
+    color: #F8FAFC;
+  }
+}
+
+.segmented-tab-thumb {
+  transition: transform 220ms var(--ease-out);
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .segmented-tab-thumb {
+    transition: none;
+  }
+}
+
+.segmented-tab-option {
+  transition: color 150ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .segmented-tab-option:not([aria-selected="true"]):hover {
+    color: #F8FAFC;
+  }
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }

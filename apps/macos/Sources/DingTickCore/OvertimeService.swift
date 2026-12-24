@@ -11,14 +11,30 @@ private actor SubmissionLedger {
         let since: Date
     }
     private let url: URL?
+    private let database: RecordsDatabase?
     private var entries: [SubmissionKey: [Entry]] = [:]
+    private var revision: Int64 = 1
     private var readable = true
 
-    init(url: URL?) {
+    init(url: URL?, database: RecordsDatabase?) {
         self.url = url
-        guard let url else { return }
+        self.database = database
         do {
-            entries = try JSONDecoder().decode([SubmissionKey: [Entry]].self, from: Data(contentsOf: url))
+            if let stored = try database?.submissions() {
+                revision = stored.revision
+                for row in stored.rows {
+                    let key = SubmissionKey(accountID: row.accountID, processCode: row.processCode)
+                    let record = AppliedOvertimeRecord(start: row.start, end: row.end,
+                        instanceID: row.instanceID ?? UUID().uuidString,
+                        status: row.instanceID == nil ? "PENDING" : "SUBMITTED")
+                    entries[key, default: []].append(Entry(record: record, since: row.initiated))
+                }
+                return
+            }
+            if let url {
+                do { entries = try JSONDecoder().decode([SubmissionKey: [Entry]].self, from: Data(contentsOf: url)) }
+                catch let error as CocoaError where error.code == .fileReadNoSuchFile { }
+            }
             for key in Array(entries.keys) {
                 entries[key] = entries[key]?.map { entry in
                     guard entry.record.status == "SENDING" else { return entry }
@@ -27,16 +43,30 @@ private actor SubmissionLedger {
                         instanceID: entry.record.instanceID, status: "PENDING"), since: entry.since)
                 }
             }
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            // No application has been initiated by this installation yet.
+            try database?.saveSubmissions(Self.rows(entries), replacing: nil)
         } catch {
             readable = false
         }
     }
 
+    private static func rows(_ entries: [SubmissionKey: [Entry]]) -> [RecordsDatabase.Submission] {
+        entries.flatMap { key, values in
+            values.map { entry in
+                RecordsDatabase.Submission(accountID: key.accountID, processCode: key.processCode,
+                    start: entry.record.start, end: entry.record.end, initiated: entry.since,
+                    instanceID: entry.record.status == "SUBMITTED" ? entry.record.instanceID : nil)
+            }
+        }
+    }
+
     private func save(_ next: [SubmissionKey: [Entry]]) throws {
         guard readable else { throw OvertimeValidationError.blocked("无法读取本地提交记录，请先核实钉钉审批") }
-        if let url {
+        if let database {
+            do {
+                try database.saveSubmissions(Self.rows(next), replacing: revision)
+                revision += 1
+            } catch { throw OvertimeValidationError.blocked("无法保存本地提交记录，请检查磁盘或重启后再试") }
+        } else if let url {
             do {
                 try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                         withIntermediateDirectories: true)
@@ -84,7 +114,8 @@ private actor SubmissionLedger {
         (entries[key] ?? []).filter { $0.record.status != "SENDING" && $0.record.start <= end && $0.record.end > start }
     }
 
-    func merge(_ key: SubmissionKey, history: OvertimeHistory, verified: [Entry], inactiveIDs: Set<String> = []) -> OvertimeHistory {
+    func merge(_ key: SubmissionKey, history: OvertimeHistory, verified: [Entry],
+               month: String, start: Date, end: Date, inactiveIDs: Set<String> = []) -> OvertimeHistory {
         var result = history
         var next = entries
         next[key]?.removeAll { $0.record.status == "SUBMITTED" && inactiveIDs.contains($0.record.instanceID) }
@@ -98,12 +129,22 @@ private actor SubmissionLedger {
                 start: match.start, end: match.end, instanceID: match.instanceID, status: "SUBMITTED")
             next[key, default: []].append(Entry(record: accepted, since: entry.since))
         }
-        if next[key]?.map(\.record) != entries[key]?.map(\.record) { try? save(next) }
+        if !readable || (next[key]?.map(\.record) != entries[key]?.map(\.record) && (try? save(next)) == nil) {
+            result.state = .unknown
+        }
+        let boundaryUpper = end.addingTimeInterval(31 * 86400)
         for entry in entries[key] ?? [] {
-            result.records.removeAll {
-                $0.instanceID == entry.record.instanceID && $0.start == entry.record.start && $0.end == entry.record.end
+            if entry.record.day.hasPrefix(month) {
+                result.records.removeAll {
+                    $0.instanceID == entry.record.instanceID && $0.start == entry.record.start && $0.end == entry.record.end
+                }
+                result.records.insert(entry.record, at: 0)
+            } else if entry.record.end > start && entry.record.start < boundaryUpper {
+                result.boundaryRecords.removeAll {
+                    $0.instanceID == entry.record.instanceID && $0.start == entry.record.start && $0.end == entry.record.end
+                }
+                result.boundaryRecords.insert(entry.record, at: 0)
             }
-            result.records.insert(entry.record, at: 0)
         }
         if result.state == .verifiedEmpty && !result.records.isEmpty { result.state = .verifiedWithRecords }
         return result
@@ -112,13 +153,16 @@ private actor SubmissionLedger {
 
 public struct OvertimeService: Sendable {
     private let ledger: SubmissionLedger
+    private let database: RecordsDatabase?
     private let runner: any DingTalkCommandRunner
 
     private let now: @Sendable () -> Date
 
     public init(runner: any DingTalkCommandRunner = DingTalk(), ledgerURL: URL? = nil,
+                database: RecordsDatabase? = nil,
                 now: @escaping @Sendable () -> Date = { Date() }) {
-        self.ledger = SubmissionLedger(url: ledgerURL)
+        self.database = database
+        self.ledger = SubmissionLedger(url: ledgerURL, database: database)
         self.now = now
         self.runner = runner
     }
@@ -193,7 +237,8 @@ public struct OvertimeService: Sendable {
         let key = SubmissionKey(accountID: account.id, processCode: processCode)
         let month = String(monthStartISO.prefix(7))
         guard let start = WorkClock.parseAbsolute(monthStartISO), let end = WorkClock.parseAbsolute(monthEndISO) else {
-            return await ledger.merge(key, history: .init(), verified: [])
+            return await ledger.merge(key, history: .init(), verified: [],
+                                      month: month, start: .distantFuture, end: .distantPast)
         }
         // The API filters by initiation time, not by the overtime interval.
         let local = await ledger.relevant(key, start: start, end: end)
@@ -266,7 +311,12 @@ public struct OvertimeService: Sendable {
         }
         var history = OvertimeHistory(state: state, records: matching, historyTruncated: truncated)
         history.boundaryRecords = records.filter { !$0.day.hasPrefix(month) && $0.end > start }
-        return await ledger.merge(key, history: history, verified: local, inactiveIDs: inactiveIDs)
+        do {
+            try database?.recordApplications(accountID: account.id, processCode: processCode,
+                                             records: records, inactiveIDs: inactiveIDs)
+        } catch { history.state = .unknown }
+        return await ledger.merge(key, history: history, verified: local,
+                                  month: month, start: start, end: end, inactiveIDs: inactiveIDs)
     }
 
     public func forecastProcess(

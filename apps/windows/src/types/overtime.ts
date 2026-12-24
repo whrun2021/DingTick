@@ -161,7 +161,19 @@ export interface AttendanceHint {
   status: string;
 }
 
+export interface CachedOvertimeDto {
+  rule: OvertimeRule;
+  templateName: string | null;
+  candidates: OvertimeCandidate[];
+  records: AppliedOvertimeRecord[];
+  restDays: string[];
+  workDays: string[];
+}
+
 export interface OvertimeContextDto {
+  cachedDays: string[];
+  cachedRecords: AppliedOvertimeRecord[];
+  cachedTemplateName: string | null;
   ledgerAvailable: boolean;
   attendanceDays: AttendanceHint[];
   restDays: string[];

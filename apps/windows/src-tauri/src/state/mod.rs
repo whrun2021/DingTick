@@ -12,7 +12,26 @@ use crate::core::model::{
 };
 use crate::core::skin::AppSkin;
 use crate::core::timer::AttendanceTimer;
+use crate::core::statistics::StatisticsDay;
+use crate::records::{CacheSummary, RecordsDatabase};
 use window_layout::WindowPosition;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum WeekStartDay {
+    #[default]
+    Monday,
+    Sunday,
+}
+
+impl WeekStartDay {
+    pub fn resolve(raw: Option<&str>) -> Self {
+        match raw {
+            Some("sunday") => Self::Sunday,
+            _ => Self::Monday,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,12 +41,16 @@ struct PersistedStore {
     skin: AppSkin,
     #[serde(default)]
     days: Vec<Snapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_days: Vec<Snapshot>,
     #[serde(default = "default_true")]
     pill_visible: bool,
     #[serde(default)]
     pill_position: Option<WindowPosition>,
     #[serde(default = "default_start_reminder_lead_minutes")]
     start_reminder_lead_minutes: i64,
+    #[serde(default)]
+    week_start_day: WeekStartDay,
     #[serde(default)]
     overtime_templates: BTreeMap<String, String>,
 }
@@ -38,9 +61,11 @@ impl Default for PersistedStore {
             account: None,
             skin: AppSkin::default(),
             days: Vec::new(),
+            pending_days: Vec::new(),
             pill_visible: true,
             pill_position: None,
             start_reminder_lead_minutes: DEFAULT_START_REMINDER_LEAD_MINUTES,
+            week_start_day: WeekStartDay::default(),
             overtime_templates: BTreeMap::new(),
         }
     }
@@ -164,6 +189,8 @@ pub struct AppStateDto {
     pub schedule_verified: bool,
     pub punches_verified: bool,
     pub auto_retry: bool,
+    pub offline_reminders: bool,
+    pub database_issue: Option<&'static str>,
     pub start_punch: PunchRecordDto,
     pub end_punch: PunchRecordDto,
     pub timer: TimerDisplayDto,
@@ -172,6 +199,9 @@ pub struct AppStateDto {
     pub autostart_enabled: bool,
     pub pill_visible: bool,
     pub start_reminder_lead_minutes: i64,
+    pub week_start_day: WeekStartDay,
+    pub cache_revision: u64,
+    pub overtime_cache_revision: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,6 +212,8 @@ pub struct ConfirmManualEndResult {
 }
 
 pub struct AppState {
+    pub database: Option<RecordsDatabase>,
+    database_issue: Option<&'static str>,
     store_path: Option<PathBuf>,
     store: PersistedStore,
     pub snapshot: Option<Snapshot>,
@@ -196,6 +228,7 @@ pub struct AppState {
     pub autostart_enabled: bool,
     pub last_attempt_ms: Option<i64>,
     pub last_punch_attempt_ms: Option<i64>,
+    last_schedule_prefetch_ms: Option<i64>,
     pub last_break_attempt_ms: Option<i64>,
     pub generation: u64,
     pub start_check: StartCheckState,
@@ -207,6 +240,8 @@ pub struct AppState {
     punches_verified: bool,
     retry_delay: Option<i64>,
     pub system_inactive: bool,
+    cache_revision: u64,
+    overtime_cache_revision: u64,
 }
 
 impl AppState {
@@ -217,7 +252,13 @@ impl AppState {
             .and_then(|bytes| serde_json::from_slice::<PersistedStore>(&bytes).ok())
             .unwrap_or_default();
 
+        let database = store_path.as_ref().map(|path| RecordsDatabase::new(path.with_file_name("records.sqlite3")));
+        let database_issue = database.as_ref().and_then(|db| {
+            db.save(&store.days, true).err().map(|_| "旧考勤记录导入失败，已保留本地缓存。")
+        });
         let mut state = Self {
+            database,
+            database_issue,
             store_path,
             store,
             snapshot: None,
@@ -232,6 +273,7 @@ impl AppState {
             autostart_enabled,
             last_attempt_ms: None,
             last_punch_attempt_ms: None,
+            last_schedule_prefetch_ms: None,
             last_break_attempt_ms: None,
             generation: 0,
             start_check: StartCheckState::default(),
@@ -243,14 +285,67 @@ impl AppState {
             punches_verified: false,
             retry_delay: None,
             system_inactive: false,
+            cache_revision: 0,
+            overtime_cache_revision: 0,
         };
+        if !state.store.pending_days.is_empty() {
+            state.persist_snapshots(Vec::new());
+        }
         state.load_day();
         state
     }
 
-    pub fn statistics_cache(&self) -> Vec<Snapshot> {
+    fn records(&self, account_id: &str, first: &str, last: &str) -> (Vec<Snapshot>, bool) {
+        let matches = |s: &&Snapshot| s.account_id == account_id && (first..=last).contains(&s.day.as_str());
+        let saved = self.database.as_ref().and_then(|db| db.snapshots(account_id, first, last).ok());
+        let failed = self.database.is_some() && saved.is_none();
+        let mut days = saved.unwrap_or_else(|| self.store.days.iter().filter(matches).cloned().collect());
+        for pending in self.store.pending_days.iter().filter(matches) {
+            days.retain(|d| d.day != pending.day);
+            days.push(pending.clone());
+        }
+        (days, failed)
+    }
+
+    pub fn statistics_cache(&self, first: &str, last: &str) -> Vec<Snapshot> {
         let Some(account) = self.account() else { return Vec::new() };
-        self.store.days.iter().filter(|s| s.account_id == account.id).cloned().collect()
+        let today = clock::day(self.now_ms);
+        let last = last.min(today.as_str());
+        let (mut days, _) = self.records(&account.id, first, last);
+        if let Some(live) = self.snapshot.as_ref().filter(|s| (first..=last).contains(&s.day.as_str())) {
+            if let Some(s) = days.iter_mut().find(|s| s.day == live.day) {
+                *s = live.clone();
+            } else if live.schedule_checked_at_ms.is_some() || live.punches_checked_at_ms.is_some() {
+                days.push(live.clone());
+            }
+        }
+        days
+    }
+
+    pub fn store_statistics(&mut self, mut week: Vec<Snapshot>) -> Vec<StatisticsDay> {
+        let Some(account) = self.account() else { return Vec::new() };
+        if week.iter().any(|s| s.account_id != account.id) {
+            return Vec::new();
+        }
+        if let Some(live) = self.snapshot.as_mut() {
+            if let Some(fetched) = week.iter_mut().find(|s| s.day == live.day) {
+                if fetched.punches_checked_at_ms > live.punches_checked_at_ms {
+                    live.punches.extend(&fetched.punches);
+                } else {
+                    for (kind, time) in &fetched.punches {
+                        live.punches.entry(*kind).or_insert(*time);
+                    }
+                }
+                live.punches_checked_at_ms = live.punches_checked_at_ms.max(fetched.punches_checked_at_ms);
+                live.statistics_flags.clone_from(&fetched.statistics_flags);
+                live.statistics_planned_end_ms = fetched.statistics_planned_end_ms;
+                *fetched = live.clone();
+            }
+        }
+        let today = clock::day(self.now_ms);
+        let rows = week.iter().map(|s| StatisticsDay::from_history(s, &today, false)).collect();
+        self.persist_snapshots(week);
+        rows
     }
 
     pub fn account(&self) -> Option<&Account> {
@@ -286,6 +381,86 @@ impl AppState {
             self.store.skin = skin;
             self.save_store();
         }
+    }
+
+    pub fn week_start_day(&self) -> WeekStartDay {
+        self.store.week_start_day
+    }
+
+    pub fn set_week_start_day(&mut self, day: WeekStartDay) {
+        if self.store.week_start_day != day {
+            self.store.week_start_day = day;
+            self.save_store();
+        }
+    }
+
+    pub fn cache_summary(&self) -> Option<CacheSummary> {
+        let account = self.account()?;
+        let today = clock::day(self.now_ms);
+        let fallback_days: std::collections::BTreeSet<&str> = self
+            .store
+            .days
+            .iter()
+            .chain(self.store.pending_days.iter())
+            .filter(|s| s.account_id == account.id && s.day < today)
+            .map(|s| s.day.as_str())
+            .collect();
+        if let Some(db) = &self.database {
+            if let Ok(summary) = db.cache_summary(&account.id, &today) {
+                return Some(CacheSummary {
+                    statistics_days: summary.statistics_days.max(fallback_days.len()),
+                    overtime_records: summary.overtime_records,
+                    has_overtime_preview: summary.has_overtime_preview,
+                });
+            }
+        }
+        Some(CacheSummary {
+            statistics_days: fallback_days.len(),
+            overtime_records: 0,
+            has_overtime_preview: false,
+        })
+    }
+
+    pub fn clear_statistics_cache(&mut self) -> Result<usize, String> {
+        let Some(account) = self.account().cloned() else {
+            return Ok(0);
+        };
+        let today = clock::day(self.now_ms);
+        let mut removed = 0usize;
+        if let Some(db) = &self.database {
+            removed = db
+                .clear_statistics_cache(&account.id, &today)
+                .map_err(|_| "清除考勤统计缓存失败，请稍后重试。".to_string())?;
+        }
+        let before_days = self.store.days.len();
+        let before_pending = self.store.pending_days.len();
+        self.store
+            .days
+            .retain(|s| !(s.account_id == account.id && s.day < today));
+        self.store
+            .pending_days
+            .retain(|s| !(s.account_id == account.id && s.day < today));
+        let fallback_removed =
+            (before_days - self.store.days.len()) + (before_pending - self.store.pending_days.len());
+        if fallback_removed > 0 {
+            self.save_store();
+        }
+        self.cache_revision += 1;
+        Ok(removed.max(fallback_removed))
+    }
+
+    pub fn clear_overtime_cache(&mut self) -> Result<usize, String> {
+        let Some(account) = self.account().cloned() else {
+            return Ok(0);
+        };
+        let removed = if let Some(db) = &self.database {
+            db.clear_overtime_cache(&account.id)
+                .map_err(|_| "清除加班数据缓存失败，请稍后重试。".to_string())?
+        } else {
+            0
+        };
+        self.overtime_cache_revision += 1;
+        Ok(removed)
     }
 
     pub fn selected_overtime_process_code(&self, account_id: &str) -> Option<String> {
@@ -324,10 +499,25 @@ impl AppState {
     }
 
     pub fn bind_account(&mut self, account: Account) {
+        self.bind_account_with_options(account, true);
+    }
+
+    pub fn bind_account_with_options(&mut self, account: Account, clear_discovered: bool) {
+        if self.store.account.as_ref() == Some(&account) && !self.needs_reconnect() {
+            if clear_discovered {
+                self.discovered_accounts = None;
+            }
+            return;
+        }
         self.generation += 1;
         self.store.account = Some(account);
-        self.discovered_accounts = None;
+        if clear_discovered {
+            self.discovered_accounts = None;
+        }
         self.connection_message = None;
+        self.issue = None;
+        self.punch_issue = None;
+        self.break_issue = None;
         self.syncing = false;
         self.sync_again = false;
         self.sync_again_full = false;
@@ -338,13 +528,23 @@ impl AppState {
     }
 
     pub fn current_overlay(&self) -> Option<AttendanceOverlay> {
+        if self.system_inactive {
+            return None;
+        }
         let lead_minutes = self.start_reminder_lead_minutes();
         self.snapshot.as_ref().and_then(|s| {
             s.overlay(
                 self.now_ms,
-                self.start_check.is_alert_active(),
+                self.start_check.is_alert_active()
+                    || (self.start_check.is_check_pending() && self.can_remind_offline()),
                 lead_minutes,
             )
+        })
+    }
+
+    pub fn can_remind_offline(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| {
+            s.can_remind_offline(self.now_ms, self.issue, self.punch_issue)
         })
     }
 
@@ -462,6 +662,18 @@ impl AppState {
         }
     }
 
+    pub fn cache_revision(&self) -> u64 {
+        self.cache_revision
+    }
+
+    pub fn overtime_cache_revision(&self) -> u64 {
+        self.overtime_cache_revision
+    }
+
+    pub fn retry_delay_secs(&self) -> Option<i64> {
+        self.retry_delay
+    }
+
     pub fn retry_interval_secs(&self) -> Option<i64> {
         if self.retry_delay.is_some() {
             return self.retry_delay;
@@ -479,16 +691,46 @@ impl AppState {
             .and_then(|s| s.polling_interval_secs(self.now_ms))
     }
 
+    pub fn begin_schedule_prefetch(&mut self) -> Option<i64> {
+        if self.last_schedule_prefetch_ms.is_some_and(|ts| self.now_ms - ts < 3_600_000) {
+            return None;
+        }
+        self.last_schedule_prefetch_ms = Some(self.now_ms);
+        Some(self.now_ms)
+    }
+
     pub fn persist_current_snapshot(&mut self) {
         if let Some(current) = self.snapshot.clone() {
-            let cutoff = clock::day(self.now_ms - 30 * 86_400_000);
-            self.store.days.retain(|d| {
-                d.day >= cutoff
-                    && (d.account_id != current.account_id || d.day != current.day)
-            });
-            self.store.days.push(current);
-            self.save_store();
+            self.persist_snapshots(vec![current]);
         }
+    }
+
+    pub fn persist_upcoming(&mut self, mut updates: Vec<Snapshot>) {
+        let Some(account) = self.account() else { return };
+        let today = clock::day(self.now_ms);
+        updates.retain(|s| s.account_id == account.id && s.day > today && s.schedule != Schedule::Pending);
+        if !updates.is_empty() {
+            self.persist_snapshots(updates);
+        }
+    }
+
+    fn persist_snapshots(&mut self, updates: Vec<Snapshot>) {
+        // Pending writes replace existing rows on recovery. Legacy imports only fill gaps.
+        let retrying = !self.store.pending_days.is_empty();
+        self.store.pending_days.retain(|d| {
+            !updates.iter().any(|s| s.account_id == d.account_id && s.day == d.day)
+        });
+        self.store.pending_days.extend(updates);
+        if let Some(db) = &self.database {
+            if db.save(&self.store.pending_days, false).is_ok() {
+                self.store.pending_days.clear();
+                if retrying { self.save_store(); }
+                self.database_issue = None;
+                return;
+            }
+            self.database_issue = Some("无法写入本地考勤数据库，暂存后将重试。");
+        }
+        self.save_store();
     }
 
     fn load_day(&mut self) {
@@ -502,19 +744,18 @@ impl AppState {
         self.start_check.reset();
         self.last_attempt_ms = None;
         self.last_punch_attempt_ms = None;
+        self.last_schedule_prefetch_ms = None;
         self.last_break_attempt_ms = None;
         let Some(account) = self.store.account.clone() else {
             self.snapshot = None;
             return;
         };
         let today = clock::day(self.now_ms);
-        self.snapshot = self
-            .store
-            .days
-            .iter()
-            .find(|d| d.account_id == account.id && d.day == today)
-            .cloned()
-            .or_else(|| Some(Snapshot::new(account.id, today)));
+        let (mut days, failed) = self.records(&account.id, &today, &today);
+        if failed {
+            self.database_issue = Some("本地考勤数据库读取失败，暂时使用备用缓存。");
+        }
+        self.snapshot = Some(days.pop().unwrap_or_else(|| Snapshot::new(account.id, today)));
     }
 
     fn save_store(&self) {
@@ -800,7 +1041,13 @@ impl AppState {
 
         let schedule_checked_label = snap
             .and_then(|s| s.schedule_checked_at_ms)
-            .map(|ms| clock::time(ms, true));
+            .map(|ms| {
+                if clock::day(ms) < clock::day(self.now_ms) {
+                    clock::to_beijing(ms).format("%m-%d %H:%M").to_string()
+                } else {
+                    clock::time(ms, true)
+                }
+            });
         let punches_checked_label = snap
             .and_then(|s| s.punches_checked_at_ms)
             .map(|ms| clock::time(ms, true));
@@ -859,6 +1106,8 @@ impl AppState {
             schedule_verified: self.schedule_verified,
             punches_verified: self.punches_verified,
             auto_retry: self.retry_delay.is_some() && !self.needs_reconnect(),
+            offline_reminders: self.can_remind_offline(),
+            database_issue: self.database_issue,
             start_punch: make_punch(Punch::Start),
             end_punch: make_punch(Punch::End),
             timer: timer_dto,
@@ -867,6 +1116,9 @@ impl AppState {
             autostart_enabled: self.autostart_enabled,
             pill_visible: self.store.pill_visible,
             start_reminder_lead_minutes: self.start_reminder_lead_minutes(),
+            week_start_day: self.store.week_start_day,
+            cache_revision: self.cache_revision,
+            overtime_cache_revision: self.overtime_cache_revision,
         }
     }
 }

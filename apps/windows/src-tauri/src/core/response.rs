@@ -2,7 +2,7 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::clock;
-use super::model::{Account, BreakInterval, DingTalkError, Punch, Schedule, Shift};
+use super::model::{Account, BreakInterval, DingTalkError, Punch, Schedule, Shift, Snapshot};
 
 pub fn accounts(data: &[u8]) -> Result<Vec<Account>, DingTalkError> {
     let root = parse_json(data)?;
@@ -75,7 +75,7 @@ pub fn has_business_error(data: &[u8]) -> bool {
                 return true;
             }
         }
-        if let Some(code_val) = first(obj, &["errcode", "errCode"]) {
+        if let Some(code_val) = first(obj, &["errcode", "errCode", "errorCode", "dingOpenErrcode"]) {
             if let Some(code) = value_as_string(Some(code_val)) {
                 if code != "0" {
                     return true;
@@ -91,13 +91,37 @@ pub fn schedule(data: &[u8], user_id: &str, day: &str) -> Result<Schedule, DingT
         return Ok(Schedule::Pending);
     }
     let root = parse_json(data)?;
+    Ok(schedule_for_day(&root, user_id, day, false))
+}
+
+pub fn upcoming_schedules(
+    data: &[u8],
+    account: &Account,
+    days: &[String],
+    checked_at_ms: i64,
+) -> Result<Vec<Snapshot>, DingTalkError> {
+    let root = parse_json(data)?;
+    let mut upcoming = Vec::new();
+    for day in days {
+        let schedule = schedule_for_day(&root, &account.user_id, day, true);
+        if schedule != Schedule::Pending {
+            let mut snapshot = Snapshot::new(&account.id, day);
+            snapshot.schedule = schedule;
+            snapshot.schedule_checked_at_ms = Some(checked_at_ms);
+            upcoming.push(snapshot);
+        }
+    }
+    Ok(upcoming)
+}
+
+fn schedule_for_day(root: &Value, user_id: &str, day: &str, require_date: bool) -> Schedule {
     let mut starts = BTreeSet::new();
     let mut ends = BTreeSet::new();
     let mut adjustments = BTreeSet::new();
     let mut class_ids = BTreeSet::new();
     let mut explicit_rest = false;
 
-    rows(&root, user_id, day, None, &mut |row, keyed_punch| {
+    rows(root, user_id, day, require_date, None, &mut |row, keyed_punch| {
         if let Some(rest) = first(row, &["isRest", "rest", "isRestDay"]) {
             let val = value_as_string(Some(rest))
                 .unwrap_or_default()
@@ -134,19 +158,15 @@ pub fn schedule(data: &[u8], user_id: &str, day: &str) -> Result<Schedule, DingT
     });
 
     if starts.is_empty() && ends.is_empty() {
-        return Ok(if explicit_rest {
-            Schedule::Rest
-        } else {
-            Schedule::Pending
-        });
+        return if explicit_rest { Schedule::Rest } else { Schedule::Pending };
     }
     if explicit_rest || starts.len() != 1 || ends.len() != 1 || adjustments.len() > 1 {
-        return Ok(Schedule::Pending);
+        return Schedule::Pending;
     }
     let start_ms = *starts.iter().next().unwrap();
     let end_ms = *ends.iter().next().unwrap();
     if start_ms >= end_ms {
-        return Ok(Schedule::Pending);
+        return Schedule::Pending;
     }
     let adjusted_end_ms = adjustments
         .into_iter()
@@ -158,12 +178,12 @@ pub fn schedule(data: &[u8], user_id: &str, day: &str) -> Result<Schedule, DingT
         None
     };
 
-    Ok(Schedule::Work(Shift {
+    Schedule::Work(Shift {
         start_ms,
         end_ms,
         adjusted_end_ms,
         class_id,
-    }))
+    })
 }
 
 pub fn breaks(data: &[u8], class_id: &str, day: &str) -> Result<Vec<BreakInterval>, DingTalkError> {
@@ -246,6 +266,33 @@ pub struct PunchResult {
     pub punches: BTreeMap<Punch, i64>,
     pub flags: Vec<String>,
     pub planned_end: Option<i64>,
+}
+
+pub fn statistics_week(
+    data: &[u8],
+    account: &Account,
+    first_ms: i64,
+    last_ms: i64,
+    today: &str,
+    cached: &[Snapshot],
+    requested_at_ms: i64,
+) -> Result<Vec<Snapshot>, DingTalkError> {
+    let mut week = Vec::new();
+    let mut at = first_ms;
+    while at <= last_ms {
+        let day = clock::day(at);
+        let result = punch_result(data, &account.user_id, &day, today)?;
+        let mut snap = cached.iter()
+            .find(|s| s.account_id == account.id && s.day == day).cloned()
+            .unwrap_or_else(|| Snapshot::new(&account.id, day));
+        snap.punches.extend(result.punches);
+        snap.punches_checked_at_ms = Some(requested_at_ms);
+        snap.statistics_flags = Some(result.flags);
+        snap.statistics_planned_end_ms = result.planned_end.or(snap.statistics_planned_end_ms);
+        week.push(snap);
+        at += 86_400_000;
+    }
+    Ok(week)
 }
 
 pub fn punch_result(data: &[u8], user_id: &str, day: &str, today: &str) -> Result<PunchResult, DingTalkError> {
@@ -343,13 +390,14 @@ fn rows(
     value: &Value,
     user_id: &str,
     day: &str,
+    require_date: bool,
     keyed_punch: Option<Punch>,
     use_fn: &mut dyn FnMut(&Map<String, Value>, Option<Punch>),
 ) {
     match value {
         Value::Array(items) => {
             for item in items {
-                rows(item, user_id, day, keyed_punch, use_fn);
+                rows(item, user_id, day, require_date, keyed_punch, use_fn);
             }
         }
         Value::Object(row) => {
@@ -358,19 +406,26 @@ fn rows(
                     return;
                 }
             }
-            if let Some(work_date) = value_as_string(first(
+            let work_date = value_as_string(first(
                 row,
                 &["workDate", "workDay", "scheduleDate", "attendanceDate"],
-            )) {
-                if clock::parse_absolute(&work_date).map(clock::day).as_deref() != Some(day) {
+            ));
+            if let Some(date) = work_date.as_deref() {
+                if clock::parse_absolute(date).map(clock::day).as_deref() != Some(day) {
                     return;
                 }
             }
-            use_fn(row, keyed_punch);
+            // In a range query a bare time or rest flag must never be applied to every date.
+            let needs_date = require_date && work_date.is_none();
+            if !needs_date || value_as_string(first(row, &["checkDateTime", "planCheckTime"]))
+                .and_then(|v| clock::parse_absolute(&v)).map(clock::day).as_deref() == Some(day)
+            {
+                use_fn(row, keyed_punch);
+            }
             for (key, child) in row {
                 if child.is_array() || child.is_object() {
                     let next_punch = Punch::from_raw(key).or(keyed_punch);
-                    rows(child, user_id, day, next_punch, use_fn);
+                    rows(child, user_id, day, needs_date, next_punch, use_fn);
                 }
             }
         }

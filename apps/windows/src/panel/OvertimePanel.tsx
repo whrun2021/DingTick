@@ -32,6 +32,7 @@ import {
 } from "../skins/desktopTheme";
 import {
   isTauriRuntime,
+  loadCachedOvertimeContext,
   loadOvertimeContext,
   openExternalUrl,
   overtimeForecast,
@@ -41,6 +42,7 @@ import {
 } from "../bridge/client";
 import {
   beginConfirmedSubmit,
+  buildForecastKey,
   buildPrefilledDraft,
   calculateOvertimeDuration,
   formatBeijingDateTime,
@@ -62,6 +64,7 @@ import {
   type SubmissionState,
 } from "../overtime/logic";
 import type {
+  AppliedOvertimeRecord,
   OvertimeHistory,
   OvertimeCandidate,
   OvertimeDraft,
@@ -160,6 +163,9 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
   const [selectedProcessCode, setSelectedProcessCode] = useState("");
   const [schema, setSchema] = useState<OvertimeFormSchema | null>(null);
   const [candidates, setCandidates] = useState<OvertimeCandidate[]>([]);
+  const [cachedDays, setCachedDays] = useState<string[]>([]);
+  const [cachedRecords, setCachedRecords] = useState<AppliedOvertimeRecord[]>([]);
+  const [cachedTemplateName, setCachedTemplateName] = useState<string | null>(null);
   const [generation, setGeneration] = useState(0);
   const [errors, setErrors] = useState<string[]>([]);
   const [history, setHistory] = useState<OvertimeHistory>({
@@ -175,7 +181,9 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
   const dialog = useRef<HTMLDialogElement>(null);
   const previewRevision = useRef(0);
   const forecastDoneVersionRef = useRef<number | null>(null);
-  const [composing, setComposing] = useState(false);
+  const forecastCacheRef = useRef(new Map<string, OvertimeForecast>());
+  const [composingTime, setComposingTime] = useState(false);
+  const [forecastRetryToken, setForecastRetryToken] = useState(0);
   const draftVersion = useRef(0);
   const versionSync = useRef<Promise<boolean>>(Promise.resolve(false));
   const advanceVersion = (generation: number) => {
@@ -207,8 +215,11 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
     setDraft(value);
   };
   const [forecast, setForecast] = useState<OvertimeForecast | null>(null);
+  const [forecastKey, setForecastKey] = useState<string | null>(null);
   const [forecasting, setForecasting] = useState(false);
   const [forecastError, setForecastError] = useState<string | null>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   const [submission, setSubmission] = useState<SubmissionState>({ kind: "idle" });
   const [submittingLock, setSubmittingLock] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -221,10 +232,13 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
   const openUrl = resolveOpenDingTalkUrl(accountId, selectedTemplate);
   const month = draft.day.slice(0, 7) || activeMonth;
   const ready = checkedMonth === month;
-  const enrichedCandidates = candidates.map((c) => ({
-    ...c,
-    appliedRecord: history.records.find((r) => r.day === c.day) ?? null,
-  }));
+  // Keep the preview out of historyReview, forecast and the submission confirmation.
+  const showingCache = cachedDays.length > 0 || cachedRecords.length > 0 || (!selectedTemplate && !!cachedTemplateName);
+  const enrichedCandidates = candidates.map((c) => {
+    const current = history.records.filter(r => r.day === c.day);
+    const records = current.length ? current : cachedRecords.filter(r => r.day === c.day);
+    return { ...c, records, cachedApproval: !current.length && records.length > 0, appliedRecord: records[0] ?? null };
+  });
   const selectedCandidate = candidates.find((c) => c.day === selectedDay);
   const activeRule = draftRule(draft, rule, restDays);
   const dayKind = activeRule === rule.holiday ? "法定假日" : activeRule === rule.restDay ? "排班休息日"
@@ -239,18 +253,61 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
   const unresolved = pendingReservations(history, draft, month);
   const pending = unresolved.length > 0;
   const pendingConflict = pending && !!historyReview({ ...history, records: unresolved, boundaryRecords: [] }, draft).conflict;
+  const desiredForecastKey = useMemo(() => {
+    if (
+      loading ||
+      !ready ||
+      !schema?.isFullSupport ||
+      schema.processCode !== selectedProcessCode ||
+      succeeded ||
+      !ledgerAvailable ||
+      !currentBreakdown?.meetsThreshold ||
+      !currentBreakdown.roundedHours ||
+      review.conflict ||
+      !deptId ||
+      deptId === "-1"
+    ) {
+      return null;
+    }
+    return buildForecastKey(accountId, deptId, draft, schema);
+  }, [
+    loading,
+    ready,
+    schema,
+    selectedProcessCode,
+    succeeded,
+    ledgerAvailable,
+    currentBreakdown,
+    review.conflict,
+    deptId,
+    accountId,
+    draft,
+  ]);
+  const forecastMatches = desiredForecastKey !== null && forecastKey === desiredForecastKey;
+  const activeForecast = forecastMatches ? forecast : null;
+  const activeForecastError = forecastMatches ? forecastError : null;
   const context = { accountId, corpId: accountId.split(":")[0], deptId, month, generation, history };
-  const invalidate = () => {
-    advanceVersion(generation);
-    ++previewRevision.current;
-    forecastDoneVersionRef.current = null;
-    setForecast(null);
-    setForecastError(null);
-    setForecasting(false);
+  const invalidateSubmissionOnly = () => {
     setSubmission({ kind: "idle" });
     setValidationError(null);
     setAck(false);
     setCopiedNotice(false);
+  };
+  const invalidateForecast = (clearDisplay = false) => {
+    advanceVersion(generation);
+    ++previewRevision.current;
+    forecastDoneVersionRef.current = null;
+    setForecastKey(null);
+    if (clearDisplay) setForecast(null);
+    setForecastError(null);
+    setForecasting(false);
+    invalidateSubmissionOnly();
+  };
+  const retryForecast = () => {
+    if (!desiredForecastKey || submittingRef.current) return;
+    forecastCacheRef.current.delete(desiredForecastKey);
+    invalidateForecast(false);
+    setForecastRetryToken((n) => n + 1);
   };
   const mayDiscard = () =>
     !submittingRef.current &&
@@ -281,7 +338,8 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
   useEffect(() => {
     if (today === lastToday.current || submittingLock || loading || succeeded) return;
     lastToday.current = today;
-    invalidate();
+    forecastCacheRef.current.clear();
+    invalidateForecast(true);
     setCheckedMonth("");
     setRecheck(value => value + 1);
     setValidationError("已跨日，已保留原申请日期和内容，请核对时段");
@@ -290,13 +348,18 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
   const reload = (target = activeMonth, preferred: string | null = null, code?: string) => {
     if (!mayDiscard()) return;
     ++templateReqSeqRef.current;
-    invalidate();
+    forecastCacheRef.current.clear();
+    invalidateForecast(true);
     setLoading(true);
     setSchema(null);
     setTemplates([]);
     setDeptId("");
     setSelectedProcessCode("");
     setCandidates([]);
+    setCachedDays([]);
+    setCachedRecords([]);
+    setCachedTemplateName(null);
+    setRule(FALLBACK_RULE);
     setSelectedDay(null);
     setErrors([]);
     setLoadError(null);
@@ -305,7 +368,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
     setCheckedMonth("");
     setHistory({ records: [], state: "unknown", historyTruncated: false });
     forecastDoneVersionRef.current = null;
-    setComposing(false);
+    setComposingTime(false);
     preferredDayRef.current = preferred;
     requestedCode.current = code;
     verifying.current = false;
@@ -317,7 +380,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
     document.getElementById("candidate-" + c.day)?.focus();
     if ((c.day === selectedDay && c.day === draft.day) || !mayDiscard()) return;
     lastValidDay.current = c.day;
-    invalidate();
+    invalidateForecast(false);
     setSelectedDay(c.day);
     installDraft(buildPrefilledDraft(c, schema, rule, restDays));
   };
@@ -335,15 +398,44 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
       next.selectValues = defaults.selectValues;
       setNeedsReview(defaults.needsReview);
     }
-    invalidate();
+    const prevKey = buildForecastKey(accountId, deptId, draft, schema);
+    const nextKey = buildForecastKey(accountId, deptId, next, schema);
+    if (prevKey !== nextKey) {
+      invalidateForecast(false);
+    } else {
+      invalidateSubmissionOnly();
+    }
     setDraft(next);
   };
 
   useEffect(() => {
     const seq = ++templateReqSeqRef.current;
-    loadOvertimeContext(accountId, activeMonth, requestedCode.current)
-      .then((ctx) => {
+    const code = requestedCode.current;
+    async function load() {
+      try {
+        const preview = await loadCachedOvertimeContext(accountId, activeMonth, code).catch(() => null);
         if (seq !== templateReqSeqRef.current) return;
+        const target = preferredDayRef.current;
+        if (preview) {
+          setCandidates(preview.candidates);
+          setCachedDays(preview.candidates.map(c => c.day));
+          setCachedRecords(preview.records);
+          setCachedTemplateName(preview.templateName);
+          setRule(preview.rule);
+          setRestDays(preview.restDays);
+          setWorkDays(preview.workDays);
+          const pick = target ? preview.candidates.find(c => c.day === target)
+            : preview.candidates.find(c => !c.isLiveOngoing && !preview.records.some(r => r.day === c.day));
+          if (pick) {
+            setSelectedDay(pick.day);
+            installDraft(buildPrefilledDraft(pick, null, preview.rule, preview.restDays));
+          }
+        }
+        const ctx = await loadOvertimeContext(accountId, activeMonth, code);
+        if (seq !== templateReqSeqRef.current) return;
+        setCachedDays(ctx.cachedDays);
+        setCachedRecords(ctx.cachedRecords);
+        setCachedTemplateName(ctx.cachedTemplateName);
         advanceVersion(ctx.generation);
         setGeneration(ctx.generation);
         setLedgerAvailable(ctx.ledgerAvailable);
@@ -359,10 +451,10 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
         setCandidates(ctx.candidates);
         setLoadError(ctx.loadError);
         setErrors(ctx.attendanceErrors);
-        const target = preferredDayRef.current;
         const pick = target
           ? ctx.candidates.find((c) => c.day === target)
-          : ctx.candidates.find(c => !c.isLiveOngoing && !ctx.history.records.some(r => r.day === c.day));
+          : ctx.candidates.find(c => !c.isLiveOngoing && !ctx.history.records.some(r => r.day === c.day)
+            && !ctx.cachedRecords.some(r => r.day === c.day));
         lastValidDay.current = pick?.day ?? target ?? "";
         setSelectedDay(pick?.day ?? null);
         if (pick) {
@@ -374,13 +466,13 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
           setValidationError(fallback.message || (ctx.candidates.some(c => c.isLiveOngoing)
             ? "今天尚未打下班卡，可在左侧候选加班日列表选择暂估时段" : null));
         }
-      })
-      .catch((err) => {
+      } catch (err) {
         if (seq === templateReqSeqRef.current) setLoadError(String(err));
-      })
-      .finally(() => {
+      } finally {
         if (seq === templateReqSeqRef.current) setLoading(false);
-      });
+      }
+    }
+    void load();
     return () => {
       ++templateReqSeqRef.current;
     };
@@ -398,18 +490,20 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
       ...c, endText, endMs: actualEndMs, breakdown, isLiveOngoing: false, isOvernight: !endText.startsWith(today),
     }]));
     if (selectedDay !== today || draft.day !== today) return;
-    invalidate();
     const untouched = draft.endText === live.endText;
     if (untouched) {
+      invalidateForecast(false);
       initialDraft.current = { ...initialDraft.current, endText };
       setDraft({ ...draft, endText });
+    } else {
+      invalidateSubmissionOnly();
     }
     setValidationError("已收到下班打卡 " + endText + (untouched ? "，已更新暂估时间，请核对" : "，已保留手动结束时间，请核对"));
   }, [actualEndMs, today, candidates, loading, submittingLock, succeeded]);
 
   const verifyHistory = () => {
     if (submittingRef.current) return;
-    invalidate();
+    invalidateForecast(false);
     verifying.current = true;
     setCheckedMonth("");
     setRecheck((v) => v + 1);
@@ -425,21 +519,12 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
     overtimeHistory(accountId, selectedProcessCode, generation, month, verify)
       .then((result) => {
         if (cancelled || seq !== templateReqSeqRef.current) return;
-        if (unresolved.length) {
-          const retained = unresolved.filter(
-            (r) => !result.records.concat(result.boundaryRecords ?? []).some((other) => other.startMs === r.startMs && other.endMs === r.endMs)
-          );
-          if (retained.length) {
-            setValidationError("历史尚未完整核实，请稍后再次核实");
-            setCheckedMonth(month);
-            return;
-          }
-        }
         setHistory(result);
+        if (month === activeMonth) setCachedRecords([]);
         setCheckedMonth(month);
         if (verify)
           setValidationError(
-            pendingReservations(result, draft, month).length
+            pendingReservations(result, draftRef.current, month).length
               ? "结果待核实，请稍后再次核实"
               : "历史已更新，请核对时段"
           );
@@ -454,22 +539,21 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
 
   useEffect(() => {
     if (
-      composing ||
-      loading ||
-      !ready ||
-      !schema?.isFullSupport ||
-      succeeded || !ledgerAvailable || !currentBreakdown?.meetsThreshold || !currentBreakdown.roundedHours || review.conflict ||
-      !deptId ||
-      deptId === "-1" ||
+      composingTime ||
+      !desiredForecastKey ||
+      !schema ||
       submittingRef.current ||
       forecastDoneVersionRef.current === draftVersion.current
     )
       return;
     const rev = ++previewRevision.current;
     const version = draftVersion.current;
-    const timer = window.setTimeout(async () => {
+    const key = desiredForecastKey;
+    const snapshotDraft = syncDay(draftRef.current, true);
+    const isCached = forecastCacheRef.current.has(key);
+    const run = async () => {
       if (rev !== previewRevision.current || version !== draftVersion.current) return;
-      setForecasting(true);
+      if (!isCached) setForecasting(true);
       try {
         if (!(await versionSync.current)) throw new Error("无法同步草稿，请刷新");
         if (rev !== previewRevision.current || version !== draftVersion.current) return;
@@ -477,29 +561,41 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
           accountId,
           selectedProcessCode,
           deptId,
-          syncDay(draft, true),
+          snapshotDraft,
           schema,
           generation,
           version
         );
         if (rev === previewRevision.current) {
+          if (result.success) forecastCacheRef.current.set(key, result);
           forecastDoneVersionRef.current = version;
           setForecast(result);
+          setForecastKey(key);
+          setForecastError(null);
         }
       } catch (err) {
         if (rev === previewRevision.current) {
           forecastDoneVersionRef.current = version;
+          setForecast(null);
+          setForecastKey(key);
           setForecastError(String(err));
         }
       } finally {
         if (rev === previewRevision.current) setForecasting(false);
       }
-    }, 500);
+    };
+    if (isCached) {
+      void run();
+      return () => {
+        ++previewRevision.current;
+      };
+    }
+    const timer = window.setTimeout(() => void run(), 500);
     return () => {
       ++previewRevision.current;
       window.clearTimeout(timer);
     };
-  }, [composing, accountId, selectedProcessCode, generation, deptId, draft, schema, ready, loading, succeeded, ledgerAvailable, review.conflict]);
+  }, [composingTime, desiredForecastKey, forecastRetryToken, accountId, selectedProcessCode, generation, deptId, schema]);
 
   const disabledReason = (() => {
     if (submittingLock) return "提交中，请勿重复操作";
@@ -518,9 +614,9 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
     const payload = serializeOvertimeFormValues(draft, schema, false);
     if (!payload.ok) return payload.error;
     if (submission.kind === "failed") return "提交失败，请修改表单或在钉钉中打开";
-    if (forecastError || forecast?.success === false) return "预演失败，请刷新或在钉钉中打开";
-    if (forecasting || !forecast) return "审批流预演中";
-    if (forecast.hasRequiredSelfSelect) return "需自选审批人，请在钉钉中打开";
+    if (activeForecastError || activeForecast?.success === false) return "预演失败，请刷新或在钉钉中打开";
+    if (forecasting || !activeForecast) return "审批流预演中";
+    if (activeForecast.hasRequiredSelfSelect) return "需自选审批人，请在钉钉中打开";
     return "";
   })();
   const canRequestConfirm = !disabledReason;
@@ -614,7 +710,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
       submission,
       draft,
       schema,
-      forecast,
+      activeForecast,
       activeRule,
       context,
       draftVersion.current
@@ -639,9 +735,9 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
       snap.draftVersion !== draftVersion.current ||
       (review.warning && !ack) ||
       JSON.stringify([snap.context, snap.schema, snap.draft, snap.forecast]) !==
-        JSON.stringify([context, schema, syncDay(draft, true), forecast])
+        JSON.stringify([context, schema, syncDay(draft, true), activeForecast])
     ) {
-      invalidate();
+      invalidateForecast(false);
       return;
     }
     submittingRef.current = true;
@@ -655,6 +751,12 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
       if (seq !== templateReqSeqRef.current) return;
       setForecast(null);
       if (outcome.status === "failed") {
+        advanceVersion(generation);
+        forecastDoneVersionRef.current = null;
+        setForecastKey(null);
+        setForecastError(null);
+        setForecasting(false);
+        setForecastRetryToken((n) => n + 1);
         setSubmission({ kind: "failed", message: outcome.message, canFallbackToDingTalk: true });
         setValidationError("提交失败：" + outcome.message);
         return;
@@ -665,6 +767,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
       if (!id) {
         advanceVersion(generation);
         forecastDoneVersionRef.current = null;
+        setForecastKey(null);
         setForecastError(null);
         setForecasting(false);
         setCheckedMonth("");
@@ -752,7 +855,11 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
           <h1 className="min-w-0 flex-1 truncate text-[17px] font-bold leading-tight text-[#F8FAFC]">
             加班申请
           </h1>
-          {loading && <span className="text-xs text-slate-400">读取中…</span>}
+          {(loading || showingCache) && (
+            <span role="status" className="text-xs text-slate-400">
+              {loading ? (showingCache ? "已显示缓存，正在更新…" : "读取中…") : "部分数据来自本地缓存"}
+            </span>
+          )}
           <button
             type="button"
             disabled={loading || submittingLock || submission.kind === "awaitingConfirmation"}
@@ -861,7 +968,9 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
                 <div className="flex-1 min-h-0 overflow-y-auto dingtick-scroll flex flex-col gap-1.5 pr-0.5">
                   {enrichedCandidates.map((c) => {
                     const active = c.day === selectedDay && c.day === draft.day;
-                    const statusLabel = c.appliedRecord?.status === "SUBMITTED"
+                    const statusLabel = c.cachedApproval
+                      ? (["PENDING", "SENDING"].includes(c.appliedRecord.status) ? "待核实" : "本地有申请")
+                      : c.appliedRecord?.status === "SUBMITTED"
                       ? "已提交"
                       : c.appliedRecord && ["PENDING", "SENDING"].includes(c.appliedRecord.status)
                         ? "核验未知"
@@ -905,11 +1014,9 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
                             </span>
                           </div>
                         </div>
-                        {history.records
-                          .filter((r) => r.day === c.day)
-                          .map((r) => (
+                        {c.records.map((r) => (
                             <div
-                              key={r.instanceId + r.startMs}
+                              key={r.instanceId + ":" + r.startMs + ":" + r.endMs}
                               className={`text-[11px] mt-1 ${active ? "text-white/85" : "text-slate-400"}`}
                             >
                               审批时段 · {formatBeijingDateTime(r.startMs).slice(11)} –{" "}
@@ -924,6 +1031,7 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
                           }`}
                         >
                           <span className="flex items-center gap-1 min-w-0 truncate">
+                            {cachedDays.includes(c.day) && <span className="text-[10px]">缓存</span>}
                             {c.startText.slice(11)}–{c.endText.slice(11)}
                             {c.isOvernight && (
                               <span
@@ -984,7 +1092,8 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
                   </div>
                   {templates.length <= 1 && (
                     <div className="font-semibold text-[13.5px] text-[#F8FAFC] mt-1 truncate">
-                      {selectedTemplate?.name ?? (loading ? "正在发现加班审批模板…" : "未找到加班审批模板")}
+                      {selectedTemplate?.name ?? (cachedTemplateName ? cachedTemplateName + "（缓存）"
+                        : loading ? "正在发现加班审批模板…" : "未找到加班审批模板")}
                     </div>
                   )}
                 </div>
@@ -1098,8 +1207,8 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
                         id="overtime-start"
                         value={draft.startText}
                         placeholder="yyyy-MM-dd HH:mm"
-                        onCompositionStart={() => setComposing(true)}
-                        onCompositionEnd={() => setComposing(false)}
+                        onCompositionStart={() => setComposingTime(true)}
+                        onCompositionEnd={() => setComposingTime(false)}
                         onChange={(e) => updateDraft((p) => ({ ...p, startText: e.target.value }))}
                         className={INPUT_CLASS + " flex-1 min-w-0 h-[30px] px-2.5 text-xs font-medium"}
                       />
@@ -1129,8 +1238,8 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
                         id="overtime-end"
                         value={draft.endText}
                         placeholder="yyyy-MM-dd HH:mm"
-                        onCompositionStart={() => setComposing(true)}
-                        onCompositionEnd={() => setComposing(false)}
+                        onCompositionStart={() => setComposingTime(true)}
+                        onCompositionEnd={() => setComposingTime(false)}
                         onChange={(e) => updateDraft((p) => ({ ...p, endText: e.target.value }))}
                         className={INPUT_CLASS + " flex-1 min-w-0 h-[30px] px-2.5 text-xs font-medium"}
                       />
@@ -1221,8 +1330,6 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
                           aria-label={extra.label}
                           placeholder={extra.placeholder ?? (extra.required ? "请填写" : "留空则不提交")}
                           value={draft.extraTextValues[extra.label] ?? ""}
-                          onCompositionStart={() => setComposing(true)}
-                          onCompositionEnd={() => setComposing(false)}
                           onChange={(e) =>
                             updateDraft((p) => ({
                               ...p,
@@ -1253,8 +1360,6 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
                 <textarea
                   rows={3}
                   value={draft.reason}
-                  onCompositionStart={() => setComposing(true)}
-                  onCompositionEnd={() => setComposing(false)}
                   onChange={(e) => updateDraft((p) => ({ ...p, reason: e.target.value }))}
                   placeholder={schema?.reasonField?.placeholder ?? "请由本人填写具体加班事由（必填）"}
                   aria-label={schema?.reasonField?.label ?? "加班原因"}
@@ -1331,25 +1436,11 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
               </div>
 
               {/* Forecast Preview */}
-              <div
-                className="p-3.5 rounded-[15px] flex flex-col gap-2"
-                style={glassCardStyle()}
-              >
-                <div className="flex items-center justify-between">
-                  <strong className="font-semibold text-[#F8FAFC]">审批流预览</strong>
-                  {forecasting ? (
-                    <span className="text-xs text-slate-400">预演中…</span>
-                  ) : forecast ? (
-                    <span
-                      className={`text-xs font-medium ${forecast.success ? "text-[#34D399]" : "text-[#FBBF24]"}`}
-                    >
-                      {forecast.success ? "预演通过" : "预演未返回完整节点"}
-                    </span>
-                  ) : null}
-                </div>
-                {forecast ? (
-                  <>
-                    {forecast.hasRequiredSelfSelect && (
+              {(() => {
+                const isUpdatingForecast = desiredForecastKey !== null && !forecastMatches;
+                const renderNodes = (item: OvertimeForecast, dimmed = false) => (
+                  <div className={dimmed ? "flex flex-col gap-2 opacity-45 transition-opacity" : "flex flex-col gap-2"}>
+                    {item.hasRequiredSelfSelect && (
                       <div className="flex items-center gap-2 px-2.5 py-2 rounded-lg bg-[#FBBF24]/14 border border-[#FBBF24]/28 text-[#FBBF24] text-xs">
                         <AlertTriangle size={14} className="shrink-0" />
                         <span>
@@ -1357,11 +1448,11 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
                         </span>
                       </div>
                     )}
-                    {forecast.nodes.length === 0 ? (
+                    {item.nodes.length === 0 ? (
                       <div className="text-xs text-slate-400">审批节点将按企业审批流自动路由。</div>
                     ) : (
                       <div className="flex flex-col gap-1.5">
-                        {forecast.nodes.map((node) => (
+                        {item.nodes.map((node) => (
                           <div key={node.activityId} className="flex items-center gap-2 text-xs">
                             <span
                               className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded-full"
@@ -1381,15 +1472,84 @@ export function OvertimePanel({ accountId, accountLabel, today, initialDay, actu
                         ))}
                       </div>
                     )}
-                  </>
-                ) : forecastError ? (
-                  <div className="text-xs text-slate-400">审批流预演暂不可用：{forecastError}</div>
-                ) : currentBreakdown?.meetsThreshold && currentBreakdown.roundedHours > 0 && ready && schema?.isFullSupport && !review.conflict ? (
-                  <div className="text-xs text-slate-400">输入完成后将自动预演审批流…</div>
-                ) : (
-                  <div className="text-xs text-slate-400">选择候选加班日后自动预演审批人与抄送节点。</div>
-                )}
-              </div>
+                  </div>
+                );
+                return (
+                  <div
+                    className="p-3.5 rounded-[15px] flex flex-col gap-2"
+                    style={glassCardStyle()}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <strong className="font-semibold text-[#F8FAFC]">审批流预览</strong>
+                      {forecasting || isUpdatingForecast ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-medium text-[#60A5FA]">
+                          <RefreshCw size={12} className="animate-spin" />
+                          {forecast ? "更新中…" : "预演中…"}
+                        </span>
+                      ) : activeForecast ? (
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`text-xs font-medium ${activeForecast.success ? "text-[#34D399]" : "text-[#FBBF24]"}`}
+                          >
+                            {activeForecast.success ? "预演通过" : "预演未返回完整节点"}
+                          </span>
+                          {activeForecast.success ? (
+                            <button
+                              type="button"
+                              title="重新预演审批流"
+                              aria-label="重新预演"
+                              disabled={submittingLock}
+                              onClick={retryForecast}
+                              className={BTN_SECONDARY + " w-6 h-6 rounded-[7px] grid place-items-center"}
+                            >
+                              <RefreshCw size={12} />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={submittingLock}
+                              onClick={retryForecast}
+                              className={BTN_WARNING + " rounded-[7px] px-2 py-0.5 text-[11px]"}
+                            >
+                              重试预演
+                            </button>
+                          )}
+                        </div>
+                      ) : null}
+                    </div>
+                    {activeForecast ? (
+                      renderNodes(activeForecast)
+                    ) : activeForecastError ? (
+                      <div className="flex flex-col items-start gap-2">
+                        <div className="text-xs text-slate-400">审批流预演暂不可用：{activeForecastError}</div>
+                        <button
+                          type="button"
+                          disabled={submittingLock}
+                          onClick={retryForecast}
+                          className={BTN_WARNING + " rounded-[7px] px-2.5 py-1 text-[11px]"}
+                        >
+                          重试预演
+                        </button>
+                      </div>
+                    ) : desiredForecastKey !== null ? (
+                      forecast ? (
+                        <div className="flex flex-col gap-1.5">
+                          <div className="text-xs text-slate-400">正在按当前时段与选项刷新审批流…</div>
+                          {renderNodes(forecast, true)}
+                        </div>
+                      ) : (
+                        <div className="text-xs text-slate-400">输入完成后将自动预演审批流…</div>
+                      )
+                    ) : review.conflict ? (
+                      <div className="text-xs text-slate-400">当前时段与已有申请重叠，调整时段后将自动预演审批流。</div>
+                    ) : currentBreakdown && (!currentBreakdown.meetsThreshold || !currentBreakdown.roundedHours) ? (
+                      <div className="text-xs text-slate-400">达到起算门槛且折算时长大于零后将自动预演审批流。</div>
+                    ) : (
+                      <div className="text-xs text-slate-400">选择候选加班日后自动预演审批人与抄送节点。</div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Rule summary */}
               <div

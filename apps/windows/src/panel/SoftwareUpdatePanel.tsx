@@ -38,6 +38,7 @@ interface Props {
   active: boolean;
   installing: boolean;
   setInstalling: (value: boolean) => void;
+  embedded?: boolean;
 }
 
 function formatCheckedTime(date: Date): string {
@@ -79,7 +80,7 @@ function progressSummary(progress: UpdateProgressEvent | null): {
   return { label: "校验通过，正在启动安装程序…", detail: null, ratio: null };
 }
 
-export function SoftwareUpdatePanel({ active, installing, setInstalling }: Props) {
+export function SoftwareUpdatePanel({ active, installing, setInstalling, embedded = false }: Props) {
   const palette = DESKTOP_PALETTE;
   const [version, setVersion] = useState<string | null | undefined>(isTauriRuntime ? undefined : previewVersion);
   const [runtimeInfo, setRuntimeInfo] = useState<UpdateRuntimeInfo | null>(null);
@@ -147,26 +148,18 @@ export function SoftwareUpdatePanel({ active, installing, setInstalling }: Props
   const environmentLabel = runtimeInfo ? formatEditionLabel(runtimeInfo) : "正在读取运行环境…";
   const progressInfo = progressSummary(progress);
 
-  return (
-    <section
-      hidden={!active}
-      aria-labelledby="software-update-title"
-      className="flex h-full flex-col gap-2.5 overflow-auto px-3.5 pt-2.5 pb-3 tabular-nums"
+  const cardContent = (
+    <div
+      className={embedded ? "w-full rounded-[15px] p-4 text-[13px]" : "mt-1 w-full max-w-[600px] rounded-[15px] p-4 text-[13px]"}
+      style={glassCardStyle()}
     >
-      <header className="flex shrink-0 items-center gap-2.5">
-        <span
-          className="grid h-[28px] w-[28px] shrink-0 place-items-center rounded-[8px] text-white"
-          style={BRAND_ICON_STYLE}
-        >
-          <Download size={14} aria-hidden="true" />
-        </span>
-        <h1 id="software-update-title" className="min-w-0 flex-1 truncate text-[17px] font-bold leading-tight text-[#F8FAFC]">
-          软件更新
-        </h1>
-      </header>
-
-      <div className="mt-1 w-full max-w-[600px] rounded-[15px] p-4 text-[13px]" style={glassCardStyle()}>
-        <div className="flex flex-wrap items-center justify-between gap-3">
+      {embedded && (
+        <div className="mb-3 flex items-center gap-2 text-[13.5px] font-semibold text-[#F8FAFC]">
+          <Download size={14} className="text-[#60A5FA]" aria-hidden="true" />
+          <span>版本与更新</span>
+        </div>
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <p className="text-[15px] font-semibold text-[#F8FAFC]">
               {version ? `当前版本 ${version}` : version === undefined ? "正在读取版本…" : "当前版本未知"}
@@ -385,8 +378,30 @@ export function SoftwareUpdatePanel({ active, installing, setInstalling }: Props
               <span>{error}</span>
             </div>
           )}
-        </div>
       </div>
+    </div>
+  );
+
+  if (embedded) return cardContent;
+
+  return (
+    <section
+      hidden={!active}
+      aria-labelledby="software-update-title"
+      className="flex h-full flex-col gap-2.5 overflow-auto px-3.5 pt-2.5 pb-3 tabular-nums"
+    >
+      <header className="flex shrink-0 items-center gap-2.5">
+        <span
+          className="grid h-[28px] w-[28px] shrink-0 place-items-center rounded-[8px] text-white"
+          style={BRAND_ICON_STYLE}
+        >
+          <Download size={14} aria-hidden="true" />
+        </span>
+        <h1 id="software-update-title" className="min-w-0 flex-1 truncate text-[17px] font-bold leading-tight text-[#F8FAFC]">
+          软件更新
+        </h1>
+      </header>
+      {cardContent}
     </section>
   );
 }

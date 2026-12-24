@@ -14,14 +14,19 @@ import {
   submissionResult,
   parseBeijingDateTime,
   buildDingTalkAppLink,
+  buildForecastKey,
   buildPrefilledDraft,
   calculateOvertimeDuration,
+  describeRecordSpan,
   FORECAST_PLACEHOLDER_REASON,
+  formatElapsedDuration,
   formatOvertimeSummary,
   invalidateSubmission,
+  localRecordStatusMeta,
   requestSubmissionConfirmation,
   resolveOpenDingTalkUrl,
   serializeOvertimeFormValues,
+  summarizeLocalRecords,
   type SubmissionState,
 } from "../src/overtime/logic.ts";
 import type {
@@ -453,4 +458,174 @@ test("overlap suppresses the unrelated split-period prompt", () => {
     { day, startText, endText, reason: "", selectValues: {}, extraTextValues: {} });
   assert.match(review.conflict, /重叠/);
   assert.equal(review.warning, "");
+});
+
+test("forecast payload and key only depend on routing-sensitive fields", () => {
+  const schema: OvertimeFormSchema = {
+    ...classicSchema,
+    selectFields: [
+      ...classicSchema.selectFields,
+      { id: "opt_s1", label: "可选分类", required: false, options: ["甲", "乙"] },
+    ],
+    extraTextFields: [
+      ...classicSchema.extraTextFields,
+      { id: "req_t1", label: "必填补充文本", placeholder: null, required: true, isMultiline: false },
+    ],
+  };
+  const draftA = {
+    day: "2026-06-10",
+    startText: "2026-06-10 18:05:12",
+    endText: "2026-06-10 19:45:59",
+    selectValues: { 是否法定假日: "否", 加班核算方式: "申请调休", 可选分类: "甲" },
+    extraTextValues: { 多人加班: "合成组", 必填补充文本: "补充A" },
+    reason: "合成原因A",
+  };
+  const draftB = {
+    ...draftA,
+    startText: "2026-06-10 18:05:45",
+    endText: "2026-06-10 19:45:01",
+    selectValues: { 是否法定假日: "否", 加班核算方式: "申请调休", 可选分类: "甲" },
+    extraTextValues: { 多人加班: "另一组", 必填补充文本: "补充B" },
+    reason: "合成原因B",
+  };
+
+  const payload = serializeOvertimeFormValues(draftA, schema, true);
+  assert.equal(payload.ok, true);
+  if (payload.ok) {
+    const parsed = JSON.parse(payload.json) as Record<string, string>;
+    assert.equal(parsed["加班原因"], FORECAST_PLACEHOLDER_REASON);
+    assert.equal(parsed["可选分类"], "甲");
+    assert.equal(parsed["多人加班"], undefined);
+    assert.equal(parsed["必填补充文本"], undefined);
+    assert.equal(parsed["是否法定假日"], "否");
+    assert.equal(parsed["加班核算方式"], "申请调休");
+  }
+
+  const keyA = buildForecastKey("corp_demo:user_demo", "900101", draftA, schema);
+  const keyB = buildForecastKey("corp_demo:user_demo", "900101", draftB, schema);
+  assert.ok(keyA);
+  assert.equal(keyA, keyB);
+
+  assert.notEqual(
+    buildForecastKey(
+      "corp_demo:user_demo",
+      "900101",
+      { ...draftB, selectValues: { ...draftB.selectValues, 可选分类: "乙" } },
+      schema
+    ),
+    keyA
+  );
+
+  assert.notEqual(
+    buildForecastKey("corp_demo:user_demo", "900101", { ...draftB, endText: "2026-06-10 19:46" }, schema),
+    keyA
+  );
+  assert.notEqual(
+    buildForecastKey(
+      "corp_demo:user_demo",
+      "900101",
+      { ...draftB, selectValues: { ...draftB.selectValues, 是否法定假日: "是" } },
+      schema
+    ),
+    keyA
+  );
+  assert.notEqual(buildForecastKey("corp_demo:user_demo", "900102", draftB, schema), keyA);
+  assert.notEqual(
+    buildForecastKey("corp_demo:user_demo", "900101", draftB, { ...schema, processCode: "PROC-OTHER" }),
+    keyA
+  );
+  assert.notEqual(buildForecastKey("other:user_demo", "900101", draftB, schema), keyA);
+  assert.equal(buildForecastKey("corp_demo:user_demo", "-1", draftB, schema), null);
+  assert.equal(
+    buildForecastKey("corp_demo:user_demo", "900101", draftB, { ...schema, isFullSupport: false }),
+    null
+  );
+});
+
+test("local record status metadata, duration formatting, span description, and summary", () => {
+  assert.deepEqual(localRecordStatusMeta("PENDING"), { label: "待核实", tone: "warning", inactive: false });
+  assert.deepEqual(localRecordStatusMeta("sending"), { label: "待核实", tone: "warning", inactive: false });
+  assert.deepEqual(localRecordStatusMeta("SUBMITTED"), { label: "已提交", tone: "brand", inactive: false });
+  assert.deepEqual(localRecordStatusMeta("RUNNING"), { label: "审批中", tone: "brand", inactive: false });
+  assert.deepEqual(localRecordStatusMeta("new"), { label: "审批中", tone: "brand", inactive: false });
+  assert.deepEqual(localRecordStatusMeta("COMPLETED"), { label: "已通过", tone: "success", inactive: false });
+  assert.deepEqual(localRecordStatusMeta("INACTIVE"), { label: "已失效", tone: "muted", inactive: true });
+  assert.deepEqual(localRecordStatusMeta("OTHER"), { label: "已申请", tone: "brand", inactive: false });
+
+  assert.equal(formatElapsedDuration(0), "");
+  assert.equal(formatElapsedDuration(45), "45m");
+  assert.equal(formatElapsedDuration(60), "1h");
+  assert.equal(formatElapsedDuration(90), "1h 30m");
+  assert.equal(formatElapsedDuration(120), "2h");
+  assert.equal(formatElapsedDuration(135), "2h 15m");
+
+  const sameDay = describeRecordSpan(
+    parseBeijingDateTime("2026-12-22 18:30")!,
+    parseBeijingDateTime("2026-12-22 20:30")!
+  );
+  assert.deepEqual(sameDay, {
+    startDay: "2026-12-22",
+    timeRange: "18:30–20:30",
+    isNextDay: false,
+    elapsedMinutes: 120,
+    elapsedLabel: "2h",
+  });
+
+  const overnight = describeRecordSpan(
+    parseBeijingDateTime("2026-12-22 22:00")!,
+    parseBeijingDateTime("2026-12-23 01:30")!
+  );
+  assert.deepEqual(overnight, {
+    startDay: "2026-12-22",
+    timeRange: "22:00–01:30",
+    isNextDay: true,
+    elapsedMinutes: 210,
+    elapsedLabel: "3h 30m",
+  });
+
+  const multiDay = describeRecordSpan(
+    parseBeijingDateTime("2026-12-22 18:30")!,
+    parseBeijingDateTime("2026-12-24 09:00")!
+  );
+  assert.deepEqual(multiDay, {
+    startDay: "2026-12-22",
+    timeRange: "18:30–12-24 09:00",
+    isNextDay: false,
+    elapsedMinutes: 2310,
+    elapsedLabel: "38h 30m",
+  });
+
+  const summary = summarizeLocalRecords([
+    {
+      day: "2026-12-22",
+      startMs: parseBeijingDateTime("2026-12-22 18:30")!,
+      endMs: parseBeijingDateTime("2026-12-22 20:00")!,
+      instanceId: "inst-1",
+      status: "COMPLETED",
+      title: null,
+    },
+    {
+      day: "2026-12-21",
+      startMs: parseBeijingDateTime("2026-12-21 19:00")!,
+      endMs: parseBeijingDateTime("2026-12-21 20:00")!,
+      instanceId: "inst-2",
+      status: "INACTIVE",
+      title: null,
+    },
+    {
+      day: "2026-12-20",
+      startMs: parseBeijingDateTime("2026-12-20 18:30")!,
+      endMs: parseBeijingDateTime("2026-12-20 19:15")!,
+      instanceId: "inst-3",
+      status: "RUNNING",
+      title: null,
+    },
+  ]);
+  assert.deepEqual(summary, {
+    totalCount: 3,
+    activeCount: 2,
+    inactiveCount: 1,
+    activeMinutes: 135,
+    activeDurationLabel: "2h 15m",
+  });
 });

@@ -8,6 +8,22 @@
 - `spec/fixtures/overlay-cases.json`：全屏上下班提醒遮罩显示与关闭契约。
 - `spec/fixtures/dws/`：`dws` CLI 账号列表、排班、午休时段、打卡记录与考勤统计响应解析契约。
 
+### 1.1 排班缓存与离线提醒
+
+1. 当天排班查询成功后，后台单独查询次日起 7 天的排班。同一账号在同一运行会话和考勤日内最多每小时预取一次。结果按账号和北京时间日期保存，切换账号或跨日后丢弃旧请求的返回值。未来日期不进入工时统计和加班候选。
+2. 多日查询只接受能从当前记录、父记录或完整卡点时间确定日期的排班。只保存完整工作班次和明确的休息日。缺日期、班次不完整或查询失败时保留原有缓存。共享样例见 `spec/fixtures/dws/schedule-upcoming.json`。
+3. 启动、唤醒或进入提前提醒时段时，如果排班或打卡查询的错误仅为断网或超时，且当天有带同步时间的工作排班，本地没有上下班卡记录即可触发上班提醒。离线提醒不会把打卡标记为已核验。手动关闭后，后台重试不会重复弹出，下一次解锁会重新检查。
+4. 收到打卡记录、休息日或新班次后重新判断提醒。已确认的下班卡点保留最后 10 秒倒计时和绿光提醒，参考卡点只触发核对通知。登录失效、权限不足和缺少 CLI 不触发离线上班提醒。
+
+### 1.2 考勤与加班记录
+
+1. 两端均使用本机 SQLite。按账号和北京时间日期更新每日考勤，包括排班、休息、手动调整、打卡、计划下班时间、统计异常和提醒状态。统计按日历可见范围读取，不展示未来排班。仅凭当天保存的单边打卡不能认定缺卡，需在该日结束后再次同步确认。
+2. 每周成功查询后写入该周记录。查询失败时保留已有记录。旧版考勤快照只补充数据库中缺少的日期，已入库记录不按 30 天自动清理。数据库暂时不可写时提示用户并单独暂存更新，下次写入或启动时重试。重试成功后清除暂存数据。
+3. 本地加班时段按账号、模板和起止时间保留。首次迁移旧提交账本后记录版本，已解除保护的时段不能因重启恢复。调用提交命令前必须先在事务中保存待核实时段。写入失败或账本版本冲突时禁止提交。超时保留时段，明确拒绝后释放，已知实例明确失效后保留只读历史。
+4. 「申请记录」按时段起日归月，展示本机提交和已同步的审批时段，同一实例的相同时段只显示一次。已同步的历史不能代替在线核验。数据库不保存加班原因、审批人、完整表单或凭证。
+5. 打开加班申请页、切换月份或模板、刷新时，先按账号和月份读取考勤，结合上次成功获取的加班规则计算候选时段。没有规则时使用默认值。预览仅保存规则、模板编号和名称，按所选模板显示有效的本地申请。模板链接、表单结构和预演结果不进入缓存。
+6. 加载期间只读展示缓存，不据此判定「未申请」或允许提交。考勤按周更新，保留查询失败周的缓存并标识来源。历史核验完整时以接口结果替换本地标记，包括核验结果为空的情况。缓存读取失败不影响在线加载，旧请求不得覆盖新账号、月份或模板的数据。
+
 ## 2. 加班申请自动填充与用户确认提交（方案 A）
 
 ### 2.1 产品边界与安全红线
@@ -20,7 +36,7 @@
    - 当前草稿预演明确返回 `forecastSuccess=true` 且未检测到必填自选审批人节点（`targetSelect == true && required == true`）；
    - 用户点击「提交加班申请」并在二次确认弹窗/确认条再次显式点击确认；
    - 当前不处于提交中状态（提交中禁用按钮防重复提交）。
-3. **只读预演隔离**：若用户尚未填写「加班原因」，仅可在发送给只读 `forecast-process` 的临时请求中填充内部占位文本（`（预演占位）`），严禁写入 UI 输入框或正式提交 payload。
+3. **只读预演隔离**：发给只读 `forecast-process` 的请求携带 `dateRange` 与全部 `selectFields`（避免部分模板未标注 `required` 的选项影响条件分支时漏传）；`reasonField` 始终填充内部占位文本（`（预演占位）`），`extraTextFields` 一律省略，严禁将占位文本写入 UI 输入框或正式提交 payload。
 
 ### 2.2 `dws` 协议交互契约
 
@@ -34,7 +50,7 @@
 | 审批流预演 | `dws --profile <id> oa approval forecast-process --process-code <code> --dept-id <deptId> --form-values '<json>' --format json` | 检测 `targetSelect && required` 时提示暂不支持自动选人并引导「在钉钉打开」 |
 | 用户确认提交 | `dws --profile <id> oa approval create-instance --process-code <code> --dept-id <deptId> --form-values '<json>' --yes --format json` | 发起前持久化账号、模板、时段和发起时间。有实例编号时同时保存编号。超时、无可靠回执或强退重启后继续保护原时段。空列表、截断及查询失败均不能解除保护 |
 
-`dws v1.0.73` 按发起时间查询，从月初查到月末后 35 天与明天二者中的较早时间，每段不超过 120 天。按 `result.hasMore` 翻页，每段最多 5 页，每页 20 条。按实例去重并复核详情状态，保留 `formValueVOS` 中时间控件的每行区间。本地提交记录超出常规查询范围时，另查发起时间附近的历史。查到对应申请后更新回执，收到明确拒绝或已知实例明确撤销后解除保护。以北京时间起日归月，按分钟判断半开区间重叠，重叠禁止提交，同日分段需显式确认。历史状态为 `verifiedEmpty`、`verifiedWithRecords`、`partial` 或 `unknown`。编辑后必须重新预演，正式提交时从快照重建并校验表单。单次区间最多 31 天。
+`dws v1.0.73` 按发起时间查询，从月初查到月末后 35 天与明天二者中的较早时间，每段不超过 120 天。按 `result.hasMore` 翻页，每段最多 5 页，每页 20 条。按实例去重并复核详情状态，保留 `formValueVOS` 中时间控件的每行区间。本地提交记录超出常规查询范围时，另查发起时间附近的历史。查到对应申请后更新回执，收到明确拒绝或已知实例明确撤销后解除保护。以北京时间起日归月，按分钟判断半开区间重叠，重叠禁止提交，同日分段需显式确认。历史状态为 `verifiedEmpty`、`verifiedWithRecords`、`partial` 或 `unknown`。仅当路由敏感字段（`dateRange` 分钟级起止时间、全部 `selectFields`、部门 ID、审批模板）变更时才失效并重新预演；修改「加班原因」或「额外文本」不触发预演请求。仅对 `forecastSuccess=true` 的结果允许在当前窗口会话内做纯内存复用（SQLite 仍不缓存预演结果），失败结果不缓存。正式提交时仍从快照完整校验并重建全部表单字段。单次区间最多 31 天。
 
 ### 2.3 候选筛选与时长计算
 
@@ -69,3 +85,25 @@
 - `list-initiated.json` / `detail-applied.json`：合成的 `processInstanceList` 首页及 `TableField` 明细。
 - `list-last.json`、`detail-multiple.json`、`detail-malformed.json` 覆盖末页重复、跨午夜三元组、同日多行及损坏的内层 JSON。
 - `duration-cases.json`：起算门槛、晚餐扣除、跨午夜及步长取整跨平台用例集。
+
+## 3. 我的审批（全量只读审批单视图）
+
+工作台侧边栏提供与「加班申请」同级的只读页面「我的审批」（macOS `ApprovalsPanel` / Windows `ApprovalsPanel`），用于统一浏览当前账号的全部 OA 审批单。「加班申请」左侧栏保持纯粹的「候选加班日」列表。
+
+### 3.1 只读命令契约
+
+| 分类 | 命令 | 筛选能力 |
+| --- | --- | --- |
+| 我发起的 | `dws --profile <id> oa approval list-submitted --limit <n> --page <p> --format json` | `--query`、`--process-instance-status` |
+| 待我审批 | `dws --profile <id> oa approval list-pending --limit <n> --page <p> --format json` | `--query` |
+| 我已处理 | `dws --profile <id> oa approval list-executed --limit <n> --page <p> --format json` | `--query`、`--process-instance-status` |
+| 抄送我的 | `dws --profile <id> oa approval list-cc --limit <n> --page <p> --format json` | `--query`、`--unread-only` |
+| 审批详情 | `dws --profile <id> oa approval detail --instance-id <id> --format json` | 按选中实例按需拉取 |
+
+### 3.2 安全与离线边界
+
+1. **严格只读**：页面绝不调用 `approve`、`reject`、`revoke` 或 `create-instance`，仅支持查看详情、复制审批编号/实例编号与在钉钉中打开。
+2. **外链校验**：仅允许打开 `https://`（域名须为 `dingtalk.com` 或 `*.dingtalk.com`）与 `dingtalk://` 非空目标链接，其余 scheme 或含控制/空白/引号字符的 URL 一律丢弃。
+3. **无敏感持久化**：通用审批表单内容与审批人列表仅保留在当前会话内存中，不写入 SQLite。
+4. **离线兜底**：在「我发起的」分类下网络不可用或接口失败时，自动提供只读的「本机保存的加班申请记录」月度回退视图，读取既有 SQLite `overtime_applications` / `overtime_submissions` 记录。
+5. **共享夹具（`spec/fixtures/approvals/`）**：`list-submitted.json`、`list-executed.json`、`detail-complete.json`、`detail-refused.json` 覆盖字符串/整数毫秒时间戳、HTML `<br>` 预览转义、非法外链过滤、同实例多任务复合键、表格明细展开、签字/图片摘要及驳回结果解析。

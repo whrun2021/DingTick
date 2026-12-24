@@ -64,6 +64,15 @@ public struct DingTalk: DingTalkCommandRunner, Sendable {
         return try Response.schedule(data, userID: account.userID, day: day)
     }
 
+    public func upcomingSchedules(for account: Account, after now: Date) async throws -> [Snapshot] {
+        let days = (1...7).map { WorkClock.day(now.addingTimeInterval(Double($0) * 86_400)) }
+        guard let first = days.first, let last = days.last else { return [] }
+        let data = try await read(
+            ["schedule", "get", "--users", account.userID, "--start", first, "--end", last], account: account
+        )
+        return try Response.upcomingSchedules(data, account: account, days: days, checkedAt: now)
+    }
+
     public func punches(for account: Account, day: String) async throws -> [Punch: Date] {
         let data = try await read(
             ["+check-result", "--users", account.userID, "--start", day, "--end", day], account: account
@@ -71,17 +80,21 @@ public struct DingTalk: DingTalkCommandRunner, Sendable {
         return try Response.punches(data, userID: account.userID, day: day)
     }
 
-    public func statistics(for account: Account, days: [String], today: String,
-                           cached: [String: Snapshot]) async throws -> [StatisticsDay] {
+    public func statisticsSnapshots(for account: Account, days: [String], today: String,
+                                    cached: [String: Snapshot]) async throws -> [Snapshot] {
         guard let first = days.first, let last = days.last else { return [] }
+        let requestedAt = Date()
         let data = try await read(
             ["+check-result", "--users", account.userID, "--start", first, "--end", last], account: account
         )
         return try days.map { day in
             var snapshot = cached[day] ?? Snapshot(accountID: account.id, day: day)
             let result = try Response.punchResult(data, userID: account.userID, day: day, today: today)
-            snapshot.punches = result.punches
-            return StatisticsDay(snapshot, today: today, flags: result.flags, plannedEnd: result.plannedEnd)
+            snapshot.punches.merge(result.punches) { _, latest in latest }
+            snapshot.punchesCheckedAt = requestedAt
+            snapshot.statisticsFlags = result.flags
+            snapshot.statisticsPlannedEnd = result.plannedEnd ?? snapshot.statisticsPlannedEnd
+            return snapshot
         }
     }
 
@@ -233,10 +246,12 @@ public struct DingTalk: DingTalkCommandRunner, Sendable {
             return .authentication
         }
         if ["no such host", "network is unreachable", "not connected to the internet", "connection refused",
-            "connection reset", "dial tcp", "network_error", "网络不可用"].contains(where: error.contains) {
+            "connection reset", "dial tcp", "network_error", "network is down", "no route to host",
+            "unreachable network", "temporary failure in name resolution", "network connection was lost",
+            "网络不可用", "网络连接失败", "无网络连接"].contains(where: error.contains) {
             return .offline
         }
-        if ["timeout", "deadline exceeded", "超时"].contains(where: error.contains) { return .timeout }
+        if ["timeout", "timed out", "deadline exceeded", "超时"].contains(where: error.contains) { return .timeout }
         if ["permission denied", "forbidden", "accessdenied", "permission_denied", "无权限"].contains(where: error.contains) {
             return .denied
         }

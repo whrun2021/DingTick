@@ -1,5 +1,7 @@
 .DS_Store
 dist/
+records.sqlite3
+records.sqlite3-*
 
 # macOS SwiftPM
 .build/

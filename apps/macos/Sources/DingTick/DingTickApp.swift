@@ -12,8 +12,7 @@ struct DingTickApp: App {
         MenuBarExtra {
             AttendancePanel(
                 model: delegate.model,
-                preview: delegate.preview,
-                openWorkbench: { delegate.workbench.show(model: delegate.model) }
+                openWorkbench: { delegate.workbench.show(model: delegate.model, preview: delegate.preview) }
             )
             .background(MenuWindowAnchor(controller: delegate.workbench))
         } label: {
@@ -73,11 +72,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        workbench.show(model: model)
+        workbench.show(model: model, preview: preview)
         return false
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if model.updaterReadyToRelaunch { return .terminateNow }
+        if model.overtimeSubmitting || model.installingUpdate {
+            NSSound.beep()
+            return .terminateCancel
+        }
+        if let approve = model.approveOvertimeWindowClose, !approve() {
+            return .terminateCancel
+        }
+        return .terminateNow
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()

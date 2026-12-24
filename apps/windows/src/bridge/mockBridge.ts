@@ -1,4 +1,4 @@
-import type { AppStateDto, SkinId, TimerPhase } from "../types/attendance";
+import type { AppStateDto, SkinId, TimerPhase, WeekStartDay } from "../types/attendance";
 
 export type MockScenario =
   | "offline"
@@ -75,10 +75,24 @@ export function buildMockState(
   manualEnd: string | null,
   autostartEnabled: boolean,
   pillVisible: boolean,
-  startReminderLeadMinutes = 60
+  startReminderLeadMinutes = 60,
+  weekStartDay: WeekStartDay = "monday",
+  cacheRevision = 0,
+  overtimeCacheRevision = 0
 ): AppStateDto {
   if (scenario === "offline" || scenario === "denied" || scenario === "expired" || scenario === "noShift") {
-    const state = buildMockState("beforeEnd", skin, tickOffsetSeconds, manualEnd, autostartEnabled, pillVisible, startReminderLeadMinutes);
+    const state = buildMockState(
+      "beforeEnd",
+      skin,
+      tickOffsetSeconds,
+      manualEnd,
+      autostartEnabled,
+      pillVisible,
+      startReminderLeadMinutes,
+      weekStartDay,
+      cacheRevision,
+      overtimeCacheRevision
+    );
     if (scenario === "noShift") {
       return { ...state, scheduleKind: "pending", scheduleVerified: false, dial: null,
         timer: { ...state.timer, phase: "pending", timeText: null, title: "待同步", showsEndBasis: false },
@@ -94,7 +108,7 @@ export function buildMockState(
     }
     const offline = scenario === "offline";
     const error = offline ? "offline" : "authentication";
-    return { ...state, scheduleVerified: false, punchesVerified: false, autoRetry: offline,
+    return { ...state, scheduleVerified: false, punchesVerified: false, autoRetry: offline, offlineReminders: offline,
       issue: error, punchIssue: error, needsReconnect: !offline,
       issueMessage: offline ? "排班和打卡 · 网络不可用，请检查连接。恢复后可立即刷新。" : "登录已失效",
       endPunch: { statusText: "待确认", detailText: state.endPunch.detailText, isPendingVerify: true, isRecorded: false } };
@@ -284,6 +298,8 @@ export function buildMockState(
     scheduleVerified: !!account,
     punchesVerified: !!account,
     autoRetry: false,
+    offlineReminders: false,
+    databaseIssue: null,
     startPunch,
     endPunch,
     timer: {
@@ -322,5 +338,8 @@ export function buildMockState(
     autostartEnabled,
     pillVisible,
     startReminderLeadMinutes,
+    weekStartDay,
+    cacheRevision,
+    overtimeCacheRevision,
   };
 }

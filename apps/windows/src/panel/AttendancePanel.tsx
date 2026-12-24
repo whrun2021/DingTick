@@ -1,25 +1,24 @@
 import {
   AlertTriangle,
-  ArrowLeft,
   CalendarClock,
   Check,
   ChevronRight,
   Clock,
   Coffee,
+  Loader2,
   PanelsTopLeft,
   Palette,
   Power,
   RefreshCw,
-  Settings,
+  Snowflake,
   Sparkles,
   Sunrise,
   Sunset,
   User,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { openWorkbench } from "../bridge/client";
 import { normalizeManualTime } from "../bridge/mockBridge";
-import { ReminderPreview } from "./ReminderPreview";
 import { PhaseGlyph } from "../pill/FloatingPill";
 import { HeroSkinOverlay, PanelSkinBackdrop } from "../skins/FestiveBackdrop";
 import { getPhaseStyle, getSkinPalette, SKIN_META } from "../skins/tokens";
@@ -33,21 +32,17 @@ interface AttendancePanelProps {
   onBindAccount: (accountId: string) => void;
   onHideAccounts: () => void;
   onSetSkin: (skin: SkinId) => void;
-  onSetStartReminderLeadMinutes: (minutes: number) => void;
   onConfirmManualEnd: (hhmm: string) => Promise<boolean>;
   onClearManualEnd: () => void;
   onDismissOverlay: () => void;
   onSetAutostart: (enabled: boolean) => void;
-  onTogglePill: () => void;
   onQuit: () => void;
 }
 
-const START_REMINDER_LEAD_OPTIONS = [0, 5, 15, 30, 60, 120, 180] as const;
-
-function formatStartReminderLeadLabel(minutes: number): string {
-  if (minutes <= 0) return "上班准点";
-  if (minutes >= 60 && minutes % 60 === 0) return `提前 ${minutes / 60} 小时`;
-  return `提前 ${minutes} 分钟`;
+function SkinGlyph({ skin, size = 11 }: { skin: SkinId; size?: number }) {
+  if (skin === "christmas") return <Snowflake size={size} aria-hidden="true" />;
+  if (skin === "springFestival") return <Sparkles size={size} aria-hidden="true" />;
+  return <Palette size={size} aria-hidden="true" />;
 }
 
 function formatClockDuration(seconds: number): string {
@@ -56,15 +51,6 @@ function formatClockDuration(seconds: number): string {
   const m = Math.floor((s % 3600) / 60);
   const r = s % 60;
   return [h, m, r].map((v) => String(v).padStart(2, "0")).join(":");
-}
-
-function parseClockSeconds(label: string | null): number | null {
-  if (!label) return null;
-  const parts = label.split(":");
-  if (parts.length !== 3) return null;
-  const [h, m, s] = parts.map(Number);
-  if ([h, m, s].some((v) => Number.isNaN(v))) return null;
-  return h * 3600 + m * 60 + s;
 }
 
 function parseMinutesFromHHMM(label: string | undefined): number | null {
@@ -90,22 +76,41 @@ export function AttendancePanel({
   onBindAccount,
   onHideAccounts,
   onSetSkin,
-  onSetStartReminderLeadMinutes,
   onConfirmManualEnd,
   onClearManualEnd,
   onDismissOverlay,
   onSetAutostart,
-  onTogglePill,
   onQuit,
 }: AttendancePanelProps) {
   const [workbenchError, setWorkbenchError] = useState("");
-  const [showSettings, setShowSettings] = useState(false);
+  const [skinMenuOpen, setSkinMenuOpen] = useState(false);
+  const [pickingAccounts, setPickingAccounts] = useState(false);
   const [editing, setEditing] = useState(false);
   const [manualTime, setManualTime] = useState("18:00");
   const [manualError, setManualError] = useState(false);
+  const headerMenusRef = useRef<HTMLDivElement>(null);
 
   const palette = getSkinPalette(state.skin);
   const phase = getPhaseStyle(state.timer, state.skin);
+  const currentSkinMeta = SKIN_META.find((s) => s.id === state.skin) ?? SKIN_META[0];
+
+  useEffect(() => {
+    if (!skinMenuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (!headerMenusRef.current?.contains(event.target as Node)) {
+        setSkinMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSkinMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [skinMenuOpen]);
 
   useEffect(() => {
     setEditing(false);
@@ -324,8 +329,20 @@ export function AttendancePanel({
     );
   };
 
+  useEffect(() => {
+    if (!state.needsReconnect && state.account !== null) {
+      setPickingAccounts(false);
+    }
+  }, [state.account?.id, state.needsReconnect]);
+
+  useEffect(() => {
+    if (state.connectionMessage || (state.discoveredAccounts && state.discoveredAccounts.length === 0)) {
+      setPickingAccounts(false);
+    }
+  }, [state.connectionMessage, state.discoveredAccounts]);
+
   const renderConnectionBlock = () => {
-    if (state.discoveredAccounts && state.discoveredAccounts.length > 0) {
+    if (pickingAccounts && state.discoveredAccounts && state.discoveredAccounts.length > 0) {
       return (
         <div className="flex flex-col gap-2">
           <div className="text-xs font-semibold">选择要绑定的钉钉账号</div>
@@ -335,8 +352,8 @@ export function AttendancePanel({
                 key={acc.id}
                 type="button"
                 onClick={() => {
+                  setPickingAccounts(false);
                   onBindAccount(acc.id);
-                  setShowSettings(false);
                 }}
                 className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left text-xs cursor-pointer transition hover:opacity-90"
                 style={{
@@ -353,7 +370,10 @@ export function AttendancePanel({
           </div>
           <button
             type="button"
-            onClick={onHideAccounts}
+            onClick={() => {
+              setPickingAccounts(false);
+              onHideAccounts();
+            }}
             className="self-start text-xs px-2.5 py-1 rounded-md cursor-pointer"
             style={{ background: palette.pillFill, color: palette.textSecondary }}
           >
@@ -384,7 +404,10 @@ export function AttendancePanel({
           <button
             type="button"
             disabled={state.syncing}
-            onClick={() => onDiscoverAccounts(true)}
+            onClick={() => {
+              setPickingAccounts(true);
+              onDiscoverAccounts(true);
+            }}
             className="px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
             style={{ background: palette.brandPrimary, color: palette.prominentForeground }}
           >
@@ -394,7 +417,10 @@ export function AttendancePanel({
             <button
               type="button"
               disabled={state.syncing}
-              onClick={() => onDiscoverAccounts(false)}
+              onClick={() => {
+                setPickingAccounts(true);
+                onDiscoverAccounts(false);
+              }}
               className="px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
               style={{
                 background: palette.pillFill,
@@ -427,269 +453,199 @@ export function AttendancePanel({
 
       {workbenchError && <div role="alert" className="relative px-4 py-1 text-xs" style={{ color: palette.warning }}>{workbenchError}</div>}
       {/* Header */}
-      {showSettings ? (
-        <div
-          data-tauri-drag-region
-          className="relative z-10 h-12 px-4 flex items-center justify-between shrink-0"
-          style={{ borderBottom: `1px solid ${palette.divider}` }}
-        >
+      <div
+        data-tauri-drag-region
+        className="relative z-20 h-12 px-4 flex items-center justify-between gap-1.5 shrink-0"
+        style={{ borderBottom: `1px solid ${palette.divider}` }}
+      >
+        <div className="flex items-center gap-2 min-w-0 pointer-events-none">
+          <div
+            className="w-6 h-6 shrink-0 rounded-[7px] flex items-center justify-center shadow"
+            style={{
+              background: `linear-gradient(135deg, ${
+                state.account ? phase.accent : palette.brandPrimary
+              }, ${state.account ? phase.secondaryAccent : palette.brandSecondary})`,
+              color: palette.prominentForeground,
+            }}
+          >
+            {state.account ? <PhaseGlyph timer={state.timer} size={13} /> : <Clock size={12} />}
+          </div>
+          <div className="flex flex-col leading-tight min-w-0">
+            <span className="text-[13.5px] font-semibold tracking-tight truncate">叮刻</span>
+            <span
+              className="text-[10.5px] font-medium tabular-nums whitespace-nowrap"
+              style={{ color: palette.textSecondary }}
+            >
+              {state.headerDate}
+            </span>
+          </div>
+        </div>
+
+        <div ref={headerMenusRef} className="flex items-center gap-1.5 shrink-0">
+          {state.account !== null && !state.needsReconnect && (
+            <button
+              type="button"
+              disabled={state.syncing || state.connecting}
+              onClick={onRefresh}
+              title={state.syncing ? "同步中…" : state.overlay ? "立即同步" : "刷新考勤"}
+              aria-label={state.syncing ? "同步中" : state.overlay ? "立即同步" : "刷新考勤"}
+              aria-busy={state.syncing}
+              className="w-[26px] h-6 flex items-center justify-center rounded-lg cursor-pointer hover:brightness-110 active:opacity-80 transition disabled:opacity-70"
+              style={
+                state.overlay
+                  ? { background: phase.accent, color: palette.prominentForeground }
+                  : {
+                      background: palette.pillFill,
+                      border: `1px solid ${palette.pillBorder}`,
+                      color: palette.textPrimary,
+                    }
+              }
+            >
+              {state.syncing ? (
+                <Loader2 size={12} className="animate-spin" aria-hidden="true" />
+              ) : (
+                <RefreshCw size={11.5} aria-hidden="true" />
+              )}
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => setShowSettings(false)}
-            className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer"
+            title="打开工作台"
+            onClick={() => {
+              setSkinMenuOpen(false);
+              setWorkbenchError("");
+              openWorkbench().catch(() => setWorkbenchError("工作台打开失败，请重试"));
+            }}
+            className="h-6 flex items-center gap-1 px-2 rounded-lg text-[11px] font-semibold cursor-pointer hover:brightness-110 active:opacity-80 transition whitespace-nowrap"
             style={{
               background: palette.pillFill,
               border: `1px solid ${palette.pillBorder}`,
               color: palette.textPrimary,
             }}
           >
-            <ArrowLeft size={13} />
-            返回考勤
+            <PanelsTopLeft size={11.5} aria-hidden="true" />
+            工作台
           </button>
-          <span className="text-sm font-semibold">设置</span>
-        </div>
-      ) : (
-        <div
-          data-tauri-drag-region
-          className="relative z-10 h-12 px-4 flex items-center justify-between shrink-0"
-          style={{ borderBottom: `1px solid ${palette.divider}` }}
-        >
-          <div className="flex items-center gap-2 pointer-events-none">
-            <div
-              className="w-6 h-6 rounded-[7px] flex items-center justify-center shadow"
-              style={{
-                background: `linear-gradient(135deg, ${
-                  state.account ? phase.accent : palette.brandPrimary
-                }, ${state.account ? phase.secondaryAccent : palette.brandSecondary})`,
-                color: palette.prominentForeground,
-              }}
-            >
-              {state.account ? <PhaseGlyph timer={state.timer} size={13} /> : <Clock size={12} />}
-            </div>
-            <div className="flex items-baseline gap-1.5">
-              <span className="text-sm font-semibold tracking-tight">叮刻</span>
-              <span className="text-[11.5px]" style={{ color: palette.textMuted }}>
-                ·
-              </span>
-              <span
-                className="text-[11.5px] font-medium tabular-nums whitespace-nowrap"
-                style={{ color: palette.textSecondary }}
-              >
-                {state.headerDate}
-              </span>
-            </div>
-          </div>
 
-          <div className="flex items-center gap-1.5">
+          {/* Skin dropdown */}
+          <div className="relative">
             <button
               type="button"
-              title="打开工作台"
-              onClick={() => {
-                setWorkbenchError("");
-                openWorkbench().catch(() => setWorkbenchError("工作台打开失败，请重试"));
-              }}
-              className="h-6 flex items-center gap-1 px-2 rounded-lg text-[11px] font-semibold cursor-pointer hover:brightness-110 active:opacity-80 transition"
+              aria-haspopup="menu"
+              aria-expanded={skinMenuOpen}
+              onClick={() => setSkinMenuOpen((open) => !open)}
+              className="h-6 flex items-center gap-1 px-2 rounded-lg text-[11px] font-medium cursor-pointer hover:brightness-110 active:opacity-80 transition whitespace-nowrap"
               style={{
                 background: palette.pillFill,
                 border: `1px solid ${palette.pillBorder}`,
                 color: palette.textPrimary,
               }}
+              title={`切换界面皮肤（当前：${currentSkinMeta.displayName}）`}
+              aria-label={`切换皮肤，当前：${currentSkinMeta.displayName}`}
             >
-              <PanelsTopLeft size={12} aria-hidden="true" />
-              工作台
+              <span style={{ color: state.skin === "default" ? palette.textSecondary : phase.accent }}>
+                <SkinGlyph skin={state.skin} size={11} />
+              </span>
+              <span>{currentSkinMeta.displayName}</span>
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                const idx = SKIN_META.findIndex((s) => s.id === state.skin);
-                const next = SKIN_META[(idx + 1) % SKIN_META.length];
-                onSetSkin(next.id);
-              }}
-              className="w-7 h-6 flex items-center justify-center rounded-lg cursor-pointer hover:brightness-110 active:opacity-80 transition"
-              style={{
-                background: palette.pillFill,
-                border: `1px solid ${palette.pillBorder}`,
-                color: state.skin === "default" ? palette.textSecondary : phase.accent,
-              }}
-              title={`切换主题皮肤（当前：${SKIN_META.find((s) => s.id === state.skin)?.displayName ?? "默认"}）`}
-              aria-label={`切换皮肤，当前：${SKIN_META.find((s) => s.id === state.skin)?.displayName ?? "默认"}`}
-            >
-              <Palette size={12} />
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Body */}
-      <div className="relative z-10 min-h-0 flex-1 overflow-y-auto dingtick-scroll px-4 py-2.5">
-        {showSettings ? (
-          <div className="flex flex-col gap-2.5">
-            {/* Appearance */}
-            <div
-              className="rounded-[15px] p-3 flex flex-col gap-2"
-              style={{ background: palette.cardBackground, border: `1px solid ${palette.cardBorder}` }}
-            >
-              <div className="text-xs font-semibold" style={{ color: palette.textSecondary }}>
-                外观
-              </div>
-              <div className="grid grid-cols-3 gap-2">
+            {skinMenuOpen && (
+              <div
+                role="menu"
+                aria-label="界面皮肤"
+                className="absolute right-0 mt-1.5 w-36 rounded-xl p-1 shadow-xl z-30"
+                style={{
+                  background: "#161B26",
+                  border: `1px solid ${palette.panelBorder}`,
+                }}
+              >
                 {SKIN_META.map((item) => {
                   const selected = item.id === state.skin;
                   return (
                     <button
                       key={item.id}
                       type="button"
-                      onClick={() => onSetSkin(item.id)}
-                      className="rounded-xl p-2 text-left cursor-pointer transition"
-                      style={{
-                        background: selected ? `${phase.accent}24` : "rgba(255,255,255,0.04)",
-                        border: `1px solid ${selected ? phase.accent : palette.cardBorder}`,
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      onClick={() => {
+                        onSetSkin(item.id);
+                        setSkinMenuOpen(false);
                       }}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs cursor-pointer transition hover:bg-white/[0.08]"
+                      style={{ color: selected ? phase.accent : palette.textPrimary }}
                     >
-                      <div className="text-xs font-semibold flex items-center justify-between">
-                        <span>{item.displayName}</span>
-                        {item.badgeText && (
-                          <span
-                            className="text-[9px] px-1 rounded"
-                            style={{ background: `${palette.warning}26`, color: palette.warning }}
-                          >
-                            {item.badgeText}
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[10px] mt-1 truncate" style={{ color: palette.textMuted }}>
-                        {item.subtitle}
-                      </div>
+                      <SkinGlyph skin={item.id} size={12} />
+                      <span className="flex-1 text-left font-medium">{item.displayName}</span>
+                      {selected && <Check size={12} aria-hidden="true" />}
                     </button>
                   );
                 })}
               </div>
-              <div style={{ borderTop: `1px solid ${palette.divider}` }} />
-              <label className="flex items-center justify-between text-xs cursor-pointer">
-                <span>显示桌面悬浮计时胶囊</span>
-                <input
-                  type="checkbox"
-                  checked={state.pillVisible}
-                  onChange={onTogglePill}
-                  className="accent-sky-500 cursor-pointer"
-                />
-              </label>
-            </div>
+            )}
+          </div>
+        </div>
+      </div>
 
-            {/* Account */}
+      {/* Body */}
+      <div className="relative z-10 min-h-0 flex-1 overflow-y-auto dingtick-scroll px-4 py-2.5">
+        {state.account === null ? (
+          <div className="flex flex-col gap-2.5 mt-1">
             <div
-              className="rounded-[15px] p-3 flex flex-col gap-2"
+              className="rounded-[18px] p-4 flex flex-col gap-4"
               style={{ background: palette.cardBackground, border: `1px solid ${palette.cardBorder}` }}
             >
-              <div className="text-xs font-semibold" style={{ color: palette.textSecondary }}>
-                钉钉账号
-              </div>
-              {state.account ? (
-                <div className="flex items-center gap-2 text-xs font-medium">
-                  <div
-                    className="w-6 h-6 rounded-full flex items-center justify-center"
-                    style={{ background: `${phase.accent}24`, color: phase.accent }}
-                  >
-                    <User size={12} />
+              <div className="flex items-center gap-3">
+                <div
+                  className="w-11 h-11 rounded-xl flex items-center justify-center shadow"
+                  style={{
+                    background: `linear-gradient(135deg, ${palette.brandPrimary}, ${palette.brandSecondary})`,
+                    color: palette.prominentForeground,
+                  }}
+                >
+                  <Clock size={20} />
+                </div>
+                <div>
+                  <div className="text-base font-semibold">连接钉钉考勤</div>
+                  <div className="text-xs mt-0.5" style={{ color: palette.textSecondary }}>
+                    连接后可查看今日考勤计时与打卡记录。
                   </div>
-                  <span>{state.account.label}</span>
                 </div>
-              ) : (
-                <div className="text-xs" style={{ color: palette.textSecondary }}>
-                  尚未绑定钉钉账号
-                </div>
-              )}
+              </div>
               {renderConnectionBlock()}
             </div>
-
-            {/* Windows Behavior */}
-            <div
-              className="rounded-[15px] p-3 flex flex-col gap-2.5"
-              style={{ background: palette.cardBackground, border: `1px solid ${palette.cardBorder}` }}
-            >
-              <div className="text-xs font-semibold" style={{ color: palette.textSecondary }}>
-                提醒与启动
-              </div>
-              <div className="flex flex-col gap-1">
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span>上班打卡提醒</span>
-                  <select
-                    aria-label="上班打卡提醒"
-                    value={state.startReminderLeadMinutes}
-                    onChange={(e) => onSetStartReminderLeadMinutes(Number(e.target.value))}
-                    className="rounded-lg px-2 py-1 text-xs font-medium cursor-pointer outline-none"
-                    style={{
-                      background: palette.pillFill,
-                      border: `1px solid ${palette.pillBorder}`,
-                      color: palette.textPrimary,
-                    }}
-                  >
-                    {!START_REMINDER_LEAD_OPTIONS.includes(
-                      state.startReminderLeadMinutes as (typeof START_REMINDER_LEAD_OPTIONS)[number]
-                    ) && (
-                      <option
-                        value={state.startReminderLeadMinutes}
-                        style={{ background: palette.cardBackground, color: palette.textPrimary }}
-                      >
-                        {formatStartReminderLeadLabel(state.startReminderLeadMinutes)}
-                      </option>
-                    )}
-                    {START_REMINDER_LEAD_OPTIONS.map((minutes) => (
-                      <option
-                        key={minutes}
-                        value={minutes}
-                        style={{ background: palette.cardBackground, color: palette.textPrimary }}
-                      >
-                        {formatStartReminderLeadLabel(minutes)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="text-[11px]" style={{ color: palette.textMuted }}>
-                  开机、解锁或到达该时段时，若未打上班卡将触发全屏红光提醒。
-                </div>
-              </div>
-              <ReminderPreview
-                busy={!!state.overlay}
-                muted={palette.textMuted}
-                fill={palette.pillFill}
-                border={palette.pillBorder}
-              />
-              <div style={{ borderTop: `1px solid ${palette.divider}` }} />
-              <label className="flex items-center justify-between text-xs cursor-pointer">
-                <span>登录 Windows 时启动</span>
-                <input
-                  type="checkbox"
-                  checked={state.autostartEnabled}
-                  onChange={(e) => onSetAutostart(e.target.checked)}
-                  className="accent-sky-500 cursor-pointer"
-                />
-              </label>
-            </div>
-          </div>
-        ) : state.account === null ? (
-          <div
-            className="rounded-[18px] p-4 flex flex-col gap-4 mt-1"
-            style={{ background: palette.cardBackground, border: `1px solid ${palette.cardBorder}` }}
-          >
-            <div className="flex items-center gap-3">
+            {!state.autostartEnabled && (
               <div
-                className="w-11 h-11 rounded-xl flex items-center justify-center shadow"
+                className="rounded-[14px] px-3 py-2.5 flex items-center justify-between gap-2.5 text-xs"
                 style={{
-                  background: `linear-gradient(135deg, ${palette.brandPrimary}, ${palette.brandSecondary})`,
-                  color: palette.prominentForeground,
+                  background: "rgba(251, 191, 36, 0.10)",
+                  border: `1px solid ${palette.warning}55`,
                 }}
               >
-                <Clock size={20} />
-              </div>
-              <div>
-                <div className="text-base font-semibold">连接钉钉考勤</div>
-                <div className="text-xs mt-0.5" style={{ color: palette.textSecondary }}>
-                  连接后可查看今日考勤计时与打卡记录。
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div
+                    className="w-6 h-6 shrink-0 rounded-[7px] flex items-center justify-center"
+                    style={{ background: `${palette.warning}26`, color: palette.warning }}
+                  >
+                    <Power size={12.5} aria-hidden="true" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate" style={{ color: palette.textPrimary }}>
+                      未开启登录时启动
+                    </div>
+                    <div className="text-[11px] truncate" style={{ color: palette.textSecondary }}>
+                      重启后将无法自动预警上班打卡
+                    </div>
+                  </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => onSetAutostart(true)}
+                  className="shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer hover:brightness-110 active:opacity-80 transition"
+                  style={{ background: palette.warning, color: "#0F172A" }}
+                >
+                  立即开启
+                </button>
               </div>
-            </div>
-            {renderConnectionBlock()}
+            )}
           </div>
         ) : (
           <div className="flex flex-col gap-2.5">
@@ -941,7 +897,48 @@ export function AttendancePanel({
               </div>
             )}
 
+            {/* Autostart Warning Banner */}
+            {!state.autostartEnabled && (
+              <div
+                className="rounded-[14px] px-3 py-2.5 flex items-center justify-between gap-2.5 text-xs"
+                style={{
+                  background: "rgba(251, 191, 36, 0.10)",
+                  border: `1px solid ${palette.warning}55`,
+                }}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div
+                    className="w-6 h-6 shrink-0 rounded-[7px] flex items-center justify-center"
+                    style={{ background: `${palette.warning}26`, color: palette.warning }}
+                  >
+                    <Power size={12.5} aria-hidden="true" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate" style={{ color: palette.textPrimary }}>
+                      未开启登录时启动
+                    </div>
+                    <div className="text-[11px] truncate" style={{ color: palette.textSecondary }}>
+                      重启后将无法自动预警上班打卡
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSetAutostart(true)}
+                  className="shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer hover:brightness-110 active:opacity-80 transition"
+                  style={{ background: palette.warning, color: "#0F172A" }}
+                >
+                  立即开启
+                </button>
+              </div>
+            )}
+
             {/* Sync Issues */}
+            {state.databaseIssue && (
+              <div role="status" className="text-xs" style={{ color: palette.warning }}>
+                {state.databaseIssue}
+              </div>
+            )}
             {(state.needsReconnect || state.issueMessage || state.punchIssueMessage) && (
               <div
                 className="rounded-[14px] p-3 flex flex-col gap-2 text-xs"
@@ -972,7 +969,15 @@ export function AttendancePanel({
                         <span>{state.punchIssueMessage}</span>
                       </div>
                     )}
-                    {state.autoRetry && <span>将自动重试</span>}
+                    {state.autoRetry && (
+                      <span>
+                        {state.offlineReminders
+                          ? "按本地排班提醒，联网后自动核对打卡记录。"
+                          : state.scheduleKind === "pending"
+                            ? "暂无今日排班，无法离线提醒。将自动重试。"
+                            : "将自动重试"}
+                      </span>
+                    )}
                   </>
                 )}
               </div>
@@ -1031,6 +1036,18 @@ export function AttendancePanel({
                     {syncDetailText(state.punchesCheckedLabel, state.punchesVerified, !!state.punchIssue)}
                   </span>
                 </div>
+                {state.autostartEnabled && (
+                  <div className="flex items-center justify-between">
+                    <span className="flex items-center gap-1.5" style={{ color: palette.textMuted }}>
+                      <Power size={11} />
+                      登录时启动
+                    </span>
+                    <span className="flex items-center gap-1.5 font-medium" style={{ color: palette.success }}>
+                      <span className="w-1.5 h-1.5 rounded-full" style={{ background: palette.success }} />
+                      已开启
+                    </span>
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -1038,140 +1055,24 @@ export function AttendancePanel({
       </div>
 
       {/* Footer */}
-      {showSettings ? (
-        <footer
-          className="relative z-10 flex h-[50px] shrink-0 items-center px-4"
-          style={{ borderTop: `1px solid ${palette.divider}`, background: palette.footerBackground }}
-        >
-          <button
-            type="button"
-            onClick={onQuit}
-            className="w-full py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-            style={{
-              background: "rgba(239, 68, 68, 0.14)",
-              border: "1px solid rgba(239, 68, 68, 0.32)",
-              color: "#FCA5A5",
-            }}
-          >
-            <Power size={13} />
-            退出叮刻
-          </button>
-        </footer>
-      ) : (
-        <div
-          className="relative z-10 h-[50px] px-4 flex items-center justify-between shrink-0"
+      <footer
+        className="relative z-10 flex h-[50px] shrink-0 items-center px-4"
+        style={{ borderTop: `1px solid ${palette.divider}`, background: palette.footerBackground }}
+      >
+        <button
+          type="button"
+          onClick={onQuit}
+          className="w-full py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer hover:brightness-110 active:opacity-80 transition"
           style={{
-            borderTop: `1px solid ${palette.divider}`,
-            background: palette.footerBackground,
+            background: "rgba(239, 68, 68, 0.14)",
+            border: "1px solid rgba(239, 68, 68, 0.32)",
+            color: "#FCA5A5",
           }}
         >
-          <div className="flex items-center gap-2 text-[11.5px]" style={{ color: palette.textSecondary }}>
-            {state.account === null ? (
-              <span>未连接账号</span>
-            ) : (() => {
-              const schedulePending = !state.scheduleVerified && (!!state.scheduleCheckedLabel || !!state.issue);
-              const punchesPending = !state.punchesVerified && (!!state.punchesCheckedLabel || !!state.punchIssue);
-              const sSec = parseClockSeconds(state.scheduleCheckedLabel);
-              const pSec = parseClockSeconds(state.punchesCheckedLabel);
-              const diff = sSec !== null && pSec !== null ? Math.abs(sSec - pSec) : null;
-              const closeInTime = diff !== null && (diff <= 10 || Math.abs(86400 - diff) <= 10);
-              const latestLabel =
-                sSec !== null && pSec !== null
-                  ? (Math.abs(sSec - pSec) > 43200
-                      ? (sSec < pSec ? state.scheduleCheckedLabel : state.punchesCheckedLabel)
-                      : (sSec >= pSec ? state.scheduleCheckedLabel : state.punchesCheckedLabel))
-                  : (state.scheduleCheckedLabel ?? state.punchesCheckedLabel);
-              const tooltip = `排班 ${syncDetailText(state.scheduleCheckedLabel, state.scheduleVerified, !!state.issue)} · 打卡 ${syncDetailText(state.punchesCheckedLabel, state.punchesVerified, !!state.punchIssue)}`;
-
-              if (state.scheduleVerified && state.punchesVerified && closeInTime && latestLabel) {
-                return (
-                  <div title={tooltip} className="flex items-center gap-1.5 text-[11px] tabular-nums whitespace-nowrap">
-                    <span className="w-1.5 h-1.5 rounded-full" style={{ background: palette.success }} />
-                    <span>已同步</span>
-                    <span>{latestLabel}</span>
-                  </div>
-                );
-              }
-              if (!schedulePending && !punchesPending && !state.scheduleCheckedLabel && !state.punchesCheckedLabel) {
-                return (
-                  <div title={tooltip} className="flex items-center gap-1.5 text-[11px] whitespace-nowrap">
-                    <span className="w-1.5 h-1.5 rounded-full" style={{ background: palette.textMuted }} />
-                    <span>尚未同步</span>
-                  </div>
-                );
-              }
-              if (
-                schedulePending &&
-                punchesPending &&
-                ((!state.scheduleCheckedLabel && !state.punchesCheckedLabel) || closeInTime)
-              ) {
-                return (
-                  <div title={tooltip} className="flex items-center gap-1.5 text-[11px] tabular-nums whitespace-nowrap">
-                    <span className="w-1.5 h-1.5 rounded-full" style={{ background: palette.warning }} />
-                    {latestLabel && <span>{latestLabel}</span>}
-                    <span style={{ color: palette.warning }}>待确认</span>
-                  </div>
-                );
-              }
-              return (
-                <div title={tooltip} className="flex flex-col gap-0.5 text-[11px] tabular-nums">
-                  {([
-                    ["排班", state.scheduleCheckedLabel, state.scheduleVerified, state.issue],
-                    ["打卡", state.punchesCheckedLabel, state.punchesVerified, state.punchIssue],
-                  ] as const).map(([title, time, verified, error]) => {
-                    const pending = !verified && !!(time || error);
-                    return (
-                      <div key={title} className="flex items-center gap-1.5 whitespace-nowrap">
-                        <span
-                          className="w-1.5 h-1.5 rounded-full"
-                          style={{
-                            background: pending ? palette.warning : verified ? palette.success : palette.textMuted,
-                          }}
-                        />
-                        <span>{title}</span>
-                        <span>{time ?? "尚未同步"}</span>
-                        {pending && <span style={{ color: palette.warning }}>待确认</span>}
-                      </div>
-                    );
-                  })}
-                </div>
-              );
-            })()}
-          </div>
-
-          <div className="flex items-center gap-2">
-            {state.account !== null && !state.needsReconnect && (
-              <button
-                type="button"
-                disabled={state.syncing || state.connecting}
-                onClick={onRefresh}
-                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer hover:brightness-110 active:opacity-80 transition disabled:opacity-50"
-                style={{ background: phase.accent, color: palette.prominentForeground }}
-              >
-                <RefreshCw size={12} className={state.syncing ? "animate-spin" : ""} />
-                {state.syncing ? "同步中" : state.overlay ? "立即同步" : "刷新"}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                setEditing(false);
-                setManualError(false);
-                setShowSettings(true);
-              }}
-              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer hover:brightness-110 active:opacity-80 transition"
-              style={{
-                background: palette.pillFill,
-                border: `1px solid ${palette.pillBorder}`,
-                color: palette.textPrimary,
-              }}
-            >
-              <Settings size={12} />
-              设置
-            </button>
-          </div>
-        </div>
-      )}
+          <Power size={13} aria-hidden="true" />
+          退出叮刻
+        </button>
+      </footer>
     </div>
   );
 }

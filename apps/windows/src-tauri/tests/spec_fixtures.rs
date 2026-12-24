@@ -1,7 +1,11 @@
 use dingtick_windows_lib::core::clock;
-use dingtick_windows_lib::core::model::{BreakInterval, Punch, Schedule, Shift, Snapshot, TargetSource};
+use dingtick_windows_lib::core::model::{
+    Account, AttendanceOverlay, BreakInterval, DingTalkError, Punch, Schedule, Shift, Snapshot,
+    TargetSource,
+};
 use dingtick_windows_lib::core::response;
 use dingtick_windows_lib::core::timer::AttendanceTimer;
+use dingtick_windows_lib::state::AppState;
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -165,6 +169,76 @@ fn shared_spec_timer_cases_match_rust_core() {
 }
 
 #[test]
+fn prefetched_shifts_survive_an_offline_restart() {
+    let dir = std::env::temp_dir().join(format!("dingtick-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("state.json");
+    let now = clock::date_on_day("23:59", "2026-12-08").unwrap();
+    let account = Account::parse("corp:me", None, None).unwrap();
+    let mut state = AppState::load(Some(path.clone()), false);
+    state.update_clock(now);
+    state.bind_account(account.clone());
+    assert_eq!(state.begin_schedule_prefetch(), Some(now));
+    assert_eq!(state.begin_schedule_prefetch(), None);
+    let days: Vec<_> = (1..=7).map(|i| clock::day(now + i * 86_400_000)).collect();
+    let data = load_fixture("dws/schedule-upcoming.json");
+    let upcoming = response::upcoming_schedules(&data, &account, &days, now).unwrap();
+    let dates: Vec<_> = upcoming.iter().map(|s| s.day.as_str()).collect();
+    assert_eq!(dates, ["2026-12-09", "2026-12-10", "2026-12-15"]);
+    assert_eq!(upcoming[1].schedule, Schedule::Rest);
+    let reference = clock::date_on_day("17:30", "2026-12-15").unwrap();
+    assert!(upcoming[2].due_reminders(reference)[0].reference);
+    state.persist_upcoming(upcoming);
+    state.persist_upcoming(Vec::new());
+    assert!(state.statistics_cache("2026-12-01", "2026-12-31").is_empty());
+    drop(state);
+
+    let mut state = AppState::load(Some(path.clone()), false);
+    let morning = clock::date_on_day("08:00", "2026-12-09").unwrap();
+    state.update_clock(morning);
+    state.request_start_check();
+    let snap = state.snapshot.as_ref().unwrap();
+    assert_eq!(snap.schedule_checked_at_ms, Some(now));
+    assert!(snap.punches.is_empty() && snap.punches_checked_at_ms.is_none());
+    state.issue = Some(DingTalkError::Offline);
+    state.punch_issue = Some(DingTalkError::Offline);
+    state.record_sync(false);
+    state.start_check.handle_sync_result(
+        state.snapshot.as_ref(), morning, 60, state.issue, state.punch_issue, false,
+    );
+    assert_eq!(state.current_overlay(), Some(AttendanceOverlay::Start { can_dismiss: true }));
+    let dto = state.to_dto();
+    assert!(dto.offline_reminders && !dto.schedule_verified && !dto.punches_verified);
+    assert_eq!(dto.schedule_checked_label.as_deref(), Some("12-08 23:59"));
+    state.clear_start_alert();
+    assert_eq!(state.current_overlay(), None);
+    state.request_start_check();
+    state.syncing = true;
+    assert_eq!(state.current_overlay(), Some(AttendanceOverlay::Start { can_dismiss: true }));
+    state.dismiss_overlay(morning);
+    state.syncing = false;
+    state.start_check.handle_sync_result(
+        state.snapshot.as_ref(), morning, 60, state.issue, state.punch_issue, false,
+    );
+    assert_eq!(state.current_overlay(), None);
+    let end = clock::date_on_day("18:10", "2026-12-09").unwrap();
+    state.update_clock(end - 10_000);
+    assert_eq!(state.current_overlay(), Some(AttendanceOverlay::Countdown { seconds: 10 }));
+    state.update_clock(end);
+    assert_eq!(state.current_overlay(), Some(AttendanceOverlay::End));
+    state.clear_start_alert();
+    assert_eq!(state.current_overlay(), None);
+    state.request_start_check();
+    assert_eq!(state.current_overlay(), Some(AttendanceOverlay::End));
+    state.bind_account(Account::parse("other:me", None, None).unwrap());
+    assert_eq!(state.snapshot.as_ref().unwrap().schedule, Schedule::Pending);
+    state.bind_account(account);
+    state.update_clock(morning + 86_400_000);
+    assert_eq!(state.snapshot.as_ref().unwrap().schedule, Schedule::Rest);
+    assert!(state.current_overlay().is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn shared_spec_dws_fixtures_parse_accurately() {
     let day = "2026-12-08";
 
@@ -318,4 +392,86 @@ fn statistics_overnight_off_duty_and_break_deduction() {
     assert_eq!(stats.overtime, Some(23400));
     assert_eq!(stats.break_deducted, Some(3600));
     assert_eq!(stats.status, "已完成");
+}
+
+#[test]
+fn sqlite_keeps_weekly_punches_flags_and_manual_settings_after_restart() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let path = dir.join("state.json");
+    let account = Account::parse("corp:me", None, None).unwrap();
+    let start = clock::date_on_day("00:00", "2026-11-30").unwrap();
+    let end = clock::date_on_day("00:00", "2026-12-06").unwrap();
+    let mut state = AppState::load(Some(path.clone()), false);
+    state.update_clock(end + 43_200_000);
+    state.bind_account(account.clone());
+    let mut old = Snapshot::new(&account.id, "2026-11-30");
+    old.schedule = Schedule::Pending;
+    state.database.as_ref().unwrap().save(&[old.clone()], true).unwrap();
+    let week = response::statistics_week(
+        &load_fixture("dws/statistics.json"), &account, start, end, "2026-12-06",
+        &state.statistics_cache("2026-11-30", "2026-12-06"), end + 43_200_000,
+    ).unwrap();
+    let live = state.snapshot.as_mut().unwrap();
+    live.manual_end_ms = Some(end + 66_600_000);
+    live.sent.insert(Punch::End);
+    state.store_statistics(week);
+    assert_eq!(state.snapshot.as_ref().unwrap().manual_end_ms, Some(end + 66_600_000));
+    assert!(state.snapshot.as_ref().unwrap().sent.contains(&Punch::End));
+    state.database.as_ref().unwrap().save(&[old], true).unwrap();
+    drop(state);
+    let mut restored = AppState::load(Some(path), false);
+    restored.update_clock(end + 90 * 86_400_000);
+    let cached = restored.statistics_cache("2026-11-30", "2026-12-06");
+    assert_eq!(cached.len(), 7);
+    assert_eq!(restored.statistics_cache("2026-12-02", "2026-12-03").len(), 2);
+    let row = |i| dingtick_windows_lib::core::statistics::StatisticsDay::from_history(&cached[i], "2027-03-06", true);
+    assert_eq!(row(0).overtime, Some(1800));
+    assert!(row(1).issues.contains(&"迟到".to_string()));
+    assert!(row(2).issues.contains(&"缺下班卡".to_string()));
+    restored.bind_account(Account::parse("other:me", None, None).unwrap());
+    assert!(restored.statistics_cache("2026-11-30", "2026-12-06").is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sqlite_retries_failed_writes_without_reverting_to_the_legacy_day() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.json");
+    let file = dir.join("records.sqlite3");
+    let account = Account::parse("corp:me", None, None).unwrap();
+    let day = "2026-12-08";
+    let start = clock::date_on_day("09:00", day).unwrap();
+    let end = clock::date_on_day("18:00", day).unwrap();
+    let mut initial = Snapshot::new(&account.id, day);
+    initial.punches.insert(Punch::Start, start);
+    initial.punches_checked_at_ms = Some(start);
+    initial.statistics_flags = Some(vec![]);
+    let partial = dingtick_windows_lib::core::statistics::StatisticsDay::from_history(
+        &initial, "2026-12-09", true,
+    );
+    assert_eq!(partial.status, "待确认");
+    let legacy = serde_json::json!({ "account": account, "days": [initial] });
+    std::fs::write(&path, legacy.to_string()).unwrap();
+    let mut state = AppState::load(Some(path.clone()), false);
+    state.update_clock(end);
+    assert_eq!(state.snapshot.as_ref().unwrap().punches[&Punch::Start], start);
+    std::fs::rename(&file, dir.join("backup")).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    state.snapshot.as_mut().unwrap().punches.insert(Punch::End, end);
+    state.persist_current_snapshot();
+    assert!(state.to_dto().database_issue.is_some());
+    drop(state);
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(dir.join("backup"), &file).unwrap();
+    for _ in 0..2 {
+        let mut state = AppState::load(Some(path.clone()), false);
+        state.update_clock(end);
+        assert!(state.to_dto().database_issue.is_none());
+        let stored = state.database.as_ref().unwrap().snapshots(&account.id, day, day).unwrap();
+        assert_eq!(stored[0].punches[&Punch::End], end);
+        assert_eq!(stored[0].punches[&Punch::Start], start);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("pendingDays"));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

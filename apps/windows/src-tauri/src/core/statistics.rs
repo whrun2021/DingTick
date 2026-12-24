@@ -22,9 +22,17 @@ pub struct StatisticsDay {
 
 impl StatisticsDay {
     pub fn cached(snapshot: &Snapshot) -> Self {
+        Self::from_history(snapshot, &snapshot.day, true)
+    }
+
+    pub fn from_history(snapshot: &Snapshot, today: &str, cached: bool) -> Self {
         // Partial cached records may have been saved before the end of a shift.
-        let mut row = Self::from_snapshot(snapshot, &snapshot.day, vec![], None);
-        if row.status == "待补全" {
+        let verified_after_day = snapshot.statistics_flags.is_some()
+            && snapshot.punches_checked_at_ms.is_some_and(|t| clock::day(t) > snapshot.day);
+        let through = if cached && !verified_after_day { &snapshot.day } else { today };
+        let mut row = Self::from_snapshot(snapshot, through,
+            snapshot.statistics_flags.clone().unwrap_or_default(), snapshot.statistics_planned_end_ms);
+        if cached && row.status == "待补全" {
             row.status = "待确认".into();
         }
         row

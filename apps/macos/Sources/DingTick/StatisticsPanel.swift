@@ -5,6 +5,7 @@ struct StatisticsPanel: View {
     let model: AppModel
     let account: Account
     let today: Date
+    let active: Bool
     @Environment(\.colorScheme) private var scheme
     private var dark: Bool { scheme == .dark }
     private var palette: SkinPalette { SkinPalette(skin: .standard, colorScheme: scheme) }
@@ -17,27 +18,30 @@ struct StatisticsPanel: View {
     @State private var loading = true
     @State private var weekFailures: [String: [String: String]] = [:]
     @State private var revision = 0
+    @State private var needsReload = false
     @State private var hoveredDay: String?
     @State private var hoveredAnomaly: String?
 
     init(
         model: AppModel,
         account: Account,
-        today: Date
+        today: Date,
+        active: Bool = true
     ) {
         self.model = model
         self.account = account
         self.today = today
+        self.active = active
         _selected = State(initialValue: today)
     }
 
-    private var month: StatisticsMonth { StatisticsMonth(containing: selected) }
+    private var month: StatisticsMonth { StatisticsMonth(containing: selected, weekStartDay: model.weekStartDay) }
     private var todayDay: String { WorkClock.day(today) }
     private var selectedDay: String { WorkClock.day(selected) }
-    private var isCurrentMonth: Bool { month.first == StatisticsMonth(containing: today).first }
+    private var isCurrentMonth: Bool { month.first == StatisticsMonth(containing: today, weekStartDay: model.weekStartDay).first }
     private var monthNumber: Int { WorkClock.calendar.component(.month, from: month.first) }
     private var monthKey: String { WorkClock.day(month.first) }
-    private var key: String { "\(monthKey)-\(todayDay)-\(revision)" }
+    private var key: String { "\(monthKey)-\(todayDay)-\(revision)-\(active)" }
     private var monthWeeks: [[String]] { month.weeks(through: today) }
     private var currentFailures: [String: String] { weekFailures[monthKey] ?? [:] }
     private var failedWeeks: Int { currentFailures.count }
@@ -62,11 +66,12 @@ struct StatisticsPanel: View {
     private var week: [StatisticsDay] { selectedWeekDays.compactMap { rows[$0] } }
 
     private func load() async {
-        let cache = model.statisticsCache
+        guard active else { return }
+        let cache = model.statisticsCache(for: monthWeeks)
         let day = todayDay
         let monthKey = self.monthKey
         for (cachedDay, snapshot) in cache where rows[cachedDay] == nil {
-            rows[cachedDay] = StatisticsDay(snapshot, today: day, cached: true)
+            rows[cachedDay] = .fromHistory(snapshot, today: day, cached: true)
         }
 
         let pending = monthWeeks.filter { !isFetched($0) }
@@ -86,14 +91,14 @@ struct StatisticsPanel: View {
         let concurrency = 3
         var completed = 0
 
-        await withTaskGroup(of: (String, String, Result<[StatisticsDay], Error>).self) { taskGroup in
+        await withTaskGroup(of: (String, String, Result<[Snapshot], Error>).self) { taskGroup in
             var iterator = ordered.makeIterator()
 
             func enqueueNext() {
                 guard let group = iterator.next(), let first = group.first, let last = group.last else { return }
                 taskGroup.addTask {
                     do {
-                        let result = try await cli.statistics(for: account, days: group, today: day, cached: cache)
+                        let result = try await cli.statisticsSnapshots(for: account, days: group, today: day, cached: cache)
                         return (first, last, .success(result))
                     } catch {
                         return (first, last, .failure(error))
@@ -116,7 +121,7 @@ struct StatisticsPanel: View {
 
                 switch outcome {
                 case .success(let result):
-                    for item in result { rows[item.day] = item }
+                    for item in model.storeStatistics(result) { rows[item.day] = item }
                     fetchedWeeks[weekKey] = weekEnd
                     for period in Array(weekFailures.keys) { weekFailures[period]?.removeValue(forKey: weekKey) }
                 case .failure(let err):
@@ -141,7 +146,7 @@ struct StatisticsPanel: View {
             if snapshot.punches[.start] == nil { snapshot.punches[.start] = existing?.start }
             if snapshot.punches[.end] == nil { snapshot.punches[.end] = existing?.end }
         }
-        rows[todayDay] = StatisticsDay(snapshot, today: todayDay, flags: existingFlags, plannedEnd: existing?.overtimeStart)
+        rows[todayDay] = StatisticsDay(snapshot, today: todayDay, flags: existingFlags, plannedEnd: snapshot.statisticsPlannedEnd)
     }
 
     private func durationText(_ seconds: Int?, numberSize: CGFloat, unitSize: CGFloat) -> Text {
@@ -296,7 +301,7 @@ struct StatisticsPanel: View {
                     .frame(maxHeight: .infinity)
                 }
                 .frame(maxHeight: .infinity)
-                Text("北京时间 · 周一至周日 · 工时扣除已知休息时段，无排班缓存的日期将在明细中标注。工作日加班按确认卡点或计划下班时间估算，已知休息日按完整打卡时段估算。")
+                Text("北京时间 · \(model.weekStartDay.rangeLabel) · 工时扣除已知休息时段，无排班缓存的日期将在明细中标注。工作日加班按确认卡点或计划下班时间估算，已知休息日按完整打卡时段估算。")
                     .font(.system(size: layout.px(11.5)))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -308,7 +313,32 @@ struct StatisticsPanel: View {
         }
         .frame(minWidth: 960, minHeight: 650)
         .task(id: key) { await load() }
+        .onChange(of: active) { _, isActive in
+            if isActive && needsReload {
+                needsReload = false
+                revision += 1
+            }
+        }
         .onChange(of: model.snapshot) { _, newValue in syncLiveToday(newValue) }
+        .onChange(of: model.weekStartDay) {
+            fetchedWeeks.removeAll()
+            weekFailures.removeAll()
+            if active {
+                revision += 1
+            } else {
+                needsReload = true
+            }
+        }
+        .onChange(of: model.cacheRevision) {
+            fetchedWeeks.removeAll()
+            weekFailures.removeAll()
+            rows = rows.filter { $0.key >= todayDay }
+            if active {
+                revision += 1
+            } else {
+                needsReload = true
+            }
+        }
     }
 
     private func toolbar(layout: LayoutMetrics) -> some View {
@@ -412,7 +442,7 @@ struct StatisticsPanel: View {
                     .fixedSize()
                 Button { move(1) } label: { Image(systemName: "chevron.right") }
                     .buttonStyle(TactileActionButtonStyle(variant: .secondary, scale: layout.scale, iconOnly: true))
-                    .disabled(page.first >= StatisticsMonth(containing: today).first)
+                    .disabled(page.first >= StatisticsMonth(containing: today, weekStartDay: model.weekStartDay).first)
                     .help("下个月").keyboardShortcut("]", modifiers: .command)
                     .fixedSize()
                 Spacer()
@@ -424,10 +454,10 @@ struct StatisticsPanel: View {
                 .fixedSize()
             }
             HStack(spacing: layout.px(5)) {
-                ForEach(Array(Array("一二三四五六日").enumerated()), id: \.offset) { idx, name in
-                    Text(String(name))
+                ForEach(Array(model.weekStartDay.weekdayHeaders.enumerated()), id: \.offset) { idx, name in
+                    Text(name)
                         .font(.system(size: layout.px(13.5), weight: .medium))
-                        .foregroundStyle(idx >= 5 ? Color.secondary.opacity(0.65) : Color.secondary)
+                        .foregroundStyle(model.weekStartDay.isWeekendColumn(idx) ? Color.secondary.opacity(0.65) : Color.secondary)
                         .frame(maxWidth: .infinity)
                 }
             }
@@ -445,7 +475,7 @@ struct StatisticsPanel: View {
                             dayButton(
                                 date,
                                 inMonth: inMonth,
-                                isWeekend: col >= 5,
+                                isWeekend: model.weekStartDay.isWeekendColumn(col),
                                 isRowLoading: isRowLoading,
                                 layout: layout
                             )

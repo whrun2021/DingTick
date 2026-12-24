@@ -26,6 +26,8 @@ import {
   statusPillStyle,
 } from "../skins/desktopTheme";
 
+import type { WeekStartDay } from "../types/attendance";
+
 interface Day {
   day: string;
   start: string | null;
@@ -42,7 +44,10 @@ interface Day {
 interface Props {
   accountId: string;
   today: string;
+  weekStartDay: WeekStartDay;
+  cacheRevision: number;
   liveSyncKey?: string;
+  punchesVerified?: boolean;
   active: boolean;
   selectedMonthRef: { current: string };
 }
@@ -51,7 +56,10 @@ interface Props {
 const iso = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 const shift = (day: string, n: number) => iso(Date.parse(day) + n * 86400000);
 const offset = (day: string) => (new Date(day).getUTCDay() + 6) % 7;
-const monday = (day: string) => shift(day, -offset(day));
+const weekOffset = (day: string, weekStartDay: WeekStartDay) =>
+  weekStartDay === "sunday" ? new Date(day).getUTCDay() : offset(day);
+const weekStartOf = (day: string, weekStartDay: WeekStartDay) =>
+  shift(day, -weekOffset(day, weekStartDay));
 const weekdayLabel = (day: string) => "周" + "一二三四五六日"[offset(day)];
 
 interface DurationSegment {
@@ -243,9 +251,9 @@ function ClockTimeDisplay({
   );
 }
 
-async function readDays(accountId: string, start: string | null, today: string): Promise<Day[]> {
-  if (isTauriRuntime) return invoke("attendance_statistics", { accountId, start });
-  if (!start) return [];
+async function readDays(accountId: string, start: string, today: string, cachedThrough?: string): Promise<Day[]> {
+  if (isTauriRuntime) return invoke("attendance_statistics", { accountId, start, cachedThrough });
+  if (cachedThrough) return [];
   return Array.from({ length: 7 }, (_, i) => shift(start, i))
     .filter(day => day <= today && offset(day) < 5)
     .map(day => {
@@ -268,7 +276,16 @@ async function readDays(accountId: string, start: string | null, today: string):
     });
 }
 
-export function StatisticsPanel({ accountId, today, liveSyncKey, active, selectedMonthRef }: Props) {
+export function StatisticsPanel({
+  accountId,
+  today,
+  weekStartDay,
+  cacheRevision,
+  liveSyncKey,
+  punchesVerified = false,
+  active,
+  selectedMonthRef,
+}: Props) {
   const [selected, select] = useState(today);
   const [rows, setRows] = useState<Record<string, Day>>({});
   const [loading, setLoading] = useState(true);
@@ -280,7 +297,9 @@ export function StatisticsPanel({ accountId, today, liveSyncKey, active, selecte
 
   const fetchedWeeksRef = useRef<Set<string>>(new Set());
   const loadedRevisionRef = useRef(-1);
-  const cacheSeededRef = useRef(false);
+  const loadedWeekStartRef = useRef<WeekStartDay>(weekStartDay);
+  const loadedCacheRevisionRef = useRef(cacheRevision);
+  const pendingReloadRef = useRef(false);
   const initialLiveKeyRef = useRef(liveSyncKey);
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
@@ -311,12 +330,14 @@ export function StatisticsPanel({ accountId, today, liveSyncKey, active, selecte
   const count = new Date(Date.UTC(year, number, 0)).getUTCDate();
   const dates = Array.from({ length: count }, (_, i) => shift(first, i));
   const last = dates[count - 1];
-  const leadingOffset = offset(first);
+  const leadingOffset = weekOffset(first, weekStartDay);
   const rowCount = Math.ceil((leadingOffset + count) / 7);
   const gridStart = shift(first, -leadingOffset);
   const gridWeeks = Array.from({ length: rowCount }, (_, rowIdx) =>
     Array.from({ length: 7 }, (_, colIdx) => shift(gridStart, rowIdx * 7 + colIdx))
   );
+  const weekdayHeaders = weekStartDay === "sunday" ? "日一二三四五六" : "一二三四五六日";
+  const isWeekendCol = (idx: number) => (weekStartDay === "sunday" ? idx === 0 || idx === 6 : idx >= 5);
 
   const days = dates.map(day => rows[day]).filter(Boolean);
   const weeks = gridWeeks.map(group => group[0]).filter(w => w <= today);
@@ -324,12 +345,12 @@ export function StatisticsPanel({ accountId, today, liveSyncKey, active, selecte
   const failedWeeks = missingWeeks.length;
   const error = failures[missingWeeks[0]];
   const synced = weeks.filter(w => fetchedWeeksRef.current.has(w)).length;
-  const cached = days.filter(d => !fetchedWeeksRef.current.has(monday(d.day)));
+  const cached = days.filter(d => !fetchedWeeksRef.current.has(weekStartOf(d.day, weekStartDay)));
   const gross = days.filter(d => d.work != null && d.breakDeducted == null);
-  const selectedMonday = monday(selected);
-  const isCurrentWeek = selectedMonday === monday(today);
+  const selectedWeekStart = weekStartOf(selected, weekStartDay);
+  const isCurrentWeek = selectedWeekStart === weekStartOf(today, weekStartDay);
   const isCurrentMonth = month === todayMonth;
-  const week = Object.values(rows).filter(row => monday(row.day) === selectedMonday);
+  const week = Object.values(rows).filter(row => weekStartOf(row.day, weekStartDay) === selectedWeekStart);
   const anomalies = days.filter(row => row.issues.length).reverse();
   const current = rows[selected];
 
@@ -351,7 +372,7 @@ export function StatisticsPanel({ accountId, today, liveSyncKey, active, selecte
     if (liveSyncKey === initialLiveKeyRef.current) return;
     initialLiveKeyRef.current = liveSyncKey;
     let cancelled = false;
-    readDays(accountId, null, today)
+    readDays(accountId, today, today, today)
       .then(cached => {
         if (cancelled) return;
         const todayRow = cached.find(r => r.day === today);
@@ -362,7 +383,7 @@ export function StatisticsPanel({ accountId, today, liveSyncKey, active, selecte
           const mergedIssues = Array.from(new Set([...todayRow.issues, ...keepFlags]));
           const mergedStatus = mergedIssues.length
             ? mergedIssues.join(" · ")
-            : todayRow.status === "待确认" && existing?.status === "待补全"
+            : todayRow.status === "待确认" && (existing?.status === "待补全" || punchesVerified)
               ? "待补全"
               : todayRow.status;
           return { ...prev, [today]: { ...todayRow, issues: mergedIssues, status: mergedStatus } };
@@ -370,33 +391,44 @@ export function StatisticsPanel({ accountId, today, liveSyncKey, active, selecte
       })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [liveSyncKey, accountId, today]);
+  }, [liveSyncKey, accountId, today, punchesVerified]);
 
   useEffect(() => {
     let cancelled = false;
-    const forceRefresh = revision !== loadedRevisionRef.current;
+    const weekStartChanged = weekStartDay !== loadedWeekStartRef.current;
+    const cacheCleared = cacheRevision !== loadedCacheRevisionRef.current;
+    const forceRefresh =
+      pendingReloadRef.current || revision !== loadedRevisionRef.current || weekStartChanged || cacheCleared;
     if (forceRefresh) {
       fetchedWeeksRef.current.clear();
       setFailures({});
       loadedRevisionRef.current = revision;
+      loadedWeekStartRef.current = weekStartDay;
+      if (cacheCleared) {
+        loadedCacheRevisionRef.current = cacheRevision;
+        setRows(prev => (prev[today] ? { [today]: prev[today] } : {}));
+      }
+      if (!active) {
+        pendingReloadRef.current = true;
+        return;
+      }
+      pendingReloadRef.current = false;
     }
+    if (!active) return;
 
     async function load() {
-      if (!cacheSeededRef.current || forceRefresh) {
-        try {
-          const cached = await readDays(accountId, null, today);
-          if (cancelled) return;
-          cacheSeededRef.current = true;
-          setRows(prev => {
-            const next = { ...prev };
-            for (const row of cached) {
-              if (!next[row.day]) next[row.day] = row;
-            }
-            return next;
-          });
-        } catch {
-          // Ignore cache seed error; live week fetches below will report errors if any.
-        }
+      try {
+        const cached = await readDays(accountId, gridStart, today, shift(gridStart, rowCount * 7 - 1));
+        if (cancelled) return;
+        setRows(prev => {
+          const next = { ...prev };
+          for (const row of cached) {
+            if (!next[row.day]) next[row.day] = row;
+          }
+          return next;
+        });
+      } catch {
+        // Live week fetches below will report any network errors.
       }
 
       const pending = weeks.filter(w => forceRefresh || !fetchedWeeksRef.current.has(w));
@@ -408,10 +440,10 @@ export function StatisticsPanel({ accountId, today, liveSyncKey, active, selecte
         return;
       }
 
-      const focusMonday = monday(selectedRef.current);
+      const focusWeekStart = weekStartOf(selectedRef.current, weekStartDay);
       const ordered = [
-        ...pending.filter(w => w === focusMonday),
-        ...pending.filter(w => w !== focusMonday),
+        ...pending.filter(w => w === focusWeekStart),
+        ...pending.filter(w => w !== focusWeekStart),
       ];
 
       setLoading(true);
@@ -459,7 +491,7 @@ export function StatisticsPanel({ accountId, today, liveSyncKey, active, selecte
 
     void load();
     return () => { cancelled = true; };
-  }, [first, last, accountId, today, revision, retry]);
+  }, [first, last, accountId, today, weekStartDay, cacheRevision, revision, retry, active]);
 
   function move(delta: number) {
     const max = new Date(Date.UTC(year, number + delta, 0)).getUTCDate();
@@ -693,10 +725,10 @@ export function StatisticsPanel({ accountId, today, liveSyncKey, active, selecte
               </div>
             </div>
             <div className="grid grid-cols-7 text-center shrink-0" style={{ gap: sc(5) }}>
-              {Array.from("一二三四五六日", (d, idx) => (
+              {Array.from(weekdayHeaders, (d, idx) => (
                 <span
                   key={d}
-                  className={`font-medium ${idx >= 5 ? "text-slate-500/80" : muted}`}
+                  className={`font-medium ${isWeekendCol(idx) ? "text-slate-500/80" : muted}`}
                   style={{ fontSize: sc(13.5) }}
                 >
                   {d}
@@ -719,7 +751,7 @@ export function StatisticsPanel({ accountId, today, liveSyncKey, active, selecte
                       const row = rows[day];
                       const inMonth = day.slice(0, 7) === month;
                       const isFuture = day > today;
-                      const isWeekend = colIdx >= 5;
+                      const isWeekend = isWeekendCol(colIdx);
                       const issue = !!row?.issues.length;
                       const inProgress = !issue && row?.work == null && row?.status === "待补全";
                       const active = day === selected;
@@ -941,7 +973,7 @@ export function StatisticsPanel({ accountId, today, liveSyncKey, active, selecte
         </div>
 
         <footer className={muted + " shrink-0"} style={{ fontSize: sc(11.5) }}>
-          北京时间 · 周一至周日 · 工时扣除已知休息时段，无排班缓存的日期将在明细中标注。休息日按完整打卡估算加班，其他按确认或计划卡点估算，申请时另行折算。
+          北京时间 · {weekStartDay === "sunday" ? "周日至周六" : "周一至周日"} · 工时扣除已知休息时段，无排班缓存的日期将在明细中标注。休息日按完整打卡估算加班，其他按确认或计划卡点估算，申请时另行折算。
         </footer>
       </main>
     </div>

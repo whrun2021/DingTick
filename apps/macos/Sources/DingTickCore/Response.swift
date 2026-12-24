@@ -37,20 +37,36 @@ enum Response {
         for object in [root, root["data"] as? Object, root["result"] as? Object].compactMap({ $0 }) {
             if object["ok"] as? Bool == false || object["success"] as? Bool == false { return true }
             if let error = object["error"], !(error is NSNull), string(error) != "" { return true }
-            if let code = first(object, ["errcode", "errCode"]), let code = string(code), code != "0" { return true }
+            if let code = first(object, ["errcode", "errCode", "errorCode", "dingOpenErrcode"]),
+               let code = string(code), code != "0" { return true }
         }
         return false
     }
 
     static func schedule(_ data: Data, userID: String, day: String) throws -> Schedule {
         if data.allSatisfy({ [9, 10, 13, 32].contains($0) }) { return .pending }
+        return try schedule(in: json(data), userID: userID, day: day, requireDate: false)
+    }
+
+    static func upcomingSchedules(_ data: Data, account: Account, days: [String], checkedAt: Date) throws -> [Snapshot] {
         let root = try json(data)
+        return days.compactMap { day in
+            let schedule = schedule(in: root, userID: account.userID, day: day, requireDate: true)
+            guard schedule != .pending else { return nil }
+            var snapshot = Snapshot(accountID: account.id, day: day)
+            snapshot.schedule = schedule
+            snapshot.scheduleCheckedAt = checkedAt
+            return snapshot
+        }
+    }
+
+    private static func schedule(in root: Any, userID: String, day: String, requireDate: Bool) -> Schedule {
         var starts = Set<Date>()
         var ends = Set<Date>()
         var adjustments = Set<Date>()
         var classIDs = Set<String>()
         var explicitRest = false
-        rows(root, userID: userID, day: day) { row, keyedPunch in
+        rows(root, userID: userID, day: day, requireDate: requireDate) { row, keyedPunch in
             if let rest = first(row, ["isRest", "rest", "isRestDay"]),
                ["true", "1", "yes", "y"].contains((string(rest) ?? "").lowercased()) {
                 explicitRest = true
@@ -166,19 +182,26 @@ enum Response {
         return (punches, flags.sorted(), targets.count == 1 ? targets.first : nil)
     }
 
-    private static func rows(_ value: Any, userID: String, day: String, keyedPunch: Punch? = nil,
+    private static func rows(_ value: Any, userID: String, day: String, requireDate: Bool, keyedPunch: Punch? = nil,
                              use: (Object, Punch?) -> Void) {
         if let array = value as? [Any] {
-            for item in array { rows(item, userID: userID, day: day, keyedPunch: keyedPunch, use: use) }
+            for item in array {
+                rows(item, userID: userID, day: day, requireDate: requireDate, keyedPunch: keyedPunch, use: use)
+            }
             return
         }
         guard let row = value as? Object else { return }
         if let user = string(first(row, ["userId", "userid", "staffId"])), user != userID { return }
-        if let workDate = string(first(row, ["workDate", "workDay", "scheduleDate", "attendanceDate"])),
-           WorkClock.parseAbsolute(workDate).map(WorkClock.day) != day { return }
-        use(row, keyedPunch)
+        let workDate = string(first(row, ["workDate", "workDay", "scheduleDate", "attendanceDate"]))
+        if let workDate, WorkClock.parseAbsolute(workDate).map(WorkClock.day) != day { return }
+        // In a range query a bare time or rest flag must never be applied to every date.
+        let needsDate = requireDate && workDate == nil
+        if !needsDate || string(first(row, ["checkDateTime", "planCheckTime"]))
+            .flatMap(WorkClock.parseAbsolute).map(WorkClock.day) == day {
+            use(row, keyedPunch)
+        }
         for (key, child) in row where child is [Any] || child is Object {
-            rows(child, userID: userID, day: day,
+            rows(child, userID: userID, day: day, requireDate: needsDate,
                  keyedPunch: Punch(rawValue: key) ?? keyedPunch, use: use)
         }
     }

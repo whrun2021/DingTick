@@ -180,6 +180,42 @@ private func makeTimer(from expected: TimerFixturesFile.ExpectedTimer, day: Stri
     #expect(punches == [.start: try requireDate("09:16:02", on: day)])
 }
 
+@Test func prefetchedShiftsSurviveAnOfflineRestart() async throws {
+    let fixture = try loadFixture("dws/schedule-upcoming.json")
+    let cli = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: cli) }
+    let script = """
+    #!/bin/sh
+    [ "$*" = "--profile corp:me attendance schedule get --users me --start 2026-12-09 --end 2026-12-15 --format json" ] || exit 2
+    cat <<'JSON'
+    \(String(decoding: fixture, as: UTF8.self))
+    JSON
+    """
+    try script.write(to: cli, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+    let account = try #require(Account(id: "corp:me", organization: nil, name: nil))
+    let checkedAt = try requireDate("23:59", on: "2026-12-08")
+    let upcoming = try await DingTalk(executable: cli).upcomingSchedules(for: account, after: checkedAt)
+    let restored = try JSONDecoder().decode([Snapshot].self, from: JSONEncoder().encode(upcoming))
+    try #require(restored.map(\.day) == ["2026-12-09", "2026-12-10", "2026-12-15"])
+    #expect(restored.allSatisfy { $0.accountID == account.id && $0.scheduleCheckedAt == checkedAt })
+    #expect(restored[1].schedule == .rest)
+    #expect(restored[2].shift?.start == (try requireDate("08:30", on: "2026-12-15")))
+
+    let tomorrow = try #require(restored.first)
+    let now = try requireDate("08:00", on: tomorrow.day)
+    var check = StartCheckState()
+    check.requestCheck()
+    check.handleSyncResult(snapshot: tomorrow, now: now, scheduleError: .offline, punchError: .offline, punchesOnly: false)
+    #expect(check.isAlertActive)
+    #expect(tomorrow.punchesCheckedAt == nil && tomorrow.punches.isEmpty)
+    let end = try requireDate("18:10", on: tomorrow.day)
+    #expect(tomorrow.overlay(at: end.addingTimeInterval(-10)) == .countdown(seconds: 10))
+    #expect(tomorrow.overlay(at: end) == .end)
+    let reference = try requireDate("17:30", on: "2026-12-15")
+    #expect(restored[2].dueReminders(at: reference).first?.reference == true)
+}
+
 @Test func sharedOverlayCases() throws {
     struct Input: Decodable {
         let now, expected: String

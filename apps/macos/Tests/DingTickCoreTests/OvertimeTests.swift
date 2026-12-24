@@ -913,3 +913,231 @@ private func exampleConfirmation() throws -> OvertimeSubmissionConfirmation {
     }
     #expect(OvertimeResponse.createdInstanceID(Data(#"{"success":true,"result":{"id":"bare-id"}}"#.utf8)) == nil)
 }
+
+@Test func overtimePreviewRestoresOnlyActiveIntervalsForThisAccountMonthAndTemplate() throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let db = RecordsDatabase(url: dir.appending(path: "records.sqlite3"))
+    let rule = try #require(OvertimeResponse.overtimeRule(loadOvertimeFixture("rule-enterprise.json")))
+    let template = OvertimeTemplate(processCode: "work", name: "工作日加班", source: .attendance,
+                                    submitUrl: "https://example.org/never-cache")
+    let day = "2026-06-10"
+    let start = try #require(WorkClock.date("18:00", on: day))
+    let end = try #require(WorkClock.date("20:00", on: day))
+    let item = AppliedOvertimeRecord(start: start, end: end, instanceID: "known", status: "RUNNING")
+    let other = AppliedOvertimeRecord(start: start, end: end, instanceID: "other", status: "RUNNING")
+    try db.saveOvertimePreview(accountID: "org:me", rule: rule, template: template)
+    try db.saveOvertimePreview(accountID: "org:me", rule: .fallback, template: nil)
+    try db.recordApplications(accountID: "org:me", processCode: "work", records: [item], inactiveIDs: [])
+    try db.recordApplications(accountID: "org:me", processCode: "rest", records: [other], inactiveIDs: [])
+    let reopened = RecordsDatabase(url: db.url)
+    let preview = try reopened.overtimePreview(accountID: "org:me", month: "2026-06", processCode: nil)
+    #expect(preview.rule == rule && preview.templateName == template.name && preview.records == [item])
+    let switched = try db.overtimePreview(accountID: "org:me", month: "2026-06", processCode: "rest")
+    #expect(switched.templateName == nil && switched.records == [other])
+    #expect(try db.overtimePreview(accountID: "org:me", month: "2026-05", processCode: nil).records.isEmpty)
+    let different = try db.overtimePreview(accountID: "org:other", month: "2026-06", processCode: nil)
+    #expect(different.rule == .fallback && different.templateName == nil && different.records.isEmpty)
+    try db.recordApplications(accountID: "org:me", processCode: "work", records: [], inactiveIDs: ["known"])
+    #expect(try db.overtimePreview(accountID: "org:me", month: "2026-06", processCode: nil).records.isEmpty)
+    #expect(try Data(contentsOf: db.url).range(of: Data("never-cache".utf8)) == nil)
+}
+
+@Test func sqliteMigratesLedgerOnceAndKeepsRevocationsReadOnly() async throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let db = RecordsDatabase(url: dir.appending(path: "records.sqlite3"))
+    let legacy = dir.appending(path: "submissions.json")
+    let account = try makeDemoAccount(), snap = try exampleConfirmation()
+    let runner = MockCommandRunner { _, _ in Data(#"{"instanceId":"receipt-01"}"#.utf8) }
+    let old = OvertimeService(runner: runner, ledgerURL: legacy)
+    _ = try await old.submitConfirmed(for: account, processCode: snap.processCode,
+                                      deptID: snap.deptID, confirmation: snap)
+    let revoked = MockCommandRunner { _, _ in
+        Data(#"{"result":{"processInstanceList":[{"processInstanceId":"receipt-01","status":"REVOKED"}],"hasMore":false}}"#.utf8)
+    }
+    let migrated = OvertimeService(runner: revoked, ledgerURL: legacy, database: db)
+    #expect(try db.applications(accountID: account.id, month: "2026-06").first?.status == "SUBMITTED")
+    await #expect(throws: OvertimeValidationError.self) {
+        _ = try await migrated.submitConfirmed(for: account, processCode: snap.processCode,
+                                               deptID: snap.deptID, confirmation: snap)
+    }
+    #expect(await revoked.commands().isEmpty)
+    let h = await migrated.fetchAppliedRecords(for: account, processCode: snap.processCode,
+        monthStartISO: "2026-06-01T00:00:00+08:00", monthEndISO: "2026-06-30T23:59:59+08:00")
+    #expect(h.conflict(snap.draft) == nil)
+    _ = OvertimeService(runner: revoked, ledgerURL: legacy, database: db)
+    #expect(try db.submissions()?.rows.isEmpty == true)
+    #expect(try db.applications(accountID: account.id, month: "2026-06").map(\.status) == ["INACTIVE"])
+    #expect(try db.applications(accountID: "other:me", month: "2026-06").isEmpty)
+    #expect(try db.applications(accountID: account.id, month: "2026-07").isEmpty)
+}
+
+@Test func sqliteReservesBeforeDispatchAndReconcilesWithoutStoringFormData() async throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let db = RecordsDatabase(url: dir.appending(path: "records.sqlite3"))
+    let account = try makeDemoAccount(), snap = try exampleConfirmation()
+    let runner = MockCommandRunner { args, _ in
+        if args.contains("create-instance") {
+            let local = try db.applications(accountID: account.id, month: "2026-06")
+            #expect(local.count == 1 && local.first?.status == "PENDING")
+            #expect(local.first?.instanceID == "")
+            throw DingTalkError.timeout
+        }
+        if args.contains("detail") { return try loadOvertimeFixture("detail-applied.json") }
+        return Data(#"{"result":{"processInstanceList":[{"processInstanceId":"INST-DEMO-001","status":"RUNNING"}],"hasMore":false}}"#.utf8)
+    }
+    let service = OvertimeService(runner: runner, database: db)
+    let staleRunner = MockCommandRunner { _, _ in Data() }
+    let stale = OvertimeService(runner: staleRunner, database: db)
+    let receipt = try await service.submitConfirmed(for: account, processCode: snap.processCode,
+                                                    deptID: snap.deptID, confirmation: snap)
+    #expect(receipt == nil)
+    await #expect(throws: OvertimeValidationError.self) {
+        _ = try await stale.submitConfirmed(for: account, processCode: snap.processCode,
+                                            deptID: snap.deptID, confirmation: snap)
+    }
+    #expect(await staleRunner.commands().isEmpty)
+    let restarted = OvertimeService(runner: runner, database: db)
+    for _ in 0..<2 {
+        let history = await restarted.fetchAppliedRecords(for: account, processCode: snap.processCode,
+            monthStartISO: "2026-06-01T00:00:00+08:00", monthEndISO: "2026-06-30T23:59:59+08:00")
+        #expect(history.conflict(snap.draft) != nil)
+    }
+    let local = try db.applications(accountID: account.id, month: "2026-06")
+    #expect(local.count == 1 && local.first?.status == "RUNNING")
+    #expect(local.first?.instanceID == "INST-DEMO-001" && local.first?.title == nil)
+    let raw = try Data(contentsOf: db.url)
+    #expect(raw.range(of: Data(snap.reason.utf8)) == nil)
+    #expect(raw.range(of: Data("合成组".utf8)) == nil)
+
+    let invalid = RecordsDatabase(url: db.url.appending(path: "unwritable"))
+    let never = MockCommandRunner { _, _ in Data() }
+    let blocked = OvertimeService(runner: never, database: invalid)
+    await #expect(throws: OvertimeValidationError.self) {
+        _ = try await blocked.submitConfirmed(for: account, processCode: snap.processCode,
+                                              deptID: snap.deptID, confirmation: snap)
+    }
+    #expect(await never.commands().isEmpty)
+}
+
+@Test func forecastSerializationAndKeyIgnoreNonRoutingFields() throws {
+    let base = try OvertimeResponse.formSchema(
+        loadOvertimeFixture("schema-classic.json"),
+        fallbackProcessCode: "PROC-DEMO-OT-CLASSIC"
+    )
+    let schema = OvertimeFormSchema(
+        processCode: base.processCode,
+        name: base.name,
+        supportLevel: base.supportLevel,
+        dateRange: base.dateRange,
+        selectFields: base.selectFields + [
+            OvertimeSelectField(id: "opt_s1", label: "可选分类", required: false, options: ["甲", "乙"])
+        ],
+        reasonField: base.reasonField,
+        extraTextFields: base.extraTextFields + [
+            OvertimeTextFieldSpec(id: "req_t1", label: "必填补充文本", required: true, isMultiline: false)
+        ]
+    )
+    let draftA = OvertimeDraft(
+        day: "2026-06-10",
+        startText: "2026-06-10 18:05:12",
+        endText: "2026-06-10 19:45:59",
+        selectValues: ["是否法定假日": "否", "加班核算方式": "申请调休", "可选分类": "甲"],
+        extraTextValues: ["多人加班": "合成组", "必填补充文本": "补充A"],
+        reason: "合成原因A"
+    )
+    let draftB = OvertimeDraft(
+        day: "2026-06-10",
+        startText: "2026-06-10 18:05:45",
+        endText: "2026-06-10 19:45:01",
+        selectValues: ["是否法定假日": "否", "加班核算方式": "申请调休", "可选分类": "甲"],
+        extraTextValues: ["多人加班": "另一组", "必填补充文本": "补充B"],
+        reason: "合成原因B"
+    )
+    let forecastJSON = try OvertimeSerializer.serializeFormValues(draft: draftA, schema: schema, forForecast: true)
+    let forecastMap = try #require(try JSONSerialization.jsonObject(with: Data(forecastJSON.utf8)) as? [String: String])
+    #expect(forecastMap["加班原因"] == OvertimeSerializer.forecastPlaceholderReason)
+    #expect(forecastMap["可选分类"] == "甲")
+    #expect(forecastMap["多人加班"] == nil)
+    #expect(forecastMap["必填补充文本"] == nil)
+    #expect(forecastMap["是否法定假日"] == "否")
+    #expect(forecastMap["加班核算方式"] == "申请调休")
+
+    let keyA = try #require(OvertimeSerializer.forecastKey(accountID: "corp_demo:user_demo", deptID: "900101", draft: draftA, schema: schema))
+    let keyB = try #require(OvertimeSerializer.forecastKey(accountID: "corp_demo:user_demo", deptID: "900101", draft: draftB, schema: schema))
+    #expect(keyA == keyB)
+
+    var changedOptionalSelect = draftB
+    changedOptionalSelect.selectValues["可选分类"] = "乙"
+    #expect(OvertimeSerializer.forecastKey(accountID: "corp_demo:user_demo", deptID: "900101", draft: changedOptionalSelect, schema: schema) != keyA)
+
+    var changedMinute = draftB
+    changedMinute.endText = "2026-06-10 19:46"
+    #expect(OvertimeSerializer.forecastKey(accountID: "corp_demo:user_demo", deptID: "900101", draft: changedMinute, schema: schema) != keyA)
+
+    var changedRequiredSelect = draftB
+    changedRequiredSelect.selectValues["是否法定假日"] = "是"
+    #expect(OvertimeSerializer.forecastKey(accountID: "corp_demo:user_demo", deptID: "900101", draft: changedRequiredSelect, schema: schema) != keyA)
+
+    #expect(OvertimeSerializer.forecastKey(accountID: "corp_demo:user_demo", deptID: "900102", draft: draftB, schema: schema) != keyA)
+
+    let otherTemplate = OvertimeFormSchema(
+        processCode: "PROC-OTHER",
+        name: schema.name,
+        supportLevel: schema.supportLevel,
+        dateRange: schema.dateRange,
+        selectFields: schema.selectFields,
+        reasonField: schema.reasonField,
+        extraTextFields: schema.extraTextFields
+    )
+    #expect(OvertimeSerializer.forecastKey(accountID: "corp_demo:user_demo", deptID: "900101", draft: draftB, schema: otherTemplate) != keyA)
+}
+
+@Test func ledgerMergeIsolatesMonthsAndRoutesBoundaryRecords() async throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let db = RecordsDatabase(url: dir.appending(path: "records.sqlite3"))
+    let account = try makeDemoAccount()
+    let juneSnap = try exampleConfirmation()
+    let julyRunner = MockCommandRunner { args, _ in
+        if args.contains("create-instance") {
+            return Data(#"{"instanceId":"INST-JUNE-01"}"#.utf8)
+        }
+        return Data(#"{"result":{"processInstanceList":[],"hasMore":false}}"#.utf8)
+    }
+    let service = OvertimeService(runner: julyRunner, database: db)
+    _ = try await service.submitConfirmed(
+        for: account, processCode: juneSnap.processCode, deptID: juneSnap.deptID, confirmation: juneSnap
+    )
+    // Query July: June entry must not leak into July's records (and state stays verifiedEmpty).
+    let july = await service.fetchAppliedRecords(
+        for: account,
+        processCode: juneSnap.processCode,
+        monthStartISO: "2026-07-01T00:00:00+08:00",
+        monthEndISO: "2026-07-31T23:59:59+08:00"
+    )
+    #expect(july.records.isEmpty)
+    #expect(july.boundaryRecords.isEmpty)
+    #expect(july.state == .verifiedEmpty)
+}
+
+@Test func overtimePreviewTreatsEmptyProcessCodeAsSavedTemplate() throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let db = RecordsDatabase(url: dir.appending(path: "records.sqlite3"))
+    let rule = try #require(OvertimeResponse.overtimeRule(loadOvertimeFixture("rule-enterprise.json")))
+    let template = OvertimeTemplate(processCode: "work", name: "工作日加班", source: .attendance, submitUrl: nil)
+    let start = try #require(WorkClock.date("18:00", on: "2026-06-10"))
+    let end = try #require(WorkClock.date("20:00", on: "2026-06-10"))
+    let workItem = AppliedOvertimeRecord(start: start, end: end, instanceID: "w1", status: "RUNNING")
+    let restItem = AppliedOvertimeRecord(start: start, end: end, instanceID: "r1", status: "RUNNING")
+    try db.saveOvertimePreview(accountID: "org:me", rule: rule, template: template)
+    try db.recordApplications(accountID: "org:me", processCode: "work", records: [workItem], inactiveIDs: [])
+    try db.recordApplications(accountID: "org:me", processCode: "rest", records: [restItem], inactiveIDs: [])
+
+    let preview = try db.overtimePreview(accountID: "org:me", month: "2026-06", processCode: "")
+    #expect(preview.templateName == "工作日加班")
+    #expect(preview.records == [workItem])
+}

@@ -1,6 +1,7 @@
 pub mod core;
 pub mod dingtalk;
 pub mod platform;
+pub mod records;
 pub mod state;
 
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::Mutex;
 
+use crate::core::approvals::{ApprovalCategory, ApprovalDetail, ApprovalListQuery, ApprovalPage};
 use crate::core::clock;
 use crate::core::overtime::{
     self, OvertimeHistory, OvertimeCandidate, OvertimeDraft, OvertimeForecast,
@@ -22,6 +24,7 @@ use crate::core::overtime::{
 use crate::core::statistics::StatisticsDay;
 use crate::core::model::{DingTalkError, Schedule};
 use crate::core::skin::AppSkin;
+use crate::dingtalk::approvals::ApprovalService;
 use crate::dingtalk::overtime::{OvertimeService, SubmitOutcome};
 use crate::dingtalk::DingTalkClient;
 use crate::platform::{PlatformBridge, SystemEvent};
@@ -44,6 +47,18 @@ struct RuntimeContext {
 impl RuntimeContext {
     fn overtime_session(&self) -> Result<std::sync::MutexGuard<'_, OvertimeSession>, String> {
         self.overtime_session.lock().map_err(|_| "加班申请状态不可用".into())
+    }
+
+    fn reset_overtime_session(&self) {
+        if let Ok(mut s) = self.overtime_session.lock() {
+            s.invalidate();
+            s.context = None;
+            s.schema = None;
+            s.rule = None;
+            s.rest_days.clear();
+            s.drafts = overtime::DraftGate::default();
+            s.generation += 1;
+        }
     }
 
     fn cli(&self) -> DingTalkClient {
@@ -223,6 +238,7 @@ async fn perform_refresh(
         );
 
         let mut break_target: Option<(String, u64)> = None;
+        let mut prefetch_at = None;
         let (dto, requested_again, next_full) = {
             let mut st = ctx.state.lock().await;
             if st.generation != generation {
@@ -242,11 +258,14 @@ async fn perform_refresh(
             if let Some(mut current) = st.snapshot.take() {
                 let mut changed = false;
                 if current.day == day {
-                    changed = true;
                     if let Some(sched) = schedule_res {
                         match sched {
                             Ok(value) => {
+                                changed = true;
                                 st.issue = None;
+                                if !requested_again {
+                                    prefetch_at = st.begin_schedule_prefetch();
+                                }
                                 let prev_class = current.shift().and_then(|s| s.class_id.clone());
                                 current.schedule = value;
                                 if current.schedule == Schedule::Rest {
@@ -285,6 +304,7 @@ async fn perform_refresh(
 
                     match punches_res {
                         Ok(map) => {
+                            changed = true;
                             st.punch_issue = None;
                             for (k, v) in map {
                                 current.punches.insert(k, v);
@@ -305,6 +325,7 @@ async fn perform_refresh(
             if !current_punches_only {
                 st.last_attempt_ms = Some(now_ms);
             }
+            st.last_punch_attempt_ms = Some(now_ms);
             st.record_sync(current_punches_only);
             if !requested_again {
                 let st_mut = &mut *st;
@@ -325,6 +346,20 @@ async fn perform_refresh(
         };
 
         emit_state(app, &dto);
+
+        if let Some(checked_at_ms) = prefetch_at {
+            let ctx = Arc::clone(ctx);
+            let cli = cli.clone();
+            let account = account.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(upcoming) = cli.upcoming_schedules(&account, checked_at_ms).await {
+                    let mut st = ctx.state.lock().await;
+                    if st.generation == generation && clock::day(clock::now_ms()) == clock::day(checked_at_ms) {
+                        st.persist_upcoming(upcoming);
+                    }
+                }
+            });
+        }
 
         if let Some((class_id, request)) = break_target {
             let breaks_res = cli.breaks(&account, &class_id, &day).await;
@@ -372,7 +407,7 @@ async fn perform_refresh(
 }
 
 fn send_due_notifications(app: &AppHandle, st: &mut AppState) {
-    if st.needs_reconnect() || st.syncing || st.connecting {
+    if st.needs_reconnect() || (st.syncing && !st.can_remind_offline()) || st.connecting {
         return;
     }
     let now_ms = st.now_ms;
@@ -425,11 +460,13 @@ async fn discover_accounts(
 ) -> Result<AppStateDto, String> {
     {
         let mut st = ctx.state.lock().await;
-        if st.connecting || st.syncing {
+        if st.connecting || (sign_in && st.syncing) {
             return Ok(st.to_dto());
         }
         st.connecting = true;
-        st.discovered_accounts = None;
+        if sign_in {
+            st.discovered_accounts = None;
+        }
         st.connection_message = None;
         emit_state(&app, &st.to_dto());
     }
@@ -443,23 +480,38 @@ async fn discover_accounts(
     }
     .await;
 
-    let dto = {
+    let (dto, auto_rebound) = {
         let mut st = ctx.state.lock().await;
         st.connecting = false;
+        let mut rebound = false;
         match res {
             Ok(accounts) => {
                 if accounts.is_empty() {
                     st.connection_message =
                         Some("请先在浏览器完成钉钉扫码和组织授权。".to_string());
+                } else if sign_in && st.needs_reconnect() {
+                    if let Some(current) = st.account().cloned() {
+                        if accounts.iter().any(|a| a.id == current.id) {
+                            st.bind_account_with_options(current, true);
+                            rebound = true;
+                        }
+                    }
                 }
-                st.discovered_accounts = Some(accounts);
+                if !rebound {
+                    st.discovered_accounts = Some(accounts);
+                }
             }
             Err(err) => {
                 st.connection_message = Some(err.to_string());
             }
         }
-        st.to_dto()
+        (st.to_dto(), rebound)
     };
+    if auto_rebound {
+        ctx.reset_overtime_session();
+        emit_state(&app, &dto);
+        return Ok(perform_refresh(&app, &ctx, true, false).await);
+    }
     emit_state(&app, &dto);
     Ok(dto)
 }
@@ -469,23 +521,27 @@ async fn bind_account(
     app: AppHandle,
     ctx: State<'_, Arc<RuntimeContext>>,
     account_id: String,
+    keep_discovered: Option<bool>,
 ) -> Result<AppStateDto, String> {
-    let found = {
+    let clear_discovered = !keep_discovered.unwrap_or(false);
+    let changed = {
         let mut st = ctx.state.lock().await;
         let account = st
             .discovered_accounts
             .as_ref()
             .and_then(|list| list.iter().find(|a| a.id == account_id).cloned());
         if let Some(acc) = account {
-            st.bind_account(acc);
+            let should_refresh = st.account() != Some(&acc) || st.needs_reconnect();
+            st.bind_account_with_options(acc, clear_discovered);
             let dto = st.to_dto();
             emit_state(&app, &dto);
-            true
+            should_refresh
         } else {
             false
         }
     };
-    if found {
+    if changed {
+        ctx.reset_overtime_session();
         Ok(perform_refresh(&app, &ctx, true, false).await)
     } else {
         Ok(ctx.state.lock().await.to_dto())
@@ -509,33 +565,31 @@ async fn hide_accounts(
 async fn attendance_statistics(
     ctx: State<'_, Arc<RuntimeContext>>,
     account_id: String,
-    start: Option<String>,
+    start: String,
+    cached_through: Option<String>,
 ) -> Result<Vec<StatisticsDay>, String> {
-    let (account, generation, cached, today) = {
+    let first = clock::date_on_day("00:00", &start).ok_or("日期无效")?;
+    let (account, generation, cache_revision, cached, today) = {
         let st = ctx.state.lock().await;
         let account = st.account().filter(|a| a.id == account_id).cloned().ok_or("账号已更换")?;
-        (account, st.generation, st.statistics_cache(), clock::day(st.now_ms))
+        let today = clock::day(st.now_ms);
+        if clock::day(first) != start || start > today { return Err("日期无效".into()); }
+        let last = cached_through.clone().unwrap_or_else(|| clock::day(first + 6 * 86_400_000));
+        (account, st.generation, st.cache_revision(), st.statistics_cache(&start, &last), today)
     };
-    let Some(start) = start else {
-        return Ok(cached.iter().map(StatisticsDay::cached).collect());
-    };
-    let first = clock::date_on_day("00:00", &start).ok_or("日期无效")?;
-    if clock::day(first) != start || start > today { return Err("日期无效".into()); }
-    let end = clock::day(first + 6 * 86_400_000).min(today.clone());
-    let data = ctx.cli().punch_history(&account, &start, &end).await.map_err(|e| e.to_string())?;
-    if ctx.state.lock().await.generation != generation { return Err("账号已更换".into()); }
-    let mut rows = Vec::new();
-    for index in 0..7 {
-        let day = clock::day(first + index * 86_400_000);
-        if day > end { break; }
-        let mut snap = cached.iter().find(|s| s.day == day).cloned()
-            .unwrap_or_else(|| crate::core::model::Snapshot::new(&account_id, &day));
-        let result = crate::core::response::punch_result(&data, &account.user_id, &day, &today)
-            .map_err(|e| e.to_string())?;
-        snap.punches = result.punches;
-        rows.push(StatisticsDay::from_snapshot(&snap, &today, result.flags, result.planned_end));
+    if cached_through.is_some() {
+        return Ok(cached.iter().map(|s| StatisticsDay::from_history(s, &today, true)).collect());
     }
-    Ok(rows)
+    let end = clock::day(first + 6 * 86_400_000).min(today.clone());
+    let requested_at = clock::now_ms();
+    let data = ctx.cli().punch_history(&account, &start, &end).await.map_err(|e| e.to_string())?;
+    let last = clock::date_on_day("00:00", &end).ok_or("日期无效")?;
+    let week = crate::core::response::statistics_week(&data, &account, first, last, &today, &cached, requested_at)
+        .map_err(|e| e.to_string())?;
+    let mut st = ctx.state.lock().await;
+    if st.generation != generation { return Err("账号已更换".into()); }
+    if st.cache_revision() != cache_revision { return Err("缓存已清除，请重新加载".into()); }
+    Ok(st.store_statistics(week))
 }
 
 #[tauri::command]
@@ -549,6 +603,73 @@ async fn set_skin(
     let dto = st.to_dto();
     emit_state(&app, &dto);
     Ok(dto)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClearCacheResult {
+    removed: usize,
+    state: AppStateDto,
+}
+
+#[tauri::command]
+async fn set_week_start_day(
+    app: AppHandle,
+    ctx: State<'_, Arc<RuntimeContext>>,
+    week_start_day: String,
+) -> Result<AppStateDto, String> {
+    let mut st = ctx.state.lock().await;
+    st.set_week_start_day(crate::state::WeekStartDay::resolve(Some(&week_start_day)));
+    let dto = st.to_dto();
+    emit_state(&app, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn get_cache_summary(
+    ctx: State<'_, Arc<RuntimeContext>>,
+) -> Result<Option<crate::records::CacheSummary>, String> {
+    let st = ctx.state.lock().await;
+    Ok(st.cache_summary())
+}
+
+#[tauri::command]
+async fn clear_statistics_cache(
+    app: AppHandle,
+    ctx: State<'_, Arc<RuntimeContext>>,
+) -> Result<ClearCacheResult, String> {
+    if ctx.overtime_submitting.load(Ordering::Acquire) {
+        return Err("正在提交加班申请，请稍后再试。".to_string());
+    }
+    let mut st = ctx.state.lock().await;
+    if st.syncing {
+        return Err("正在同步考勤数据，请稍后再试。".to_string());
+    }
+    let removed = st.clear_statistics_cache()?;
+    let dto = st.to_dto();
+    emit_state(&app, &dto);
+    Ok(ClearCacheResult { removed, state: dto })
+}
+
+#[tauri::command]
+async fn clear_overtime_cache(
+    app: AppHandle,
+    ctx: State<'_, Arc<RuntimeContext>>,
+) -> Result<ClearCacheResult, String> {
+    if ctx.overtime_submitting.load(Ordering::Acquire) {
+        return Err("正在提交加班申请，请稍后再试。".to_string());
+    }
+    let (removed, dto) = {
+        let mut st = ctx.state.lock().await;
+        if st.syncing {
+            return Err("正在同步考勤数据，请稍后再试。".to_string());
+        }
+        let removed = st.clear_overtime_cache()?;
+        (removed, st.to_dto())
+    };
+    ctx.reset_overtime_session();
+    emit_state(&app, &dto);
+    Ok(ClearCacheResult { removed, state: dto })
 }
 
 #[tauri::command]
@@ -649,6 +770,9 @@ async fn set_autostart(
 #[serde(rename_all = "camelCase")]
 struct OvertimeContextDto {
     attendance_days: Vec<StatisticsDay>,
+    cached_days: Vec<String>,
+    cached_records: Vec<overtime::AppliedOvertimeRecord>,
+    cached_template_name: Option<String>,
     work_days: Vec<String>,
     rest_days: Vec<String>,
     ledger_available: bool,
@@ -703,6 +827,82 @@ fn month_bounds(month: &str) -> Result<(String, String, i64, i64), String> {
     Ok((first_str, last_str, first_ms, last_ms))
 }
 
+// A preview has no schema, generation, or verification state. Reading it cannot create a submission session.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedOvertimeDto {
+    rule: OvertimeRule,
+    template_name: Option<String>,
+    candidates: Vec<OvertimeCandidate>,
+    records: Vec<overtime::AppliedOvertimeRecord>,
+    rest_days: Vec<String>,
+    work_days: Vec<String>,
+}
+
+#[cfg(test)]
+fn cached_overtime(
+    st: &AppState, account_id: &str, month: &str, process_code: Option<String>,
+) -> Result<CachedOvertimeDto, String> {
+    if !st.account().is_some_and(|a| a.id == account_id) {
+        return Err("账号已更换".into());
+    }
+    let (first, last, _, _) = month_bounds(month)?;
+    let process = process_code.or_else(|| st.selected_overtime_process_code(account_id));
+    let preview = st.database.as_ref()
+        .and_then(|db| db.overtime_preview(account_id, month, process.as_deref()).ok());
+    let snapshots = st.statistics_cache(&first, &last);
+    let today = clock::day(st.now_ms);
+    let days: Vec<_> = snapshots.iter().map(|s| StatisticsDay::from_history(s, &today, true)).collect();
+    let rule = preview.as_ref().map(|p| p.rule.clone()).unwrap_or_else(OvertimeRule::fallback);
+    Ok(CachedOvertimeDto {
+        candidates: overtime::collect_candidates(&days, None, st.now_ms, &rule, &Default::default()),
+        rule,
+        template_name: preview.as_ref().and_then(|p| p.template_name.clone()),
+        records: preview.map(|p| p.records).unwrap_or_default(),
+        rest_days: snapshots.iter().filter(|s| s.schedule == Schedule::Rest).map(|s| s.day.clone()).collect(),
+        work_days: snapshots.iter().filter(|s| matches!(s.schedule, Schedule::Work(_))).map(|s| s.day.clone()).collect(),
+    })
+}
+
+#[tauri::command]
+async fn overtime_cached_context(
+    ctx: State<'_, Arc<RuntimeContext>>,
+    account_id: String,
+    month: String,
+    process_code: Option<String>,
+) -> Result<CachedOvertimeDto, String> {
+    let (first, last, _, _) = month_bounds(&month)?;
+    let (database, process, snapshots, now_ms) = {
+        let st = ctx.state.lock().await;
+        if !st.account().is_some_and(|a| a.id == account_id) {
+            return Err("账号已更换".into());
+        }
+        let process = process_code.or_else(|| st.selected_overtime_process_code(&account_id));
+        (st.database.clone(), process, st.statistics_cache(&first, &last), st.now_ms)
+    };
+    let preview = if let Some(db) = database {
+        let acc = account_id.clone();
+        let m = month.clone();
+        tokio::task::spawn_blocking(move || db.overtime_preview(&acc, &m, process.as_deref()).ok())
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let today = clock::day(now_ms);
+    let days: Vec<_> = snapshots.iter().map(|s| StatisticsDay::from_history(s, &today, true)).collect();
+    let rule = preview.as_ref().map(|p| p.rule.clone()).unwrap_or_else(OvertimeRule::fallback);
+    Ok(CachedOvertimeDto {
+        candidates: overtime::collect_candidates(&days, None, now_ms, &rule, &Default::default()),
+        rule,
+        template_name: preview.as_ref().and_then(|p| p.template_name.clone()),
+        records: preview.map(|p| p.records).unwrap_or_default(),
+        rest_days: snapshots.iter().filter(|s| s.schedule == Schedule::Rest).map(|s| s.day.clone()).collect(),
+        work_days: snapshots.iter().filter(|s| matches!(s.schedule, Schedule::Work(_))).map(|s| s.day.clone()).collect(),
+    })
+}
+
 #[tauri::command]
 async fn overtime_load_context(
     ctx: State<'_, Arc<RuntimeContext>>,
@@ -710,6 +910,26 @@ async fn overtime_load_context(
     month: String,
     process_code: Option<String>,
 ) -> Result<OvertimeContextDto, String> {
+    let (first_day, last_day, first_ms, last_ms) = month_bounds(&month)?;
+    let (account, account_generation, stats_cache_rev, ot_cache_rev, cached, live_snapshot, now_ms, persisted_code, database) = {
+        let st = ctx.state.lock().await;
+        let account = st
+            .account()
+            .filter(|a| a.id == account_id)
+            .cloned()
+            .ok_or("账号已更换")?;
+        (
+            account,
+            st.generation,
+            st.cache_revision(),
+            st.overtime_cache_revision(),
+            st.statistics_cache(&first_day, &last_day),
+            st.snapshot.clone(),
+            st.now_ms,
+            st.selected_overtime_process_code(&account_id),
+            st.database.clone(),
+        )
+    };
     let generation = {
         let mut s = ctx.overtime_session()?;
         s.invalidate();
@@ -720,23 +940,7 @@ async fn overtime_load_context(
         s.generation += 1;
         s.generation
     };
-    let (account, cached, live_snapshot, now_ms, persisted_code) = {
-        let st = ctx.state.lock().await;
-        let account = st
-            .account()
-            .filter(|a| a.id == account_id)
-            .cloned()
-            .ok_or("账号已更换")?;
-        (
-            account,
-            st.statistics_cache(),
-            st.snapshot.clone(),
-            st.now_ms,
-            st.selected_overtime_process_code(&account_id),
-        )
-    };
     let today = clock::day(now_ms);
-    let (first_day, last_day, first_ms, last_ms) = month_bounds(&month)?;
     let end_ms = clock::date_on_day("00:00", &today)
         .map(|t| t.min(last_ms))
         .unwrap_or(last_ms);
@@ -744,7 +948,7 @@ async fn overtime_load_context(
     let cli = ctx.cli();
     let service = OvertimeService::shared(cli.clone(), &ctx.overtime_ledger);
     let mut attendance_errors = Vec::new();
-    let (rule, dept_id, templates_res) = tokio::join!(
+    let (mut rule, dept_id, templates_res) = tokio::join!(
         service.fetch_rule(&account),
         service.fetch_dept_id(&account),
         service.discover_templates(&account)
@@ -757,34 +961,39 @@ async fn overtime_load_context(
         let chunk_start = clock::day(cursor);
         let chunk_end_ms = (cursor + 6 * 86_400_000).min(end_ms);
         let chunk_end = clock::day(chunk_end_ms);
-        match cli.punch_history(&account, &chunk_start, &chunk_end).await {
+        let requested_at = clock::now_ms();
+        let week = cli.punch_history(&account, &chunk_start, &chunk_end).await.and_then(|data| {
+            crate::core::response::statistics_week(&data, &account, cursor, chunk_end_ms, &today, &cached, requested_at)
+        });
+        match week {
             Err(err) => attendance_errors.push(format!("{chunk_start} – {chunk_end}：{err}")),
-            Ok(data) => {
-                let mut day_ms = cursor;
-                while day_ms <= chunk_end_ms {
-                    let d = clock::day(day_ms);
-                    match crate::core::response::punch_result(&data, &account.user_id, &d, &today) {
-                        Err(err) => attendance_errors.push(format!("{d}：{err}")),
-                        Ok(result) => {
-                            let mut snap = cached
-                                .iter()
-                                .find(|s| s.day == d)
-                                .cloned()
-                                .unwrap_or_else(|| crate::core::model::Snapshot::new(&account_id, &d));
-                            snap.punches = result.punches;
-                            stats_by_day.insert(
-                                d,
-                                StatisticsDay::from_snapshot(&snap, &today, result.flags, result.planned_end),
-                            );
-                        }
+            Ok(snapshots) => {
+                let mut st = ctx.state.lock().await;
+                if st.generation != account_generation { return Err("账号已更换".into()); }
+                if st.cache_revision() == stats_cache_rev {
+                    for row in st.store_statistics(snapshots) {
+                        stats_by_day.insert(row.day.clone(), row);
                     }
-                    day_ms += 86_400_000;
+                } else {
+                    for snap in &snapshots {
+                        let row = StatisticsDay::from_history(snap, &today, false);
+                        stats_by_day.insert(row.day.clone(), row);
+                    }
                 }
             }
         }
         cursor += 7 * 86_400_000;
     }
 
+    // A failed week keeps its cached rows. Successful weeks replace the whole range.
+    let mut cached_days = Vec::new();
+    for snapshot in &cached {
+        stats_by_day.entry(snapshot.day.clone()).or_insert_with(|| {
+            cached_days.push(snapshot.day.clone());
+            StatisticsDay::from_history(snapshot, &today, true)
+        });
+    }
+    let discovery_failed = templates_res.is_err();
     let mut load_error = (!ctx.overtime_ledger.available()).then(|| "无法读取防重记录，已暂停提交。请检查本地数据后重启。".to_string());
     let templates = match templates_res {
         Ok(list) => {
@@ -801,7 +1010,7 @@ async fn overtime_load_context(
 
     let selected_template = process_code
         .clone()
-        .or(persisted_code)
+        .or_else(|| persisted_code.clone())
         .as_deref()
         .and_then(|code| templates.iter().find(|t| t.process_code == code))
         .or_else(|| {
@@ -835,6 +1044,18 @@ async fn overtime_load_context(
         (None, OvertimeHistory::default())
     };
 
+    let preview = if discovery_failed || (selected_template.is_some() && !history.complete()) {
+        let code = selected_process_code.as_ref().or(process_code.as_ref()).or(persisted_code.as_ref());
+        database.as_ref().and_then(|db| db.overtime_preview(&account_id, &month, code.map(String::as_str)).ok())
+    } else {
+        None
+    };
+    if discovery_failed && rule.source == overtime::OvertimeRuleSource::Default {
+        if let Some(saved) = &preview { rule = saved.rule.clone(); }
+    }
+    let cached_template_name = preview.as_ref().and_then(|p| p.template_name.clone());
+    let cached_records = preview.map(|p| p.records).unwrap_or_default();
+
     // Use the same schedule snapshot for candidate generation, display and native validation.
     let work_days = cached.iter().filter(|s| matches!(s.schedule,Schedule::Work(_)))
         .map(|s|s.day.clone()).collect();
@@ -847,33 +1068,42 @@ async fn overtime_load_context(
         None
     };
     // Never hold the session lock over an await. Edits revoke the preview synchronously.
-    let mut settings = if process_code.is_some() {
-        Some(ctx.state.lock().await)
-    } else {
-        None
-    };
-    let mut session = ctx.overtime_session()?;
-    if session.generation != generation {
-        return Err("加载已过期".into());
-    }
-    if let Some(code) = selected_process_code.as_ref() {
-        if let Some(state) = settings.as_mut() {
-            state.set_selected_overtime_process_code(&account_id, Some(code.clone()));
+    let should_save_preview = {
+        let mut settings = ctx.state.lock().await;
+        if settings.generation != account_generation { return Err("账号已更换".into()); }
+        let mut session = ctx.overtime_session()?;
+        if session.generation != generation {
+            return Err("加载已过期".into());
         }
-        session.schema = schema.clone().filter(|s| s.process_code == *code);
-        session.rule = Some(rule.clone());
-        session.rest_days = rest_days.clone();
-        session.context = Some(overtime::SubmissionContext {
-            account_id: account_id.clone(),
-            corp_id: account_id.split(':').next().unwrap_or_default().into(),
-            dept_id: dept_id.clone(),
-            month: month.clone(),
-            generation,
-            history: history.clone(),
-        });
+        if let Some(code) = selected_process_code.as_ref() {
+            if process_code.is_some() {
+                settings.set_selected_overtime_process_code(&account_id, Some(code.clone()));
+            }
+            session.schema = schema.clone().filter(|s| s.process_code == *code);
+            session.rule = Some(rule.clone());
+            session.rest_days = rest_days.clone();
+            session.context = Some(overtime::SubmissionContext {
+                account_id: account_id.clone(),
+                corp_id: account_id.split(':').next().unwrap_or_default().into(),
+                dept_id: dept_id.clone(),
+                month: month.clone(),
+                generation,
+                history: history.clone(),
+            });
+        }
+        settings.overtime_cache_revision() == ot_cache_rev
+    };
+    if should_save_preview {
+        if let Some(db) = database {
+            let acc = account_id.clone();
+            let rule_clone = rule.clone();
+            let tpl_clone = selected_template.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                db.save_overtime_preview(&acc, &rule_clone, tpl_clone.as_ref())
+            })
+            .await;
+        }
     }
-    drop(session);
-    drop(settings);
     let applied_by_day = history
         .records
         .iter()
@@ -884,6 +1114,9 @@ async fn overtime_load_context(
 
     Ok(OvertimeContextDto {
         attendance_days: days_vec,
+        cached_days,
+        cached_records,
+        cached_template_name,
         work_days,
         rest_days,
         ledger_available: ctx.overtime_ledger.available(),
@@ -898,6 +1131,87 @@ async fn overtime_load_context(
         attendance_errors,
         load_error,
     })
+}
+
+#[tauri::command]
+async fn approvals_list(
+    ctx: State<'_, Arc<RuntimeContext>>,
+    account_id: String,
+    category: ApprovalCategory,
+    page: u32,
+    limit: u32,
+    query: Option<String>,
+    status: Option<String>,
+    unread_only: bool,
+) -> Result<ApprovalPage, String> {
+    let account = ctx
+        .state
+        .lock()
+        .await
+        .account()
+        .filter(|a| a.id == account_id)
+        .cloned()
+        .ok_or("账号已更换")?;
+    let service = ApprovalService::new(ctx.cli());
+    service
+        .list(
+            &account,
+            &ApprovalListQuery {
+                category,
+                page,
+                limit,
+                query,
+                status,
+                unread_only,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn approval_detail(
+    ctx: State<'_, Arc<RuntimeContext>>,
+    account_id: String,
+    instance_id: String,
+) -> Result<ApprovalDetail, String> {
+    let trimmed = instance_id.trim();
+    if trimmed.is_empty() {
+        return Err("审批实例编号不能为空".into());
+    }
+    let account = ctx
+        .state
+        .lock()
+        .await
+        .account()
+        .filter(|a| a.id == account_id)
+        .cloned()
+        .ok_or("账号已更换")?;
+    ApprovalService::new(ctx.cli())
+        .detail(&account, trimmed)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn local_overtime_records(
+    ctx: State<'_, Arc<RuntimeContext>>,
+    account_id: String,
+    month: String,
+) -> Result<Vec<overtime::AppliedOvertimeRecord>, String> {
+    month_bounds(&month)?;
+    let db = {
+        let st = ctx.state.lock().await;
+        if !st.account().is_some_and(|a| a.id == account_id) {
+            return Err("账号已更换".into());
+        }
+        st.database.clone().ok_or("无法使用本地数据库")?
+    };
+    tokio::task::spawn_blocking(move || {
+        db.applications(&account_id, &month).map_err(|_| "无法读取本地加班记录".to_string())
+    })
+    .await
+    .map_err(|_| "无法读取本地加班记录".to_string())?
 }
 
 #[tauri::command]
@@ -992,6 +1306,12 @@ async fn overtime_forecast(
             return Err("请重新加载模板及部门".into());
         }
         s.drafts.check_version(draft_version)?;
+        if let Some(cached) = s.drafts.cached_preview(c, &schema, &draft)? {
+            let context = c.clone();
+            s.invalidate();
+            s.drafts.finish_preview(draft_version, &context, &schema, &draft, &cached)?;
+            return Ok(cached);
+        }
         s.invalidate()
     };
     let forecast = OvertimeService::shared(ctx.cli(), &ctx.overtime_ledger)
@@ -1200,15 +1520,20 @@ async fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn open_statistics(app: AppHandle) -> Result<(), String> {
+async fn open_statistics(app: AppHandle, page: Option<String>) -> Result<(), String> {
     // WebView2 creation must happen outside the synchronous tray event callback.
     static OPEN: Mutex<()> = Mutex::const_new(());
     let _guard = OPEN.lock().await;
-    let window = match app.get_webview_window("statistics") {
-        Some(window) => window,
+    let target_page = page.as_deref().filter(|p| matches!(*p, "statistics" | "settings"));
+    let (window, created) = match app.get_webview_window("statistics") {
+        Some(window) => (window, false),
         None => {
+            let url = match target_page {
+                Some(p) => format!("statistics.html#{p}"),
+                None => "statistics.html".to_string(),
+            };
             let window = tauri::WebviewWindowBuilder::new(
-                &app, "statistics", tauri::WebviewUrl::App("statistics.html".into()),
+                &app, "statistics", tauri::WebviewUrl::App(url.into()),
             )
             .title("叮刻 · 工作台")
             .inner_size(1296.0, 780.0)
@@ -1226,9 +1551,14 @@ async fn open_statistics(app: AppHandle) -> Result<(), String> {
                     }
                 }
             });
-            window
+            (window, true)
         }
     };
+    if !created {
+        if let Some(p) = target_page {
+            let _ = window.emit("workbench://navigate", p);
+        }
+    }
     if window.is_minimized().map_err(|e| e.to_string())? {
         window.unminimize().map_err(|e| e.to_string())?;
     }
@@ -1268,6 +1598,9 @@ async fn toggle_pill(
 
 #[tauri::command]
 async fn quit_app(app: AppHandle, ctx: State<'_, Arc<RuntimeContext>>) -> Result<(), String> {
+    if ctx.overtime_submitting.load(Ordering::Acquire) {
+        return Err("正在提交加班申请或安装更新，请稍后再试。".to_string());
+    }
     ctx.flush_pending_pill_pos(true).await;
     ctx.platform.shutdown();
     app.exit(0);
@@ -1304,10 +1637,11 @@ pub fn run() {
                 .map(|p| p.join("state.json"));
             let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
 
-            let overtime_ledger = crate::dingtalk::overtime::SubmissionLedger::open(
-                store_path.as_ref().map(|p| p.with_file_name("overtime-reservations.json")),
-            );
+            let legacy_ledger = store_path.as_ref().map(|p| p.with_file_name("overtime-reservations.json"));
             let mut initial_state = AppState::load(store_path, autostart_enabled);
+            let overtime_ledger = crate::dingtalk::overtime::SubmissionLedger::open_with_database(
+                legacy_ledger, initial_state.database.clone(),
+            );
             if initial_state.account().is_none()
                 && !DingTalkClient::new(resource_dir.clone()).has_executable()
             {
@@ -1405,7 +1739,7 @@ pub fn run() {
                         "statistics" => {
                             let handle = app.clone();
                             tauri::async_runtime::spawn(async move {
-                                if open_statistics(handle.clone()).await.is_err() {
+                                if open_statistics(handle.clone(), None).await.is_err() {
                                     show_window(&handle, "main");
                                 }
                             });
@@ -1438,6 +1772,9 @@ pub fn run() {
                             let app_clone = app.clone();
                             let ctx_clone = ctx_menu.clone();
                             tauri::async_runtime::spawn(async move {
+                                if ctx_clone.overtime_submitting.load(Ordering::Acquire) {
+                                    return;
+                                }
                                 ctx_clone.flush_pending_pill_pos(true).await;
                                 ctx_clone.platform.shutdown();
                                 app_clone.exit(0);
@@ -1515,15 +1852,17 @@ pub fn run() {
                         let crossed = st.update_clock(now_ms);
                         send_due_notifications(&app_loop, &mut st);
 
-                        let can_poll = st.account().is_some()
-                            && !st.syncing
+                        let can_check = st.account().is_some()
                             && !st.connecting
                             && !st.needs_reconnect()
                             && st.issue != Some(DingTalkError::MissingCLI)
                             && st.punch_issue != Some(DingTalkError::MissingCLI);
 
+                        let can_poll = can_check && !st.syncing;
                         let lead_minutes = st.start_reminder_lead_minutes();
-                        let need_window_entry = can_poll
+                        // A retry already in flight must not delay an offline window entry.
+                        let need_window_entry = can_check
+                            && (!st.syncing || st.can_remind_offline())
                             && !st.system_inactive
                             && st.start_check.should_request_window_entry_check(
                                 st.snapshot.as_ref(),
@@ -1542,14 +1881,15 @@ pub fn run() {
                                     now_ms - st.last_attempt_ms.unwrap_or(0) >= secs * 1000
                                 })
                                 .unwrap_or(false);
-                        let need_full =
-                            need_window_entry || need_quick_retry || need_interval_refresh;
+                        let need_full = (need_window_entry && can_poll)
+                            || need_quick_retry || need_interval_refresh;
 
                         let overlay_opt = st.current_overlay();
+                        let punch_interval_ms = st.retry_delay_secs().unwrap_or(0).max(15) * 1000;
                         let need_punches = can_poll
                             && !need_full
                             && overlay_opt.is_some()
-                            && (now_ms - st.last_punch_attempt_ms.unwrap_or(0) >= 15_000);
+                            && (now_ms - st.last_punch_attempt_ms.unwrap_or(0) >= punch_interval_ms);
 
                         (crossed, need_full, need_punches, overlay_opt, st.to_dto())
                     };
@@ -1575,6 +1915,10 @@ pub fn run() {
             hide_accounts,
             attendance_statistics,
             set_skin,
+            set_week_start_day,
+            get_cache_summary,
+            clear_statistics_cache,
+            clear_overtime_cache,
             set_start_reminder_lead_minutes,
             confirm_manual_end,
             clear_manual_end,
@@ -1586,7 +1930,11 @@ pub fn run() {
             update_edition,
             install_update,
             overtime_load_context,
+            overtime_cached_context,
             overtime_history,
+            local_overtime_records,
+            approvals_list,
+            approval_detail,
             overtime_draft_changed,
             overtime_forecast,
             overtime_submit_confirmed,
@@ -1597,4 +1945,232 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running DingTick Windows application");
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::core::model::{Account, Punch, Snapshot};
+
+    #[test]
+    fn preview_restores_candidates_and_only_this_templates_active_records() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("state.json");
+        let account = "org:me";
+        let day = "2026-06-10";
+        let time = |t| clock::date_on_day(t, day).unwrap();
+        let mut st = AppState::load(Some(path.clone()), false);
+        st.bind_account(Account::parse(account, None, None).unwrap());
+        let db = st.database.as_ref().unwrap();
+        let mut snapshot = Snapshot::new(account, day);
+        snapshot.statistics_planned_end_ms = Some(time("18:00"));
+        snapshot.punches.insert(Punch::Start, time("09:00"));
+        snapshot.punches.insert(Punch::End, time("20:00"));
+        db.save(&[snapshot], false).unwrap();
+        let template = OvertimeTemplate {
+            process_code: "work".into(), name: "工作日加班".into(),
+            source: overtime::OvertimeTemplateSource::Attendance,
+            submit_url: Some("https://example.org/never-cache".into()),
+        };
+        let mut rule = OvertimeRule::fallback();
+        rule.source = overtime::OvertimeRuleSource::Enterprise;
+        rule.work_day.start_time = 60;
+        db.save_overtime_preview(account, &rule, Some(&template)).unwrap();
+        db.save_overtime_preview(account, &OvertimeRule::fallback(), None).unwrap();
+        let record = overtime::AppliedOvertimeRecord {
+            start_ms: time("18:30"), end_ms: time("19:30"), day: day.into(),
+            status: "RUNNING".into(), instance_id: "known".into(), title: None,
+        };
+        db.record_applications(account, "work", &[record.clone()], &Default::default()).unwrap();
+        drop(st);
+        let mut st = AppState::load(Some(path), false);
+        st.update_clock(time("22:00"));
+        let preview = cached_overtime(&st, account, "2026-06", None).unwrap();
+        assert_eq!(preview.template_name.as_deref(), Some("工作日加班"));
+        assert_eq!(preview.rule, rule);
+        assert_eq!(preview.candidates.len(), 1);
+        assert_eq!(preview.candidates[0].end_ms, time("20:00"));
+        assert_eq!(preview.records, [record]);
+        assert!(cached_overtime(&st, "other:me", "2026-06", None).is_err());
+        assert!(cached_overtime(&st, account, "2026-05", None).unwrap().candidates.is_empty());
+        let switched = cached_overtime(&st, account, "2026-06", Some("rest".into())).unwrap();
+        assert!(switched.records.is_empty() && switched.template_name.is_none());
+        st.database.as_ref().unwrap().record_applications(account, "work", &[], &["known".into()].into()).unwrap();
+        assert!(cached_overtime(&st, account, "2026-06", None).unwrap().records.is_empty());
+        let raw = std::fs::read(dir.join("records.sqlite3")).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("never-cache"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_caches_protects_today_future_other_accounts_and_ledger() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("state.json");
+        let account = "org:me";
+        let other = "org2:me";
+        let past = "2026-06-09";
+        let today = "2026-06-10";
+        let future = "2026-06-11";
+        let time = |d, t| clock::date_on_day(t, d).unwrap();
+
+        let mut st = AppState::load(Some(path.clone()), false);
+        st.update_clock(time(today, "10:00"));
+        st.bind_account(Account::parse(account, None, None).unwrap());
+        let db = st.database.as_ref().unwrap().clone();
+
+        let mut today_snap = Snapshot::new(account, today);
+        today_snap.manual_end_ms = Some(time(today, "19:30"));
+        db.save(
+            &[
+                Snapshot::new(account, past),
+                today_snap.clone(),
+                Snapshot::new(account, future),
+                Snapshot::new(other, past),
+            ],
+            false,
+        )
+        .unwrap();
+
+        let mut rule = OvertimeRule::fallback();
+        rule.source = overtime::OvertimeRuleSource::Enterprise;
+        let template = OvertimeTemplate {
+            process_code: "work".into(),
+            name: "加班单".into(),
+            source: overtime::OvertimeTemplateSource::Attendance,
+            submit_url: None,
+        };
+        db.save_overtime_preview(account, &rule, Some(&template)).unwrap();
+        db.save_overtime_preview(other, &rule, Some(&template)).unwrap();
+        let rec = overtime::AppliedOvertimeRecord {
+            start_ms: time(past, "18:30"),
+            end_ms: time(past, "19:30"),
+            day: past.into(),
+            status: "RUNNING".into(),
+            instance_id: "INST-1".into(),
+            title: None,
+        };
+        db.record_applications(account, "work", &[rec.clone()], &Default::default()).unwrap();
+        db.record_applications(other, "work", &[rec], &Default::default()).unwrap();
+        db.save_submissions(
+            &[records::Reservation {
+                account: account.into(),
+                process: "work".into(),
+                start: time(today, "20:00"),
+                end: time(today, "21:00"),
+                initiated: time(today, "20:00"),
+                instance: None,
+            }],
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            st.cache_summary(),
+            Some(records::CacheSummary {
+                statistics_days: 1,
+                overtime_records: 1,
+                has_overtime_preview: true,
+            })
+        );
+
+        let removed_stats = st.clear_statistics_cache().unwrap();
+        assert_eq!(removed_stats, 1);
+        let remaining: Vec<String> = db
+            .snapshots(account, past, future)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.day)
+            .collect();
+        assert_eq!(remaining, vec![today.to_string(), future.to_string()]);
+        assert_eq!(db.snapshots(other, past, past).unwrap().len(), 1);
+
+        let removed_ot = st.clear_overtime_cache().unwrap();
+        assert_eq!(removed_ot, 2);
+        assert_eq!(
+            st.cache_summary(),
+            Some(records::CacheSummary {
+                statistics_days: 0,
+                overtime_records: 0,
+                has_overtime_preview: false,
+            })
+        );
+        // Ledger must remain intact!
+        let (_, ledger_rows) = db.submissions().unwrap().unwrap();
+        assert_eq!(ledger_rows.len(), 1);
+        assert_eq!(ledger_rows[0].account, account);
+        // Other account cache must remain intact!
+        assert_eq!(
+            db.cache_summary(other, today).unwrap(),
+            records::CacheSummary {
+                statistics_days: 1,
+                overtime_records: 1,
+                has_overtime_preview: true,
+            }
+        );
+
+        // WeekStartDay persists across reloads.
+        st.set_week_start_day(crate::state::WeekStartDay::Sunday);
+        drop(st);
+        let reloaded = AppState::load(Some(path), false);
+        assert_eq!(reloaded.week_start_day(), crate::state::WeekStartDay::Sunday);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rebind_same_account_recovers_from_auth_expiry() {
+        let dir = std::env::temp_dir().join(format!("dingtick-rebind-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("state.json");
+        let mut st = AppState::load(Some(path), false);
+        let acc = crate::core::model::Account::parse("corp:me", Some("测试"), Some("我")).unwrap();
+        st.bind_account(acc.clone());
+        let gen1 = st.generation;
+
+        // Same account without auth expiry stays a no-op.
+        st.bind_account_with_options(acc.clone(), false);
+        assert_eq!(st.generation, gen1);
+
+        // Same account after auth expiry must clear errors, bump generation, and re-arm check.
+        st.issue = Some(DingTalkError::Authentication);
+        st.punch_issue = Some(DingTalkError::Authentication);
+        assert!(st.needs_reconnect());
+        st.bind_account_with_options(acc, false);
+        assert_eq!(st.generation, gen1 + 1);
+        assert!(!st.needs_reconnect());
+        assert_eq!(st.issue, None);
+        assert_eq!(st.punch_issue, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn overtime_preview_treats_empty_process_code_as_saved_template() {
+        let dir = std::env::temp_dir().join(format!("dingtick-ot-empty-{}", uuid::Uuid::new_v4()));
+        let db = records::RecordsDatabase::new(dir.join("records.sqlite3"));
+        let rule = OvertimeRule::fallback();
+        let template = OvertimeTemplate {
+            process_code: "work".into(),
+            name: "工作日加班".into(),
+            source: overtime::OvertimeTemplateSource::Attendance,
+            submit_url: None,
+        };
+        let work_rec = overtime::AppliedOvertimeRecord {
+            day: "2026-06-10".into(),
+            start_ms: clock::date_on_day("18:00", "2026-06-10").unwrap(),
+            end_ms: clock::date_on_day("20:00", "2026-06-10").unwrap(),
+            instance_id: "w1".into(),
+            status: "RUNNING".into(),
+            title: None,
+        };
+        let rest_rec = overtime::AppliedOvertimeRecord {
+            instance_id: "r1".into(),
+            ..work_rec.clone()
+        };
+        db.save_overtime_preview("org:me", &rule, Some(&template)).unwrap();
+        db.record_applications("org:me", "work", &[work_rec.clone()], &Default::default()).unwrap();
+        db.record_applications("org:me", "rest", &[rest_rec], &Default::default()).unwrap();
+
+        let preview = db.overtime_preview("org:me", "2026-06", Some("")).unwrap();
+        assert_eq!(preview.template_name.as_deref(), Some("工作日加班"));
+        assert_eq!(preview.records, vec![work_rec]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

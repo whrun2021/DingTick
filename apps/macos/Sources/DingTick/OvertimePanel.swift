@@ -21,6 +21,7 @@ struct OvertimePanel: View {
     @State private var selectedProcessCode = ""
     @State private var schema: OvertimeFormSchema?
     @State private var statsDays: [StatisticsDay] = []
+    @State private var cachedPreview: RecordsDatabase.OvertimePreview?
     @State private var appliedByDay: [String: AppliedOvertimeRecord] = [:]
     @State private var history = OvertimeHistory()
     @State private var checkedMonth = ""
@@ -45,7 +46,7 @@ struct OvertimePanel: View {
     @State private var draftResetToken = 0
     @State private var reasonFocused = false
     @State private var reasonFocusRequestToken = 0
-    private var isComposingText: Bool { !composingFields.isEmpty }
+    private var isComposingTime: Bool { composingFields.contains("start") || composingFields.contains("end") }
     private var draftMonth: String { draft.day.isEmpty ? currentMonthKey : String(draft.day.prefix(7)) }
     private var pending: [AppliedOvertimeRecord] {
         history.records.filter {
@@ -76,6 +77,9 @@ struct OvertimePanel: View {
     @State private var selectedCandidateDay: String?
     @State private var draft = OvertimeDraft(day: "", startText: "", endText: "", reason: "")
     @State private var forecast: OvertimeForecast?
+    @State private var forecastKey: String?
+    @State private var forecastCache: [String: OvertimeForecast] = [:]
+    @State private var forecastRetryToken = 0
     @State private var forecasting = false
     @State private var forecastError: String?
     @State private var submission = OvertimeSubmissionStateMachine()
@@ -111,15 +115,28 @@ struct OvertimePanel: View {
         templates.first { $0.processCode == selectedProcessCode }
     }
 
+    // Cached approvals annotate the list only. They never become a verified history or a submission context.
+    private var previewRecords: [AppliedOvertimeRecord] {
+        guard loading || (history.warning != nil && draftMonth == currentMonthKey) else { return [] }
+        return cachedPreview?.records ?? []
+    }
+
+    private var showingCache: Bool {
+        statsDays.contains { $0.cached && $0.day.hasPrefix(currentMonthKey) && ($0.start != nil || $0.end != nil) }
+            || !previewRecords.isEmpty || (selectedTemplate == nil && cachedPreview?.templateName != nil)
+    }
+
     private var candidates: [OvertimeCandidate] {
         let monthDays = statsDays.filter { $0.day.hasPrefix(currentMonthKey) }
         let liveSnapshot = isCurrentMonth && model.snapshot?.accountID == account.id ? model.snapshot : nil
+        var displayRecords = appliedByDay
+        for record in previewRecords where displayRecords[record.day] == nil { displayRecords[record.day] = record }
         return OvertimeCalculator.candidates(
             days: monthDays,
             todaySnapshot: liveSnapshot,
             now: candidatesAsOf,
             rule: rule,
-            appliedByDay: appliedByDay
+            appliedByDay: displayRecords
         )
     }
 
@@ -137,6 +154,33 @@ struct OvertimePanel: View {
     private var currentBreakdown: OvertimeDurationBreakdown? {
         guard let interval = draft.parsedInterval else { return nil }
         return OvertimeCalculator.calculate(start: interval.start, end: interval.end, rule: activeRule)
+    }
+
+    private var desiredForecastKey: String? {
+        guard !submitted, !loading, checkedMonth == draftMonth, !deptID.isEmpty, deptID != "-1",
+              let schema, schema.supportLevel.isFull, schema.processCode == selectedProcessCode,
+              let breakdown = currentBreakdown, breakdown.meetsThreshold, breakdown.roundedHours > 0,
+              history.conflict(draft) == nil
+        else { return nil }
+        return OvertimeSerializer.forecastKey(
+            accountID: account.id, deptID: deptID, draft: draft, schema: schema
+        )
+    }
+
+    private var forecastMatchesCurrent: Bool {
+        desiredForecastKey != nil && forecastKey == desiredForecastKey
+    }
+
+    private var activeForecast: OvertimeForecast? {
+        forecastMatchesCurrent ? forecast : nil
+    }
+
+    private var activeForecastError: String? {
+        forecastMatchesCurrent ? forecastError : nil
+    }
+
+    private var forecastTaskID: String {
+        "\(desiredForecastKey ?? "")|\(forecastRetryToken)|\(isComposingTime)"
     }
 
     private var disabledReason: String? {
@@ -157,9 +201,9 @@ struct OvertimePanel: View {
         do {
             _ = try OvertimeSerializer.serializeFormValues(draft: draft, schema: schema, forForecast: false)
         } catch let error as OvertimeValidationError { return error.message } catch { return "表单无效" }
-        if forecastError != nil || forecast?.success == false { return "预演失败，请刷新或在钉钉中打开" }
-        guard let forecast, !forecasting else { return "审批流预演中" }
-        if forecast.hasRequiredSelfSelect { return "需自选审批人，请在钉钉中打开" }
+        if activeForecastError != nil || activeForecast?.success == false { return "预演失败，请刷新或在钉钉中打开" }
+        guard let activeForecast, !forecasting else { return "审批流预演中" }
+        if activeForecast.hasRequiredSelfSelect { return "需自选审批人，请在钉钉中打开" }
         return nil
     }
 
@@ -253,7 +297,7 @@ struct OvertimePanel: View {
             guard !loading, checkedMonth != draftMonth else { return }
             await refreshHistory()
         }
-        .task(id: "\(previewRevision)-\(isComposingText)") { await runForecastDebounced() }
+        .task(id: forecastTaskID) { await runForecastDebounced() }
         .onAppear { model.approveOvertimeWindowClose = { !confirming && mayDiscard() } }
         .onDisappear { model.approveOvertimeWindowClose = nil }
         .onChange(of: model.snapshot) {
@@ -265,13 +309,15 @@ struct OvertimePanel: View {
                 let updated = OvertimeCalculator.formatDateTime(confirmedEnd)
                 if initialDraft.endText == draft.endText { initialDraft.endText = updated }
                 draft.endText = updated
-                invalidate()
+                invalidateSubmissionState()
+                syncForecastFromCacheIfAvailable()
             }
             self.selectedEstimateEnd = nil
         }
         .onChange(of: todayDay) {
             guard !submitted, !model.overtimeSubmitting else { return }
-            invalidate()
+            invalidateSubmissionState()
+            resetForecast(clearCache: true)
             checkedMonth = ""
             verifyRevision += 1
         }
@@ -306,8 +352,10 @@ struct OvertimePanel: View {
             if loading {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text("读取中…").font(.caption).foregroundStyle(.secondary)
+                    Text(showingCache ? "已显示缓存，正在更新…" : "读取中…").font(.caption).foregroundStyle(.secondary)
                 }
+            } else if showingCache {
+                Text("部分数据来自本地缓存").font(.caption).foregroundStyle(.secondary)
             }
             Button {
                 resetContext(target: selectedCandidateDay)
@@ -431,6 +479,8 @@ struct OvertimePanel: View {
 
     private func candidateRow(_ candidate: OvertimeCandidate) -> some View {
         let isSelected = candidate.day == selectedCandidateDay
+        let isCached = statsDays.contains { $0.day == candidate.day && $0.cached }
+        let records = appliedByDay[candidate.day] == nil ? previewRecords : history.records
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         let statusLabel = badge(candidate)
         let statusTint: Color = switch statusLabel {
@@ -464,7 +514,7 @@ struct OvertimePanel: View {
                             Capsule().strokeBorder(isSelected ? Color.white.opacity(0.28) : statusTint.opacity(0.28), lineWidth: 0.5)
                         }
                 }
-                ForEach(history.records.filter { $0.day == candidate.day }, id: \.start) { item in
+                ForEach(Array(records.filter { $0.day == candidate.day }.enumerated()), id: \.offset) { _, item in
                     Text(
                         "审批时段 · \(WorkClock.time(item.start)) – \(WorkClock.day(item.end) == item.day ? WorkClock.time(item.end) : OvertimeCalculator.formatDateTime(item.end))"
                     )
@@ -476,6 +526,7 @@ struct OvertimePanel: View {
                     Text("\(WorkClock.time(candidate.start))–\(WorkClock.time(candidate.end))")
                         .font(.system(size: 11.5))
                         .monospacedDigit()
+                    if isCached { Text("缓存").font(.caption2) }
                     if candidate.isOvernight {
                         Text("次日")
                             .font(.system(size: 9.5, weight: .semibold))
@@ -549,7 +600,10 @@ struct OvertimePanel: View {
     }
 
     private func badge(_ candidate: OvertimeCandidate) -> String {
-        switch candidate.appliedRecord?.status {
+        if appliedByDay[candidate.day] == nil, let record = candidate.appliedRecord {
+            return ["PENDING", "SENDING"].contains(record.status) ? "待核实" : "本地有申请"
+        }
+        return switch candidate.appliedRecord?.status {
         case "SUBMITTED": "已提交"
         case "SENDING", "PENDING": "核验未知"
         case nil: history.warning != nil || checkedMonth != currentMonthKey ? "核验未知" : "未申请"
@@ -600,7 +654,7 @@ struct OvertimePanel: View {
             VStack(alignment: .leading, spacing: 12) {
                 templateCard
 
-                if let dedupWarning {
+                if !loading, let dedupWarning {
                     banner(icon: "exclamationmark.triangle.fill", color: palette.warning, text: dedupWarning)
                 }
 
@@ -642,7 +696,8 @@ struct OvertimePanel: View {
                     }
                 }
                 if templates.count <= 1 {
-                    Text(selectedTemplate?.name ?? (loading ? "正在发现加班审批模板…" : "未找到加班审批模板"))
+                    Text(selectedTemplate?.name ?? cachedPreview?.templateName.map { $0 + "（缓存）" }
+                        ?? (loading ? "正在发现加班审批模板…" : "未找到加班审批模板"))
                         .font(.system(size: 13.5, weight: .semibold))
                 }
             }
@@ -718,7 +773,8 @@ struct OvertimePanel: View {
                         guard updateStart(OvertimeCalculator.formatDateTime(resolved.start)) else { return }
                         draft.endText = OvertimeCalculator.formatDateTime(resolved.end)
                         selectedEstimateEnd = resolved.isLiveOngoing ? resolved.end : nil
-                        invalidate()
+                        invalidateSubmissionState()
+                        syncForecastFromCacheIfAvailable()
                         validationMessage = nil
                     }
                     .buttonStyle(TactileActionButtonStyle(variant: .tinted(palette.brandPrimary), compact: true))
@@ -737,7 +793,8 @@ struct OvertimePanel: View {
                                 get: { draft.startText },
                                 set: {
                                     guard updateStart($0) else { return }
-                                    invalidate()
+                                    invalidateSubmissionState()
+                                    syncForecastFromCacheIfAvailable()
                                     validationMessage = nil
                                 }
                             ),
@@ -766,7 +823,8 @@ struct OvertimePanel: View {
                                 get: { draft.endText },
                                 set: {
                                     draft.endText = $0
-                                    invalidate()
+                                    invalidateSubmissionState()
+                                    syncForecastFromCacheIfAvailable()
                                     validationMessage = nil
                                 }
                             ),
@@ -931,7 +989,7 @@ struct OvertimePanel: View {
                                 get: { draft.extraTextValues[extra.label] ?? "" },
                                 set: {
                                     draft.extraTextValues[extra.label] = $0
-                                    invalidate()
+                                    invalidateSubmissionState()
                                     validationMessage = nil
                                 }
                             ),
@@ -974,7 +1032,7 @@ struct OvertimePanel: View {
                     get: { draft.reason },
                     set: {
                         draft.reason = $0
-                        invalidate()
+                        invalidateSubmissionState()
                         validationMessage = nil
                     }
                 ),
@@ -995,70 +1053,72 @@ struct OvertimePanel: View {
     }
 
     private var forecastCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let isUpdating = desiredForecastKey != nil && !forecastMatchesCurrent
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("审批流预览")
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
-                if forecasting {
+                if forecasting || isUpdating {
                     HStack(spacing: 5) {
                         ProgressView().controlSize(.small)
-                        Text("预演中…").font(.caption).foregroundStyle(.secondary)
+                        Text(forecast != nil ? "更新中…" : "预演中…")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(brandTextColor)
                     }
-                } else if let forecast {
-                    Text(forecast.success ? "预演通过" : "预演未返回完整节点")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(forecast.success ? palette.success : palette.warning)
-                }
-            }
-
-            if let forecast {
-                if forecast.hasRequiredSelfSelect {
-                    banner(
-                        icon: "person.badge.plus",
-                        color: palette.warning,
-                        text: "当前流程包含必填自选审批人，当前版本暂不支持自动选人，请点击「在钉钉打开」完成提交。"
-                    )
-                }
-                if forecast.nodes.isEmpty {
-                    Text("审批节点将按企业审批流自动路由。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(forecast.nodes) { node in
-                            let nodeTint = node.kind == .cc ? palette.teal : palette.brandPrimary
-                            let nodeText = node.kind == .cc ? palette.teal : brandTextColor
-                            HStack(spacing: 8) {
-                                Text(node.kind.label)
+                } else if let activeForecast {
+                    HStack(spacing: 6) {
+                        Text(activeForecast.success ? "预演通过" : "预演未返回完整节点")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(activeForecast.success ? palette.success : palette.warning)
+                        if activeForecast.success {
+                            Button { retryForecast() } label: {
+                                Image(systemName: "arrow.clockwise")
                                     .font(.system(size: 10.5, weight: .semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background { Capsule().fill(nodeTint.opacity(dark ? 0.18 : 0.12)) }
-                                    .overlay { Capsule().strokeBorder(nodeTint.opacity(0.28), lineWidth: 0.6) }
-                                    .foregroundStyle(nodeText)
-                                Text(node.name)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                if !node.actors.isEmpty {
-                                    Text(node.actors.joined(separator: "、"))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                } else if node.isRequiredSelfSelect {
-                                    Text("需自选（必填）")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(palette.warning)
-                                }
-                                Spacer()
                             }
+                            .buttonStyle(TactileActionButtonStyle(variant: .secondary, compact: true, iconOnly: true))
+                            .accessibilityLabel("重新预演")
+                            .help("重新预演审批流")
+                            .disabled(submission.isSubmitting)
+                        } else {
+                            Button("重试预演") { retryForecast() }
+                                .buttonStyle(TactileActionButtonStyle(variant: .tinted(palette.warning), compact: true))
+                                .disabled(submission.isSubmitting)
                         }
                     }
                 }
-            } else if let forecastError {
-                Text("审批流预演暂不可用：\(forecastError)")
+            }
+
+            if let activeForecast {
+                forecastNodesView(activeForecast)
+            } else if let activeForecastError {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("审批流预演暂不可用：\(activeForecastError)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("重试预演") { retryForecast() }
+                        .buttonStyle(TactileActionButtonStyle(variant: .tinted(palette.warning), compact: true))
+                        .disabled(submission.isSubmitting)
+                }
+            } else if desiredForecastKey != nil {
+                if let stale = forecast {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("正在按当前时段与选项刷新审批流…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        forecastNodesView(stale).opacity(0.45)
+                    }
+                } else {
+                    Text("输入完成后将自动预演审批流…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else if history.conflict(draft) != nil {
+                Text("当前时段与已有申请重叠，调整时段后将自动预演审批流。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            } else if draft.parsedInterval != nil && !loading && checkedMonth == draftMonth && !deptID.isEmpty && deptID != "-1" && schema?.supportLevel.isFull == true {
-                Text("输入完成后将自动预演审批流…")
+            } else if let breakdown = currentBreakdown, !breakdown.meetsThreshold || breakdown.roundedHours <= 0 {
+                Text("达到起算门槛且折算时长大于零后将自动预演审批流。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -1070,6 +1130,50 @@ struct OvertimePanel: View {
         .padding(13)
         .frame(maxWidth: .infinity, alignment: .leading)
         .bentoCard(cornerRadius: 15)
+    }
+
+    @ViewBuilder
+    private func forecastNodesView(_ item: OvertimeForecast) -> some View {
+        if item.hasRequiredSelfSelect {
+            banner(
+                icon: "person.badge.plus",
+                color: palette.warning,
+                text: "当前流程包含必填自选审批人，当前版本暂不支持自动选人，请点击「在钉钉打开」完成提交。"
+            )
+        }
+        if item.nodes.isEmpty {
+            Text("审批节点将按企业审批流自动路由。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(item.nodes) { node in
+                    let nodeTint = node.kind == .cc ? palette.teal : palette.brandPrimary
+                    let nodeText = node.kind == .cc ? palette.teal : brandTextColor
+                    HStack(spacing: 8) {
+                        Text(node.kind.label)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background { Capsule().fill(nodeTint.opacity(dark ? 0.18 : 0.12)) }
+                            .overlay { Capsule().strokeBorder(nodeTint.opacity(0.28), lineWidth: 0.6) }
+                            .foregroundStyle(nodeText)
+                        Text(node.name)
+                            .font(.system(size: 12.5, weight: .medium))
+                        if !node.actors.isEmpty {
+                            Text(node.actors.joined(separator: "、"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if node.isRequiredSelfSelect {
+                            Text("需自选（必填）")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.warning)
+                        }
+                        Spacer()
+                    }
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -1138,7 +1242,7 @@ struct OvertimePanel: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }.frame(maxHeight: 50)
                 Button(checkedMonth.isEmpty ? "正在核实…" : "核实历史状态") {
-                    invalidate()
+                    invalidateSubmissionState()
                     verifyRequested = true
                     checkedMonth = ""
                     verifyRevision += 1
@@ -1315,15 +1419,40 @@ struct OvertimePanel: View {
         }
     }
 
-    private func invalidate() {
+    private func invalidateSubmissionState() {
         submission.invalidateConfirmation()
-        forecast = nil
-        forecasting = false
-        forecastError = nil
         validationMessage = nil
         acknowledge = false
         copiedNotice = false
+    }
+
+    private func syncForecastFromCacheIfAvailable() {
+        guard let key = desiredForecastKey, let cached = forecastCache[key] else { return }
+        forecast = cached
+        forecastKey = key
+        forecastError = nil
+        forecasting = false
+    }
+
+    private func resetForecast(clearCache: Bool) {
+        forecast = nil
+        forecastKey = nil
+        forecastError = nil
+        forecasting = false
         previewRevision += 1
+        if clearCache {
+            forecastCache.removeAll()
+            forecastRetryToken += 1
+        }
+    }
+
+    private func retryForecast() {
+        guard let key = desiredForecastKey, !submission.isSubmitting else { return }
+        forecastCache.removeValue(forKey: key)
+        forecastKey = nil
+        forecastError = nil
+        forecasting = false
+        forecastRetryToken += 1
     }
 
     private func setComposing(_ active: Bool, field: String) {
@@ -1359,7 +1488,8 @@ struct OvertimePanel: View {
         submission = .init()
         receiptDate = nil
         submittedReceiptInterval = ""
-        invalidate()
+        invalidateSubmissionState()
+        resetForecast(clearCache: true)
         loading = true
         if let month { activeMonth = StatisticsMonth(containing: month).first }
         if let processCode { model.setSelectedOvertimeProcessCode(processCode, for: account.id) }
@@ -1370,6 +1500,7 @@ struct OvertimePanel: View {
         deptID = ""
         templates = []
         statsDays = []
+        cachedPreview = nil
         attendanceErrors = []
         history = .init()
         checkedMonth = ""
@@ -1396,7 +1527,8 @@ struct OvertimePanel: View {
             endText: OvertimeCalculator.formatDateTime(candidate.end),
             selectValues: defaults(for: candidate.day)))
         selectedEstimateEnd = candidate.isLiveOngoing ? candidate.end : nil
-        invalidate()
+        invalidateSubmissionState()
+        syncForecastFromCacheIfAvailable()
     }
 
     private func defaults(for day: String) -> [String: String] {
@@ -1410,7 +1542,8 @@ struct OvertimePanel: View {
         editedSelectFields.insert(label)
         reviewSelectFields.remove(label)
         updateSelectDefaults(from: oldRule)
-        invalidate()
+        invalidateSubmissionState()
+        syncForecastFromCacheIfAvailable()
     }
 
     private func updateSelectDefaults(from oldRule: OvertimeDurationRule) {
@@ -1447,7 +1580,8 @@ struct OvertimePanel: View {
         } else {
             draft.endText = updated
         }
-        invalidate()
+        invalidateSubmissionState()
+        syncForecastFromCacheIfAvailable()
         validationMessage = nil
     }
 
@@ -1459,7 +1593,7 @@ struct OvertimePanel: View {
         let result = submission.requestConfirmation(
             draft: draft,
             schema: schema,
-            forecast: forecast,
+            forecast: activeForecast,
             rule: activeRule, account: account, deptID: deptID, month: draftMonth,
             generation: reloadToken, history: history
         )
@@ -1474,7 +1608,8 @@ struct OvertimePanel: View {
         guard case let .awaitingConfirmation(snapshot) = submission.state, disabledReason == nil,
             model.account?.id == snapshot.accountID, snapshot.processCode == selectedProcessCode,
             snapshot.deptID == deptID, snapshot.generation == reloadToken, snapshot.month == draftMonth,
-            snapshot.history == history, snapshot.schema == schema, snapshot.forecast == forecast,
+            snapshot.history == history, snapshot.schema == schema,
+            forecastMatchesCurrent, snapshot.forecast == activeForecast,
             snapshot.history.notice(snapshot.draft) == nil || acknowledge,
             snapshot.formValuesJSON
                 == (try? OvertimeSerializer.serializeFormValues(
@@ -1493,10 +1628,7 @@ struct OvertimePanel: View {
             cleaned.reason = ""
             cleaned.extraTextValues = [:]
             installDraft(cleaned)
-            forecast = nil
-            forecasting = false
-            forecastError = nil
-            previewRevision += 1
+            resetForecast(clearCache: false)
             if let id {
                 receiptDate = Date()
                 submittedReceiptInterval = "\(snapshot.startText) – \(snapshot.endText)"
@@ -1551,8 +1683,17 @@ struct OvertimePanel: View {
 
         let service = model.overtimeService
         let cli = DingTalk()
-        let cache = model.statisticsCache
         let monthGroups = monthInfo.weeks(through: today)
+        let cache = model.statisticsCache(for: monthGroups)
+        guard !Task.isCancelled, model.account?.id == account.id else { return }
+        let persisted = model.selectedOvertimeProcessCode(for: account.id)
+        cachedPreview = try? model.database.overtimePreview(accountID: account.id, month: currentMonthKey,
+                                                           processCode: persisted)
+        rule = cachedPreview?.rule ?? .fallback
+        statsDays = cache.values.filter { $0.day.hasPrefix(currentMonthKey) }
+            .map { .fromHistory($0, today: todayDay, cached: true) }
+        candidatesAsOf = Date()
+        if showingCache { applyInitialCandidateSelection() }
 
         async let fetchedRule = service.fetchRule(for: account)
         async let fetchedDept = service.fetchDeptID(for: account)
@@ -1569,12 +1710,13 @@ struct OvertimePanel: View {
         if Set(existingForMonth.filter { !$0.cached }.map(\.day)) == expectedDays && reloadToken == 0 {
             fetchedStats = existingForMonth
         } else {
-            var collected: [String: StatisticsDay] = [:]
+            var collected = Dictionary(uniqueKeysWithValues: statsDays.map { ($0.day, $0) })
             for group in monthGroups {
                 guard !Task.isCancelled else { return }
                 do {
-                    let weekRows = try await cli.statistics(for: account, days: group, today: todayDay, cached: cache)
-                    for row in weekRows { collected[row.day] = row }
+                    let weekRows = try await cli.statisticsSnapshots(for: account, days: group, today: todayDay, cached: cache)
+                    guard !Task.isCancelled, generation == reloadToken, model.account?.id == account.id else { return }
+                    for row in model.storeStatistics(weekRows) { collected[row.day] = row }
                 } catch {
                     failures.append(
                         [group.first, group.last].compactMap { $0 }.joined(separator: " – ") + "："
@@ -1587,7 +1729,7 @@ struct OvertimePanel: View {
         let (resolvedRule, resolvedDept, templatesResult) = await (fetchedRule, fetchedDept, fetchedTemplates)
         guard !Task.isCancelled else { return }
 
-        guard generation == reloadToken else { return }
+        guard generation == reloadToken, model.account?.id == account.id else { return }
         attendanceErrors = failures
         rule = resolvedRule
         deptID = resolvedDept
@@ -1596,24 +1738,30 @@ struct OvertimePanel: View {
         switch templatesResult {
         case let .success(found):
             templates = found
-            let persisted = model.selectedOvertimeProcessCode(for: account.id)
             if let persisted, found.contains(where: { $0.processCode == persisted }) {
                 selectedProcessCode = persisted
             } else if let first = found.first {
                 selectedProcessCode = first.processCode
             } else {
+                cachedPreview = nil
                 loadError = "未发现可用的加班审批模板，请确认钉钉 OA 权限或模板名称。"
             }
         case let .failure(error):
             templates = []
+            if resolvedRule.source == .default { rule = cachedPreview?.rule ?? .fallback }
             loadError = (error as? DingTalkError)?.message ?? "发现加班审批模板失败。"
         }
 
+        try? model.database.saveOvertimePreview(accountID: account.id, rule: resolvedRule, template: selectedTemplate)
+        if let selectedTemplate {
+            cachedPreview = try? model.database.overtimePreview(accountID: account.id, month: currentMonthKey,
+                                                               processCode: selectedTemplate.processCode)
+        }
         await loadTemplateDetails(generation: generation)
         guard !Task.isCancelled, generation == reloadToken else { return }
         candidatesAsOf = Date()
         loading = false
-        previewRevision += 1
+        syncForecastFromCacheIfAvailable()
     }
 
     private func loadTemplateDetails(generation: Int) async {
@@ -1657,6 +1805,10 @@ struct OvertimePanel: View {
     }
 
     private func install(_ result: OvertimeHistory, month: String) {
+        if month == currentMonthKey {
+            cachedPreview = result.warning == nil ? nil : try? model.database.overtimePreview(
+                accountID: account.id, month: month, processCode: selectedProcessCode)
+        }
         checkedMonth = month
         history = result
         appliedByDay = Dictionary(result.records.map { ($0.day, $0) }, uniquingKeysWith: { first, _ in first })
@@ -1677,7 +1829,10 @@ struct OvertimePanel: View {
             monthEndISO: WorkClock.day(month.dates.last ?? date) + "T23:59:59+08:00", verifyPending: verify)
         guard !Task.isCancelled, generation == reloadToken, draftMonth == key else { return }
         install(result, month: key)
-        if !submitted { invalidate() }
+        if !submitted {
+            invalidateSubmissionState()
+            syncForecastFromCacheIfAvailable()
+        }
         if verify {
             validationMessage = pending.isEmpty
                 ? "历史已更新，请核对时段"
@@ -1686,6 +1841,9 @@ struct OvertimePanel: View {
     }
 
     private func applyInitialCandidateSelection() {
+        // Refresh schema defaults and corrected times even when the preview picked the same day.
+        selectedCandidateDay = nil
+        validationMessage = nil
         let list = candidates
         if let preferredDay {
             if let match = list.first(where: { $0.day == preferredDay }) { selectCandidate(match); return }
@@ -1711,29 +1869,45 @@ struct OvertimePanel: View {
     }
 
     private func runForecastDebounced() async {
-        guard !isComposingText, forecast == nil, forecastError == nil,
-            !submitted, !loading, checkedMonth == draftMonth, !deptID.isEmpty, deptID != "-1",
-            let template = selectedTemplate, let schema, schema.supportLevel.isFull, draft.parsedInterval != nil
-        else { return }
-        let revision = previewRevision
+        guard !isComposingTime, let key = desiredForecastKey, let template = selectedTemplate, let schema else {
+            forecasting = false
+            return
+        }
+        if forecastKey == key && (forecast != nil || forecastError != nil) { return }
+        if let cached = forecastCache[key] {
+            forecast = cached
+            forecastKey = key
+            forecastError = nil
+            forecasting = false
+            return
+        }
+        previewRevision += 1
+        let reqID = previewRevision
         do {
             try await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled, revision == previewRevision, !isComposingText else { return }
+            guard !Task.isCancelled, reqID == previewRevision, desiredForecastKey == key, !isComposingTime else { return }
             forecasting = true
             defer {
-                if revision == previewRevision {
+                if reqID == previewRevision {
                     forecasting = false
                 }
             }
             let result = try await model.overtimeService.forecastProcess(
                 for: account, processCode: template.processCode,
                 deptID: deptID, draft: draft, schema: schema)
-            guard !Task.isCancelled, revision == previewRevision else { return }
+            guard !Task.isCancelled, reqID == previewRevision, desiredForecastKey == key else { return }
+            if result.success {
+                forecastCache[key] = result
+            }
             forecast = result
+            forecastKey = key
+            forecastError = nil
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled, revision == previewRevision else { return }
+            guard !Task.isCancelled, reqID == previewRevision, desiredForecastKey == key else { return }
+            forecast = nil
+            forecastKey = key
             forecastError = (error as? DingTalkError)?.message ?? "审批流预演失败"
         }
     }
@@ -1944,12 +2118,15 @@ private struct AppKitTextEditor: NSViewRepresentable {
         }
         if resetToken != context.coordinator.lastResetToken {
             context.coordinator.lastResetToken = resetToken
+            context.coordinator.isResetting = true
+            defer { context.coordinator.isResetting = false }
             if textView.hasMarkedText() {
                 textView.unmarkText()
             }
             if textView.string != text {
                 textView.string = text
             }
+            textView.undoManager?.removeAllActions()
             context.coordinator.lastCommittedText = text
             context.coordinator.lastComposing = false
             return
@@ -1981,6 +2158,7 @@ private struct AppKitTextEditor: NSViewRepresentable {
         var lastFocusRequestToken: Int
         var lastComposing = false
         var isUpdatingFromAppKit = false
+        var isResetting = false
 
         init(_ parent: AppKitTextEditor) {
             self.parent = parent
@@ -1996,6 +2174,7 @@ private struct AppKitTextEditor: NSViewRepresentable {
         }
 
         func syncIfUnmarked(_ textView: NSTextView, forceEndComposing: Bool = false) {
+            guard !isResetting else { return }
             let composing = forceEndComposing ? false : textView.hasMarkedText()
             reportComposing(composing)
             guard !composing else { return }
@@ -2120,6 +2299,8 @@ private struct AppKitTextField: NSViewRepresentable {
 
         if resetToken != context.coordinator.lastResetToken {
             context.coordinator.lastResetToken = resetToken
+            context.coordinator.isResetting = true
+            defer { context.coordinator.isResetting = false }
             if hasMarked {
                 editor?.unmarkText()
             }
@@ -2129,6 +2310,7 @@ private struct AppKitTextField: NSViewRepresentable {
             if field.stringValue != text {
                 field.stringValue = text
             }
+            editor?.undoManager?.removeAllActions()
             context.coordinator.lastCommittedText = text
             context.coordinator.lastComposing = false
             return
@@ -2149,6 +2331,7 @@ private struct AppKitTextField: NSViewRepresentable {
         var lastResetToken: Int
         var lastComposing = false
         var isUpdatingFromAppKit = false
+        var isResetting = false
 
         init(_ parent: AppKitTextField) {
             self.parent = parent
@@ -2163,6 +2346,7 @@ private struct AppKitTextField: NSViewRepresentable {
         }
 
         private func syncIfUnmarked(_ field: NSTextField, forceEndComposing: Bool = false) {
+            guard !isResetting else { return }
             let hasMarked = forceEndComposing ? false : ((field.currentEditor() as? NSTextView)?.hasMarkedText() ?? false)
             reportComposing(hasMarked)
             guard !hasMarked else { return }

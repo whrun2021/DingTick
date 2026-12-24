@@ -844,17 +844,24 @@ struct HeaderSkinMenu: View {
             }
             .pickerStyle(.inline)
         } label: {
-            Image(systemName: selectedSkin.symbolName)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(selectedSkin == .standard ? AnyShapeStyle(.secondary) : AnyShapeStyle(palette.swatchAccent))
-                .frame(width: 26, height: 24)
-                .background {
-                    shape.fill(palette.buttonSecondaryFill(hovered: hovered))
-                }
-                .overlay {
-                    shape.strokeBorder(palette.buttonSecondaryBorder, lineWidth: 0.75)
-                }
-                .contentShape(shape)
+            HStack(spacing: 4) {
+                Image(systemName: selectedSkin.symbolName)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(selectedSkin == .standard ? AnyShapeStyle(.secondary) : AnyShapeStyle(palette.swatchAccent))
+                Text(selectedSkin.displayName)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 7.5)
+            .frame(height: 24)
+            .background {
+                shape.fill(palette.buttonSecondaryFill(hovered: hovered))
+            }
+            .overlay {
+                shape.strokeBorder(palette.buttonSecondaryBorder, lineWidth: 0.75)
+            }
+            .contentShape(shape)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
@@ -870,13 +877,14 @@ struct HeaderSkinMenu: View {
 struct SkinPickerCard: View {
     let selectedSkin: AppSkin
     let onSelect: (AppSkin) -> Void
+    var embedded: Bool = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let content = VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text("主题皮肤")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.primary)
 
                 Spacer()
 
@@ -897,9 +905,15 @@ struct SkinPickerCard: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .bentoCard(cornerRadius: 15)
+
+        if embedded {
+            content
+        } else {
+            content
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .bentoCard(cornerRadius: 15)
+        }
     }
 }
 

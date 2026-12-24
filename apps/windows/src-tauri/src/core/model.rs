@@ -221,6 +221,10 @@ pub struct Snapshot {
     pub breaks_checked_at_ms: Option<i64>,
     pub punches: BTreeMap<Punch, i64>,
     pub punches_checked_at_ms: Option<i64>,
+    #[serde(default)]
+    pub statistics_flags: Option<Vec<String>>,
+    #[serde(default)]
+    pub statistics_planned_end_ms: Option<i64>,
     pub manual_end_ms: Option<i64>,
     pub sent: BTreeSet<Punch>,
     #[serde(default)]
@@ -238,6 +242,8 @@ impl Snapshot {
             breaks_checked_at_ms: None,
             punches: BTreeMap::new(),
             punches_checked_at_ms: None,
+            statistics_flags: None,
+            statistics_planned_end_ms: None,
             manual_end_ms: None,
             sent: BTreeSet::new(),
             dismissed_overlays: BTreeSet::new(),
@@ -302,6 +308,20 @@ impl Snapshot {
             && !self.punches.contains_key(&Punch::End)
             && now_ms >= shift.start_ms - lead_ms
             && now_ms < target.time_ms
+    }
+
+    pub fn can_remind_offline(
+        &self,
+        now_ms: i64,
+        schedule_error: Option<DingTalkError>,
+        punch_error: Option<DingTalkError>,
+    ) -> bool {
+        let errors = [schedule_error, punch_error];
+        errors.iter().any(Option::is_some)
+            && errors.iter().flatten().all(|e| matches!(e, DingTalkError::Offline | DingTalkError::Timeout))
+            && self.schedule_checked_at_ms.is_some_and(|ts| ts <= now_ms)
+            && self.day == clock::day(now_ms)
+            && self.shift().is_some_and(|shift| self.day == clock::day(shift.start_ms))
     }
 
     pub fn overlay(
@@ -480,10 +500,7 @@ impl StartCheckState {
 
     pub fn request_window_entry_check(&mut self, lead_minutes: i64) {
         self.handled_window_lead_minutes = Some(clamp_start_reminder_lead_minutes(lead_minutes));
-        self.alert_active = false;
-        self.check_pending = true;
-        self.remaining_quick_retries = Self::MAX_QUICK_RETRIES;
-        self.next_quick_retry_ms = None;
+        self.request_check();
     }
 
     pub fn handle_lead_minutes_changed(
@@ -549,11 +566,14 @@ impl StartCheckState {
             Schedule::Pending => !punches_only && schedule_error.is_none() && punches_verified,
         };
 
-        if conclusive {
-            self.alert_active = needs_reminder;
-            if needs_reminder {
-                self.handled_window_lead_minutes = Some(clamped);
-            }
+        // A dated shift is enough for a local reminder. Keep sync verification separate.
+        let offline = snapshot.can_remind_offline(now_ms, schedule_error, punch_error);
+        self.alert_active = needs_reminder && (conclusive || offline);
+        if self.alert_active {
+            self.handled_window_lead_minutes = Some(clamped);
+        }
+        // Before the window, release the check so a retry delay cannot block entry.
+        if conclusive || (offline && !needs_reminder) {
             self.check_pending = false;
             self.remaining_quick_retries = 0;
             self.next_quick_retry_ms = None;

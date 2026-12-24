@@ -6,15 +6,20 @@ import DingTickCore
 
 @Observable
 final class AppModel {
-    let overtimeService = OvertimeService(ledgerURL: URL.applicationSupportDirectory
-        .appending(path: "com.dingtick.macos/overtime-submissions.json"))
+    let database: RecordsDatabase
+    let overtimeService: OvertimeService
+    let approvalService = ApprovalService()
+    private(set) var databaseIssue: String?
     var approveOvertimeWindowClose: (() -> Bool)?
     var overtimeSubmitting = false
     var installingUpdate = false
+    var updaterReadyToRelaunch = false
     private static let accountKey = "boundAccount"
     private static let daysKey = "attendanceDays"
+    private static let pendingDaysKey = "pendingAttendanceDays"
     private static let skinKey = "selectedSkin"
     private static let startReminderLeadMinutesKey = "startReminderLeadMinutes"
+    private static let weekStartDayKey = "weekStartDay"
     private static let overtimeTemplatesKey = "selectedOvertimeProcessCodes"
     private static let legacySuiteName = "com.workterminal.macos"
     private static let legacyMigrationKey = "migratedFromWorkTerminal"
@@ -24,6 +29,7 @@ final class AppModel {
     private(set) var account: Account?
     private(set) var snapshot: Snapshot?
     private(set) var accounts: [Account]?
+    private(set) var showPopoverAccountPicker = false
     private(set) var now: Date
     private(set) var todayStart: Date
     private(set) var syncing = false
@@ -38,9 +44,13 @@ final class AppModel {
     private(set) var loginMessage: String?
     private(set) var skin: AppSkin
     private(set) var startReminderLeadMinutes: Int
+    private(set) var weekStartDay: WeekStartDay
+    private(set) var cacheRevision = 0
+    private(set) var overtimeCacheRevision = 0
 
     private var lastAttempt: Date?
     private var lastPunchAttempt: Date?
+    private var lastSchedulePrefetch: Date?
     private var lastPermissionCheck = Date.distantPast
     private var retryNotificationAfter = Date.distantPast
     private(set) var syncHealth = SyncHealth()
@@ -53,11 +63,17 @@ final class AppModel {
     private var systemInactive = false
 
     init() {
+        let directory = URL.applicationSupportDirectory.appending(path: "com.dingtick.macos")
+        let database = RecordsDatabase(url: directory.appending(path: "records.sqlite3"))
+        self.database = database
+        overtimeService = OvertimeService(ledgerURL: directory.appending(path: "overtime-submissions.json"),
+                                          database: database)
         let initialNow = Date()
         now = initialNow
         todayStart = WorkClock.calendar.startOfDay(for: initialNow)
         Self.migrateLegacyDefaultsIfNeeded(into: defaults)
         skin = AppSkin.resolve(defaults.string(forKey: Self.skinKey))
+        weekStartDay = WeekStartDay.resolve(defaults.string(forKey: Self.weekStartDayKey))
         if defaults.object(forKey: Self.startReminderLeadMinutesKey) != nil {
             startReminderLeadMinutes = Snapshot.clampedStartReminderLeadMinutes(
                 defaults.integer(forKey: Self.startReminderLeadMinutesKey)
@@ -68,6 +84,10 @@ final class AppModel {
         if let data = defaults.data(forKey: Self.accountKey) {
             account = try? JSONDecoder().decode(Account.self, from: data)
         }
+        do {
+            try database.save(savedDays(Self.daysKey), importing: true)
+        } catch { databaseIssue = "旧考勤记录导入失败，已保留本地缓存。" }
+        if defaults.data(forKey: Self.pendingDaysKey) != nil { persist([]) }
         loadDay()
     }
 
@@ -88,13 +108,17 @@ final class AppModel {
     var overlay: AttendanceOverlay? {
         snapshot?.overlay(
             at: now,
-            startAlertActive: startCheck.isAlertActive,
+            startAlertActive: startCheck.isAlertActive || (startCheck.isCheckPending && canRemindOffline),
             leadMinutes: startReminderLeadMinutes
         )
     }
 
     var needsReconnect: Bool {
         issue == .authentication || punchIssue == .authentication || breakIssue == .authentication
+    }
+
+    var canRemindOffline: Bool {
+        snapshot?.canRemindOffline(at: now, scheduleError: issue, punchError: punchIssue) == true
     }
 
     var canSetManualEnd: Bool {
@@ -120,9 +144,10 @@ final class AppModel {
         let crossedDay = updateClock()
         if now.timeIntervalSince(lastPermissionCheck) >= 30 { refreshSystemSettings() }
         if crossedDay { refresh() }
-        guard account != nil, !syncing, !connecting else { return }
+        guard account != nil, !connecting else { return }
         if !needsReconnect, issue != .missingCLI, punchIssue != .missingCLI {
-            if !systemInactive,
+            // A retry already in flight must not delay an offline window entry.
+            if !systemInactive, !syncing || canRemindOffline,
                startCheck.shouldRequestWindowEntryCheck(
                    snapshot: snapshot,
                    now: now,
@@ -130,7 +155,11 @@ final class AppModel {
                )
             {
                 startCheck.requestWindowEntryCheck(leadMinutes: startReminderLeadMinutes)
-                refresh()
+                if !syncing { refresh() }
+                return
+            }
+            if syncing {
+                sendDueNotifications()
                 return
             }
             if startCheck.needsQuickRetry(at: now) {
@@ -141,7 +170,8 @@ final class AppModel {
                 refresh()
                 return
             }
-            if overlay != nil, now.timeIntervalSince(lastPunchAttempt ?? .distantPast) >= 15 {
+            let punchInterval = max(15, syncHealth.retryDelay ?? 0)
+            if overlay != nil, now.timeIntervalSince(lastPunchAttempt ?? .distantPast) >= punchInterval {
                 refresh(punchesOnly: true)
                 return
             }
@@ -214,10 +244,12 @@ final class AppModel {
                 snapshot = current
                 persist(current)
                 if !requestedAgain {
+                    prefetchSchedules(using: cli, account: account)
                     refreshBreaks(using: cli, account: account, snapshot: current, force: recheckBreaks)
                 }
             }
             if !punchesOnly { lastAttempt = now }
+            lastPunchAttempt = now
             syncHealth.record(schedule: current.schedule, scheduleError: issue,
                               punchError: punchIssue, punchesOnly: punchesOnly)
             if requestedAgain {
@@ -249,6 +281,19 @@ final class AppModel {
             current.punchesCheckedAt = now
             snapshot = current
             persist(current)
+        }
+    }
+
+    private func prefetchSchedules(using cli: DingTalk, account: Account) {
+        if let lastSchedulePrefetch, now.timeIntervalSince(lastSchedulePrefetch) < 3600 { return }
+        let checkedAt = now
+        let generation = generation
+        lastSchedulePrefetch = checkedAt
+        Task {
+            guard let upcoming = try? await cli.upcomingSchedules(for: account, after: checkedAt),
+                  !upcoming.isEmpty, self.generation == generation,
+                  WorkClock.day(Date()) == WorkClock.day(checkedAt) else { return }
+            persist(upcoming)
         }
     }
 
@@ -284,9 +329,10 @@ final class AppModel {
         breakIssue = nil
     }
 
-    func discoverAccounts(signIn: Bool) {
-        guard !connecting, !syncing else { return }
-        accounts = nil
+    func discoverAccounts(signIn: Bool, forPopover: Bool = false) {
+        guard !connecting, !(signIn && syncing) else { return }
+        if signIn { accounts = nil }
+        showPopoverAccountPicker = forPopover
         connectionMessage = nil
         connecting = true
         Task {
@@ -296,29 +342,46 @@ final class AppModel {
                 if signIn { try await cli.login() }
                 let available = try await cli.accounts()
                 accounts = available
-                if available.isEmpty { connectionMessage = "请先在浏览器完成钉钉扫码和组织授权。" }
+                if available.isEmpty {
+                    showPopoverAccountPicker = false
+                    connectionMessage = "请先在浏览器完成钉钉扫码和组织授权。"
+                } else if signIn, let current = self.account, needsReconnect,
+                          available.contains(where: { $0.id == current.id }) {
+                    bind(current, clearDiscovered: forPopover)
+                }
             } catch {
+                showPopoverAccountPicker = false
                 connectionMessage = (error as? DingTalkError)?.message ?? DingTalkError.commandFailed.message
             }
         }
     }
 
-    func bind(_ account: Account) {
+    func bind(_ account: Account, clearDiscovered: Bool = true) {
+        showPopoverAccountPicker = false
+        if self.account == account && !needsReconnect {
+            if clearDiscovered { accounts = nil }
+            return
+        }
         generation += 1
         self.account = account
         defaults.set(try? JSONEncoder().encode(account), forKey: Self.accountKey)
-        accounts = nil
+        if clearDiscovered { accounts = nil }
+        connectionMessage = nil
+        issue = nil
+        punchIssue = nil
+        breakIssue = nil
         syncing = false
         syncAgain = false
         recheckQueued = false
         loadDay()
         startCheck.requestCheck()
-        refresh()
+        refresh(recheckBreaks: true)
         if notifications == .notDetermined { requestNotifications() }
     }
 
     func hideAccounts() {
         accounts = nil
+        showPopoverAccountPicker = false
         connectionMessage = nil
     }
 
@@ -397,6 +460,63 @@ final class AppModel {
         defaults.set(newSkin.rawValue, forKey: Self.skinKey)
     }
 
+    func setWeekStartDay(_ newDay: WeekStartDay) {
+        guard weekStartDay != newDay else { return }
+        weekStartDay = newDay
+        defaults.set(newDay.rawValue, forKey: Self.weekStartDayKey)
+    }
+
+    func cacheSummary() -> RecordsDatabase.CacheSummary? {
+        guard let account else { return nil }
+        let today = WorkClock.day(now)
+        let dbSummary = try? database.cacheSummary(accountID: account.id, beforeDay: today)
+        let fallbackDays = Set(
+            (savedDays(Self.daysKey) + savedDays(Self.pendingDaysKey))
+                .filter { $0.accountID == account.id && $0.day < today }
+                .map(\.day)
+        )
+        if let dbSummary {
+            return RecordsDatabase.CacheSummary(
+                statisticsDays: max(dbSummary.statisticsDays, fallbackDays.count),
+                overtimeRecords: dbSummary.overtimeRecords,
+                hasOvertimePreview: dbSummary.hasOvertimePreview
+            )
+        }
+        return RecordsDatabase.CacheSummary(
+            statisticsDays: fallbackDays.count,
+            overtimeRecords: 0,
+            hasOvertimePreview: false
+        )
+    }
+
+    @discardableResult
+    func clearStatisticsCache() throws -> Int {
+        guard let account, !overtimeSubmitting, !installingUpdate else { return 0 }
+        let today = WorkClock.day(now)
+        let removed = try database.clearStatisticsCache(accountID: account.id, beforeDay: today)
+        for key in [Self.daysKey, Self.pendingDaysKey] {
+            let stored = savedDays(key)
+            let kept = stored.filter { !($0.accountID == account.id && $0.day < today) }
+            if kept.count != stored.count {
+                if kept.isEmpty {
+                    defaults.removeObject(forKey: key)
+                } else if let data = try? JSONEncoder().encode(kept) {
+                    defaults.set(data, forKey: key)
+                }
+            }
+        }
+        cacheRevision += 1
+        return removed
+    }
+
+    @discardableResult
+    func clearOvertimeCache() throws -> Int {
+        guard let account, !overtimeSubmitting, !installingUpdate else { return 0 }
+        let removed = try database.clearOvertimeCache(accountID: account.id)
+        overtimeCacheRevision += 1
+        return removed
+    }
+
     func selectedOvertimeProcessCode(for accountID: String) -> String? {
         let map = defaults.dictionary(forKey: Self.overtimeTemplatesKey) as? [String: String]
         return map?[accountID]
@@ -445,37 +565,87 @@ final class AppModel {
         startCheck.reset()
         lastAttempt = nil
         lastPunchAttempt = nil
+        lastSchedulePrefetch = nil
         retryNotificationAfter = .distantPast
         guard let account else { snapshot = nil; return }
         let today = WorkClock.day(now)
-        snapshot = savedDays.first { $0.accountID == account.id && $0.day == today }
+        snapshot = records(accountID: account.id, from: today, through: today).first
             ?? Snapshot(accountID: account.id, day: today)
     }
 
-    var statisticsCache: [String: Snapshot] {
-        guard let account else { return [:] }
+    func statisticsCache(for weeks: [[String]]) -> [String: Snapshot] {
+        guard let account, let first = weeks.first?.first, let last = weeks.last?.last else { return [:] }
         var days: [String: Snapshot] = [:]
-        for item in savedDays where item.accountID == account.id { days[item.day] = item }
-        if let snapshot, snapshot.accountID == account.id { days[snapshot.day] = snapshot }
+        for item in records(accountID: account.id, from: first, through: last) { days[item.day] = item }
+        if let snapshot, snapshot.accountID == account.id, (first...last).contains(snapshot.day) {
+            days[snapshot.day] = snapshot
+        }
         return days
     }
 
-    private var savedDays: [Snapshot] {
-        guard let data = defaults.data(forKey: Self.daysKey) else { return [] }
+    private func savedDays(_ key: String) -> [Snapshot] {
+        guard let data = defaults.data(forKey: key) else { return [] }
         return (try? JSONDecoder().decode([Snapshot].self, from: data)) ?? []
     }
 
-    private func persist(_ current: Snapshot) {
-        let cutoff = WorkClock.day(now.addingTimeInterval(-30 * 86400))
-        var days = savedDays.filter {
-            $0.day >= cutoff && ($0.accountID != current.accountID || $0.day != current.day)
+    private func records(accountID: String, from first: String, through last: String) -> [Snapshot] {
+        var days: [Snapshot]
+        do { days = try database.snapshots(accountID: accountID, from: first, through: last) }
+        catch {
+            databaseIssue = "本地考勤数据库读取失败，暂时使用备用缓存。"
+            days = savedDays(Self.daysKey).filter { $0.accountID == accountID && $0.day >= first && $0.day <= last }
         }
-        days.append(current)
-        defaults.set(try? JSONEncoder().encode(days), forKey: Self.daysKey)
+        for pending in savedDays(Self.pendingDaysKey)
+        where pending.accountID == accountID && (first...last).contains(pending.day) {
+            days.removeAll { $0.day == pending.day }
+            days.append(pending)
+        }
+        return days
+    }
+
+    func storeStatistics(_ week: [Snapshot]) -> [StatisticsDay] {
+        guard let account, week.allSatisfy({ $0.accountID == account.id }) else { return [] }
+        let today = WorkClock.day(now)
+        var updates = week
+        // A live poll, manual edit or dismissal may have completed during the week request.
+        if var live = snapshot, let i = updates.firstIndex(where: { $0.day == live.day }) {
+            let fetched = updates[i]
+            let newer = (fetched.punchesCheckedAt ?? .distantPast) > (live.punchesCheckedAt ?? .distantPast)
+            live.punches.merge(fetched.punches) { current, latest in newer ? latest : current }
+            if newer { live.punchesCheckedAt = fetched.punchesCheckedAt }
+            live.statisticsFlags = fetched.statisticsFlags
+            live.statisticsPlannedEnd = fetched.statisticsPlannedEnd
+            snapshot = live
+            updates[i] = live
+        }
+        persist(updates)
+        return updates.map { .fromHistory($0, today: today, cached: false) }
+    }
+
+    private func persist(_ current: Snapshot) {
+        persist([current])
+    }
+
+    private func persist(_ updates: [Snapshot]) {
+        // Failed writes must replace an existing row on recovery. Legacy imports only fill gaps.
+        let pending = savedDays(Self.pendingDaysKey)
+        var days = pending.filter { saved in
+            !updates.contains { $0.accountID == saved.accountID && $0.day == saved.day }
+        }
+        days.append(contentsOf: updates)
+        do {
+            try database.save(days)
+            if !pending.isEmpty { defaults.removeObject(forKey: Self.pendingDaysKey) }
+            databaseIssue = nil
+            return
+        } catch { databaseIssue = "无法写入本地考勤数据库，暂存后将重试。" }
+        if let data = try? JSONEncoder().encode(days) {
+            defaults.set(data, forKey: Self.pendingDaysKey)
+        }
     }
 
     private func sendDueNotifications() {
-        guard notificationsAllowed, !needsReconnect, !syncing, !connecting,
+        guard notificationsAllowed, !needsReconnect, !syncing || canRemindOffline, !connecting,
               now >= retryNotificationAfter, var current = snapshot else { return }
         let due = current.dueReminders(at: now).filter(\.reference)
         guard !due.isEmpty else { return }
@@ -499,7 +669,7 @@ final class AppModel {
                 } catch {
                     notificationMessage = "打卡通知发送失败，应用会在提醒时段内重试。"
                     retryNotificationAfter = Date().addingTimeInterval(30)
-                    guard var previous = savedDays.first(where: { $0.accountID == accountID && $0.day == day })
+                    guard var previous = records(accountID: accountID, from: day, through: day).first
                     else { return }
                     previous.sent.remove(reminder.punch)
                     persist(previous)

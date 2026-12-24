@@ -1,3 +1,4 @@
+pub mod approvals;
 pub mod clock;
 pub mod dial;
 pub mod model;

@@ -951,6 +951,15 @@ async fn pending_requires_complete_coverage_of_initiation() {
 fn editing_immediately_revokes_previews_and_rejects_rebuilt_tampered_forms() {
     let mut gate = overtime::DraftGate::default();
     let mut snap = confirmation();
+    snap.schema.select_fields.push(overtime::OvertimeSelectField {
+        id: "opt_s1".into(),
+        label: "可选分类".into(),
+        required: false,
+        options: vec!["甲".into(), "乙".into()],
+    });
+    snap.draft.select_values.insert("可选分类".into(), "甲".into());
+    snap.form_values_json =
+        overtime::serialize_form_values(&snap.draft, &snap.schema, false).unwrap();
     snap.draft_version = 7;
     gate.edited(7);
     let mut preview_draft = snap.draft.clone();
@@ -959,7 +968,7 @@ fn editing_immediately_revokes_previews_and_rejects_rebuilt_tampered_forms() {
         .unwrap();
     assert!(gate.validate_submit(7, &snap).is_ok());
     for field in [
-        "start", "end", "option", "text", "reason", "dept", "account", "template", "version",
+        "start", "end", "option", "optional_select", "dept", "account", "template", "version", "forecast",
     ] {
         let mut changed = snap.clone();
         match field {
@@ -977,20 +986,19 @@ fn editing_immediately_revokes_previews_and_rejects_rebuilt_tampered_forms() {
                     .select_values
                     .insert("是否法定假日".into(), "是".into());
             }
-            "text" => {
+            "optional_select" => {
                 changed
                     .draft
-                    .extra_text_values
-                    .insert("多人加班".into(), "合成组".into());
-            }
-            "reason" => {
-                changed.reason = "合成原因".into();
-                changed.draft.reason = changed.reason.clone();
+                    .select_values
+                    .insert("可选分类".into(), "乙".into());
             }
             "dept" => changed.context.dept_id = "other".into(),
             "account" => changed.context.account_id = "other".into(),
             "template" => changed.schema.process_code = "other".into(),
             "version" => changed.draft_version += 1,
+            "forecast" => {
+                changed.forecast.nodes.clear();
+            }
             _ => unreachable!(),
         }
         changed.form_values_json =
@@ -1001,6 +1009,44 @@ fn editing_immediately_revokes_previews_and_rejects_rebuilt_tampered_forms() {
         );
         assert!(gate.validate_submit(7, &changed).is_err(), "{field}");
     }
+    // Non-routing text fields stay bound to the verified route while full payload validation remains strict.
+    for field in ["text", "reason"] {
+        let mut changed = snap.clone();
+        match field {
+            "text" => {
+                changed
+                    .draft
+                    .extra_text_values
+                    .insert("多人加班".into(), "合成组".into());
+            }
+            "reason" => {
+                changed.reason = "合成原因".into();
+                changed.draft.reason = changed.reason.clone();
+            }
+            _ => unreachable!(),
+        }
+        changed.form_values_json =
+            overtime::serialize_form_values(&changed.draft, &changed.schema, false).unwrap();
+        assert!(
+            overtime::validate_confirmation_payload(&changed).is_ok(),
+            "{field}"
+        );
+        assert!(gate.validate_submit(7, &changed).is_ok(), "{field}");
+    }
+    let mut bad_optional = snap.clone();
+    bad_optional
+        .draft
+        .select_values
+        .insert("可选分类".into(), "非法".into());
+    assert!(overtime::validate_confirmation_payload(&bad_optional).is_err());
+    let mut empty_reason = snap.clone();
+    empty_reason.reason = String::new();
+    empty_reason.draft.reason = String::new();
+    assert!(overtime::validate_confirmation_payload(&empty_reason).is_err());
+    let mut placeholder_reason = snap.clone();
+    placeholder_reason.reason = overtime::FORECAST_PLACEHOLDER_REASON.into();
+    placeholder_reason.draft.reason = placeholder_reason.reason.clone();
+    assert!(overtime::validate_confirmation_payload(&placeholder_reason).is_err());
     gate.edited(8);
     gate.edited(7); // Delayed IPC must not restore the old version.
     assert!(gate.validate_submit(7, &snap).is_err());
@@ -1387,4 +1433,210 @@ fn candidate_eligibility_tracks_complete_punches_and_rest_schedule() {
             .source,
         OvertimeRuleSource::Partial
     );
+}
+
+#[tokio::test]
+async fn sqlite_migrates_once_and_retains_revocations_without_blocking() {
+    use dingtick_windows_lib::records::RecordsDatabase;
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let db = RecordsDatabase::new(dir.join("records.sqlite3"));
+    let file = dir.join("reservations.json");
+    let account = demo_account();
+    let snap = confirmation();
+    let code = &snap.schema.process_code;
+    let (runner, _) = MockRunner::new(|_| Ok(br#"{"instanceId":"old-01"}"#.to_vec()));
+    let old = OvertimeService::shared(runner, &SubmissionLedger::open(Some(file.clone())));
+    old.submit_confirmed(&account, code, "900101", &snap, false).await.unwrap();
+    let reopen = || SubmissionLedger::open_with_database(Some(file.clone()), Some(db.clone()));
+    let (runner, commands) = MockRunner::new(|_| {
+        Ok(br#"{"result":{"processInstanceList":[{"processInstanceId":"old-01","status":"REVOKED"}],"hasMore":false}}"#.to_vec())
+    });
+    let service = OvertimeService::shared(runner, &reopen());
+    assert_eq!(db.applications(&account.id, "2026-06").unwrap()[0].status, "SUBMITTED");
+    assert!(service.submit_confirmed(&account, code, "900101", &snap, false).await.is_err());
+    assert!(commands.lock().unwrap().is_empty());
+    let history = service.fetch_applied_records(
+        &account, code, "2026-06-01T00:00:00+08:00", "2026-06-30T23:59:59+08:00",
+    ).await;
+    assert!(!history.overlaps(&snap.draft));
+    let (runner, _) = MockRunner::new(|_| Ok(br#"{"result":{"processInstanceList":[],"hasMore":false}}"#.to_vec()));
+    let latest = OvertimeService::shared(runner, &reopen()).fetch_applied_records(
+        &account, code, "2026-06-01T00:00:00+08:00", "2026-06-30T23:59:59+08:00",
+    ).await;
+    assert!(!latest.overlaps(&snap.draft));
+    assert_eq!(db.applications(&account.id, "2026-06").unwrap()[0].status, "INACTIVE");
+    assert!(db.applications("other:me", "2026-06").unwrap().is_empty());
+    assert!(db.applications(&account.id, "2026-07").unwrap().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_reserves_before_dispatch_and_reconciles_without_form_data() {
+    use dingtick_windows_lib::records::RecordsDatabase;
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let file = dir.join("records.sqlite3");
+    let db = RecordsDatabase::new(file.clone());
+    let path = dir.join("reservations.json");
+    let account = demo_account();
+    let snap = confirmation();
+    let code = &snap.schema.process_code;
+    let reopen = || SubmissionLedger::open_with_database(Some(path.clone()), Some(db.clone()));
+    let (runner, _) = MockRunner::new(|_| {
+        let local = db.applications(&account.id, "2026-06").unwrap();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].status, "PENDING");
+        assert!(local[0].instance_id.is_empty());
+        Err(DingTalkError::Timeout)
+    });
+    let service = OvertimeService::shared(runner, &reopen());
+    let (other, calls) = MockRunner::new(|_| Ok(vec![]));
+    let stale = OvertimeService::shared(other, &reopen());
+    assert_eq!(
+        service.submit_confirmed(&account, code, "900101", &snap, false).await.unwrap(),
+        SubmitOutcome::PendingVerification
+    );
+    assert!(stale.submit_confirmed(&account, code, "900101", &snap, false).await.is_err());
+    assert!(calls.lock().unwrap().is_empty());
+    let (runner, _) = MockRunner::new(|args| {
+        if args.iter().any(|v| v == "detail") {
+            return Ok(load_fixture("detail-applied.json"));
+        }
+        Ok(br#"{"result":{"processInstanceList":[{"processInstanceId":"INST-DEMO-001","status":"RUNNING"}],"hasMore":false}}"#.to_vec())
+    });
+    let restarted = OvertimeService::shared(runner, &reopen());
+    for _ in 0..2 {
+        let h = restarted.fetch_applied_records(
+            &account, code, "2026-06-01T00:00:00+08:00", "2026-06-30T23:59:59+08:00",
+        ).await;
+        assert!(h.overlaps(&snap.draft));
+    }
+    let local = db.applications(&account.id, "2026-06").unwrap();
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].status, "RUNNING");
+    assert_eq!(local[0].instance_id, "INST-DEMO-001");
+    assert!(local[0].title.is_none());
+    let raw = std::fs::read(&file).unwrap();
+    assert!(!String::from_utf8_lossy(&raw).contains(&snap.reason));
+    let invalid = RecordsDatabase::new(file.join("unwritable"));
+    let ledger = SubmissionLedger::open_with_database(Some(path), Some(invalid));
+    assert!(!ledger.available());
+    let (runner, cmds) = MockRunner::new(|_| Ok(vec![]));
+    assert!(OvertimeService::shared(runner, &ledger)
+        .submit_confirmed(&account, code, "900101", &snap, false).await.is_err());
+    assert!(cmds.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn forecast_serialization_and_draft_gate_cache_scope_to_routing_fields() {
+    let mut snap = confirmation();
+    snap.schema.select_fields.push(overtime::OvertimeSelectField {
+        id: "opt_s1".into(),
+        label: "可选分类".into(),
+        required: false,
+        options: vec!["甲".into(), "乙".into()],
+    });
+    snap.schema.extra_text_fields.push(overtime::OvertimeTextFieldSpec {
+        id: "req_t1".into(),
+        label: "必填补充文本".into(),
+        placeholder: None,
+        required: true,
+        is_multiline: false,
+    });
+    snap.draft.reason = "真实原因".into();
+    snap.draft.select_values.insert("可选分类".into(), "甲".into());
+    snap.draft.extra_text_values.insert("多人加班".into(), "合成组".into());
+    snap.draft.extra_text_values.insert("必填补充文本".into(), "补充A".into());
+
+    let forecast_json = overtime::serialize_form_values(&snap.draft, &snap.schema, true).unwrap();
+    let forecast_map: BTreeMap<String, String> = serde_json::from_str(&forecast_json).unwrap();
+    assert_eq!(
+        forecast_map.get("加班原因").map(String::as_str),
+        Some(FORECAST_PLACEHOLDER_REASON)
+    );
+    assert_eq!(forecast_map.get("可选分类").map(String::as_str), Some("甲"));
+    assert!(!forecast_map.contains_key("多人加班"));
+    assert!(!forecast_map.contains_key("必填补充文本"));
+    assert_eq!(forecast_map.get("是否法定假日").map(String::as_str), Some("否"));
+
+    let mut gate = overtime::DraftGate::default();
+    gate.edited(1);
+    assert!(gate
+        .cached_preview(&snap.context, &snap.schema, &snap.draft)
+        .unwrap()
+        .is_none());
+
+    // Unsuccessful forecast must never be cached.
+    let mut failed = snap.forecast.clone();
+    failed.success = false;
+    gate.finish_preview(1, &snap.context, &snap.schema, &snap.draft, &failed)
+        .unwrap();
+    assert!(gate
+        .cached_preview(&snap.context, &snap.schema, &snap.draft)
+        .unwrap()
+        .is_none());
+
+    // Successful forecast hits across non-routing edits and survives clear().
+    gate.finish_preview(1, &snap.context, &snap.schema, &snap.draft, &snap.forecast)
+        .unwrap();
+    let mut alt_draft = snap.draft.clone();
+    alt_draft.start_text.push_str(":42");
+    alt_draft.reason = "另一个原因".into();
+    alt_draft.extra_text_values.insert("多人加班".into(), "另一组".into());
+    alt_draft.extra_text_values.insert("必填补充文本".into(), "补充B".into());
+    gate.clear();
+    assert_eq!(
+        gate.cached_preview(&snap.context, &snap.schema, &alt_draft)
+            .unwrap(),
+        Some(snap.forecast.clone())
+    );
+    let mut changed_optional = alt_draft.clone();
+    changed_optional.select_values.insert("可选分类".into(), "乙".into());
+    assert!(gate
+        .cached_preview(&snap.context, &snap.schema, &changed_optional)
+        .unwrap()
+        .is_none());
+
+    // Cache misses when generation, dept_id, or schema change.
+    let mut other_gen = snap.context.clone();
+    other_gen.generation += 1;
+    assert!(gate
+        .cached_preview(&other_gen, &snap.schema, &alt_draft)
+        .unwrap()
+        .is_none());
+    let mut other_dept = snap.context.clone();
+    other_dept.dept_id = "900102".into();
+    assert!(gate
+        .cached_preview(&other_dept, &snap.schema, &alt_draft)
+        .unwrap()
+        .is_none());
+    let mut other_schema = snap.schema.clone();
+    other_schema.name = "不同名称".into();
+    assert!(gate
+        .cached_preview(&snap.context, &other_schema, &alt_draft)
+        .unwrap()
+        .is_none());
+
+    // Self-select successful forecast IS cached while still blocking submit.
+    let mut holiday_draft = snap.draft.clone();
+    holiday_draft.select_values.insert("是否法定假日".into(), "是".into());
+    holiday_draft.reason = "假日加班".into();
+    let mut self_select = snap.forecast.clone();
+    self_select.has_required_self_select = true;
+    gate.edited(2);
+    gate.finish_preview(2, &snap.context, &snap.schema, &holiday_draft, &self_select)
+        .unwrap();
+    assert_eq!(
+        gate.cached_preview(&snap.context, &snap.schema, &holiday_draft)
+            .unwrap(),
+        Some(self_select.clone())
+    );
+    let mut self_snap = snap.clone();
+    self_snap.draft_version = 2;
+    self_snap.draft = holiday_draft;
+    self_snap.reason = "假日加班".into();
+    self_snap.forecast = self_select;
+    self_snap.form_values_json =
+        overtime::serialize_form_values(&self_snap.draft, &self_snap.schema, false).unwrap();
+    assert!(gate.validate_submit(2, &self_snap).is_err());
 }

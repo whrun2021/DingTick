@@ -1,0 +1,40 @@
+{
+  "dingOpenErrcode": 0,
+  "errorMsg": "ok",
+  "success": true,
+  "result": {
+    "hasMore": false,
+    "values": [
+      {
+        "activityId": "act_a1",
+        "appType": 0,
+        "formMassage": "交接人:张演示<br>日期:2026-06-09",
+        "originatorId": "user_demo_2",
+        "originatorName": "李示例",
+        "processCreateTime": "1781000000000",
+        "processEndTime": "1781050000000",
+        "processInstanceId": "INST-DEMO-EXE-001",
+        "processType": "0",
+        "status": "COMPLETED",
+        "taskId": "10001",
+        "title": "李示例提交的交接申请",
+        "url": "https://aflow.dingtalk.com/dingtalk/mobile/homepage.htm?corpid=corp_demo&procInstId=INST-DEMO-EXE-001#approval"
+      },
+      {
+        "activityId": "act_b2",
+        "appType": 0,
+        "formMassage": "交接人:张演示<br>日期:2026-06-09",
+        "originatorId": "user_demo_2",
+        "originatorName": "李示例",
+        "processCreateTime": "1781000000000",
+        "processEndTime": "1781050000000",
+        "processInstanceId": "INST-DEMO-EXE-001",
+        "processType": "0",
+        "status": "COMPLETED",
+        "taskId": "10002",
+        "title": "李示例提交的交接申请",
+        "url": "https://aflow.dingtalk.com/dingtalk/mobile/homepage.htm?corpid=corp_demo&procInstId=INST-DEMO-EXE-001#approval"
+      }
+    ]
+  }
+}

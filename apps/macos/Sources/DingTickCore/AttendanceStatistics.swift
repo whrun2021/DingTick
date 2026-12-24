@@ -20,6 +20,11 @@ public struct StatisticsDay: Sendable {
     public let issues: [String]
     public let status: String
 
+    public static func fromHistory(_ snapshot: Snapshot, today: String, cached: Bool) -> StatisticsDay {
+        StatisticsDay(snapshot, today: today, flags: snapshot.statisticsFlags ?? [],
+                      plannedEnd: snapshot.statisticsPlannedEnd, cached: cached)
+    }
+
     public init(_ snapshot: Snapshot, today: String, flags: [String] = [], plannedEnd: Date? = nil, cached: Bool = false) {
         let a = snapshot.punches[.start], b = snapshot.punches[.end]
         day = snapshot.day
@@ -60,8 +65,11 @@ public struct StatisticsDay: Sendable {
             work = nil
             overtime = nil
             breakDeducted = nil
+            let checkedDay = snapshot.punchesCheckedAt.map(WorkClock.day) ?? ""
+            let verifiedAfterDay = snapshot.statisticsFlags != nil && checkedDay > day
             if a != nil && b != nil { problems.append("时间异常") }
-            else if !cached && day < today && (flags.contains("缺卡") || (snapshot.schedule != .rest && (a != nil || b != nil))) {
+            else if (!cached || verifiedAfterDay) && day < today
+                && (flags.contains("缺卡") || (snapshot.schedule != .rest && (a != nil || b != nil))) {
                 problems.removeAll { $0 == "缺卡" }
                 problems.append(a == nil && b == nil ? "全天缺卡" : a == nil ? "缺上班卡" : "缺下班卡")
             }
@@ -75,16 +83,58 @@ public struct StatisticsDay: Sendable {
     }
 }
 
+public enum WeekStartDay: String, CaseIterable, Identifiable, Codable, Sendable, Hashable {
+    case monday
+    case sunday
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .monday: "周一"
+        case .sunday: "周日"
+        }
+    }
+
+    public var rangeLabel: String {
+        switch self {
+        case .monday: "周一至周日"
+        case .sunday: "周日至周六"
+        }
+    }
+
+    public var weekdayHeaders: [String] {
+        switch self {
+        case .monday: ["一", "二", "三", "四", "五", "六", "日"]
+        case .sunday: ["日", "一", "二", "三", "四", "五", "六"]
+        }
+    }
+
+    public func isWeekendColumn(_ column: Int) -> Bool {
+        switch self {
+        case .monday: column >= 5
+        case .sunday: column == 0 || column == 6
+        }
+    }
+
+    public static func resolve(_ rawValue: String?) -> WeekStartDay {
+        rawValue.flatMap(Self.init(rawValue:)) ?? .monday
+    }
+}
+
 public struct StatisticsMonth: Sendable {
     public let first: Date
     public let offset: Int
     public let dates: [Date]
+    public let weekStartDay: WeekStartDay
 
-    public init(containing date: Date) {
+    public init(containing date: Date, weekStartDay: WeekStartDay = .monday) {
         let calendar = WorkClock.calendar
         let beginning = calendar.dateInterval(of: .month, for: date)!.start
         first = beginning
-        offset = (calendar.component(.weekday, from: beginning) + 5) % 7
+        self.weekStartDay = weekStartDay
+        let weekday = calendar.component(.weekday, from: beginning)
+        offset = weekStartDay == .sunday ? (weekday - 1) : (weekday + 5) % 7
         dates = calendar.range(of: .day, in: .month, for: beginning)!.map {
             calendar.date(byAdding: .day, value: $0 - 1, to: beginning)!
         }
